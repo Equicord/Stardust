@@ -27,7 +27,7 @@ ui.headerBar addChannelToolbarButton addHeaderBarButton list openMenu remove upd
 ui.memberList add list openMenu remove update
 ui.messageAccessories add addMessageAccessory list openMenu remove removeMessageAccessory update
 ui.messageDecorations list openMenu update addMessageDecoration removeMessageDecoration
-ui.messagePopover list openMenu update addMessagePopoverButton removeMessagePopoverButton
+ui.messagePopover add list openMenu remove update addMessagePopoverButton removeMessagePopoverButton
 ui.modals alert confirm open
 ui.overlay viewport draw
 PluginManager isPluginEnabled isPluginRequired startPlugin stopPlugin

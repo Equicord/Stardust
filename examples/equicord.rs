@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Storage::install_data_store(&mut sandbox, "{}".into(), 1024 * 1024)?;
         sandbox.register_json("equicord.audio.soundpacks", |_| Ok(json!(["test_pack"])))?;
         sandbox.register_json("equicord.stores.me", |_| {
-            Ok(json!({"id":"me","username":"offline"}))
+            Ok(json!({"id":"12345678912345678","username":"offline"}))
         })?;
         for store in [
             "guilds",
