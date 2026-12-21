@@ -2,11 +2,15 @@ use serde_json::json;
 use stardust::{Error, Limits, Plugin, Program, Sandbox, Value};
 use std::{cell::RefCell, rc::Rc};
 
+mod support;
+use support::equicord_sandbox;
+
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn logging_only_uses_the_explicit_sink() {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let received = calls.clone();
-    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let mut vm = equicord_sandbox();
     vm.register("host.log", move |args| {
         received.borrow_mut().push(args.to_vec());
         Ok(Value::Undefined)
@@ -32,13 +36,14 @@ fn logging_only_uses_the_explicit_sink() {
             Value::String("failed".into())
         ]
     );
-    let mut denied = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &code).unwrap();
+    let mut denied = Plugin::load(equicord_sandbox(), &code).unwrap();
     assert!(denied.call("run", &[]).is_err());
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn stores_require_each_grant() {
-    let mut sandbox = Sandbox::new(Limits::default()).unwrap();
+    let mut sandbox = equicord_sandbox();
     sandbox
         .register_json("equicord.stores.me", |_| Ok(json!({"id":"local"})))
         .unwrap();
@@ -55,15 +60,16 @@ fn stores_require_each_grant() {
         Value::String("local".into())
     );
     assert!(
-        matches!(plugin.call("other",&[]),Err(Error::Host(reason)) if reason.contains("equicord.stores.guilds"))
+        matches!(plugin.call("other",&[]),Err(Error::Script(reason)) if reason.contains("equicord.stores.guilds"))
     );
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn stylesheet_registration_returns_a_disposer() {
     let actions = Rc::new(RefCell::new(Vec::new()));
     let recorded = actions.clone();
-    let mut sandbox = Sandbox::new(Limits::default()).unwrap();
+    let mut sandbox = equicord_sandbox();
     sandbox
         .register("host.styleOp", move |args| {
             let [Value::String(action), Value::String(payload)] = args else {
@@ -80,7 +86,7 @@ fn stylesheet_registration_returns_a_disposer() {
         let dispose;
         definePlugin({start(){dispose=equicord.styles.register("one","a{}")},stop(){return dispose()}});
     "#).unwrap();
-    let mut denied = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &code).unwrap();
+    let mut denied = Plugin::load(equicord_sandbox(), &code).unwrap();
     assert!(denied.call("start", &[]).is_err());
     let mut plugin = Plugin::load(sandbox, &code).unwrap();
     plugin.call("start", &[]).unwrap();
@@ -116,6 +122,7 @@ fn collection_snapshots_follow_insertion_order() {
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn command_helpers_keep_false_and_preserve_labels() {
     let code=Program::compile(r#"
         const {prepareOption,findOption}=equicord.commands;
@@ -124,6 +131,6 @@ fn command_helpers_keep_false_and_preserve_labels() {
             return opt.displayName==="root" && opt.options[0].displayName==="saved" && opt.options[0].choices[0].displayName==="x" && findOption([{name:"a",value:false}],"a",true)===false && findOption([],"a",7)===7;
         }});
     "#).unwrap();
-    let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &code).unwrap();
+    let mut plugin = Plugin::load(equicord_sandbox(), &code).unwrap();
     assert_eq!(plugin.call("run", &[]).unwrap(), Value::Bool(true));
 }

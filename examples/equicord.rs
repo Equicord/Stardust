@@ -8,6 +8,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("pass the Equicord directory")?,
     );
+    let prelude = Program::compile(&fs::read_to_string(
+        root.join("crates/equicord-loader/src/bridge/stardust/prelude.js"),
+    )?)?;
     let mut lifecycle = BTreeMap::<String, Vec<String>>::new();
     let mut registered = 0;
     let mut granted = 0;
@@ -31,12 +34,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bundle = fs::read_to_string(&path)?;
         total += 1;
         let program = Program::compile(&bundle).map_err(|e| format!("{name}: {e}"))?;
-        let mut plugin = match Plugin::load(Sandbox::new(Limits::default())?, &program) {
+        let mut plugin = match Plugin::load(
+            Sandbox::new(Limits::default())?.with_prelude(&prelude),
+            &program,
+        ) {
             Ok(plugin) => {
                 registered += 1;
                 plugin
             }
-            Err(stardust::Error::Host(reason))
+            Err(stardust::Error::Script(reason))
                 if matches!(
                     (name, reason.as_str()),
                     ("customSounds", "equicord.audio.soundpacks is not granted")
@@ -46,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                 ) =>
             {
-                let mut sandbox = Sandbox::new(Limits::default())?;
+                let mut sandbox = Sandbox::new(Limits::default())?.with_prelude(&prelude);
                 if name == "customSounds" {
                     sandbox
                         .register_json("equicord.audio.soundpacks", |_| Ok(json!(["test_pack"])))?;
@@ -82,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         retried += 1;
-        let mut sandbox = Sandbox::new(Limits::default())?;
+        let mut sandbox = Sandbox::new(Limits::default())?.with_prelude(&prelude);
         Storage::install(&mut sandbox, "{}".into(), 1024 * 1024)?;
         Storage::install_data_store(&mut sandbox, "{}".into(), 1024 * 1024)?;
         sandbox.register_json("equicord.audio.soundpacks", |_| Ok(json!(["test_pack"])))?;

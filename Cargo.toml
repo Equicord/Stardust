@@ -3,7 +3,7 @@ name = "stardust"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "JavaScript bytecode interpreter for Equicord plugins"
+description = "JavaScript bytecode interpreter for sandboxed plugins"
 
 [dependencies]
 oxc_allocator = "0.160"

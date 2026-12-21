@@ -35,7 +35,7 @@ fn separate_globals_and_no_ambient_host() {
 #[test]
 fn compiled_plugins_keep_separate_closures_and_receivers() {
     let program = Program::compile(
-        "let n = 0; equicord.definePlugin({ base: 2, add(x) { n += x; return this.base + n } })",
+        "let n = 0; definePlugin({ base: 2, add(x) { n += x; return this.base + n } })",
     )
     .unwrap();
     let mut a = Plugin::load(sandbox(), &program).unwrap();

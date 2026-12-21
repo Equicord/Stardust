@@ -34,7 +34,7 @@ fn oversize_frame_closes_the_worker() {
 #[test]
 fn isolated_hooks_share_only_their_own_state() {
     let source = r#"
-        const s=equicord.definePluginSettings({n:{default:0}}).store;
+        const s=pluginSettings.current;
         definePlugin({
             start(){s.n++},
             gatewayBefore:{READY(d){d.n+=s.n;return d},DROP(){return false}},
@@ -97,20 +97,21 @@ fn worker_calls_only_granted_methods_and_delivers_idle_timers() {
     let mut worker = Worker::start_with_host(
         Path::new(WORKER),
         r#"
-        const init=equicord.stores.me();
+        const init=custom.nested.lookup();
         definePlugin({
             start(){setTimeout(()=>host.report(init.id),10)},
             gatewayBefore:{
-                READY(){return equicord.stores.me()},
-                DENIED(){return equicord.stores.guilds()}
+                READY(){return custom.nested.lookup()},
+                DENIED(){return custom.nested.denied()}
             }
         })
     "#,
         &json!({}),
         TIMEOUT,
-        &["equicord.stores.me", "host.report"],
+        r#"if (!custom.nested.denied) custom.nested.denied = () => { throw "not granted" };"#,
+        &["custom.nested.lookup", "host.report"],
         move |method, args| match method {
-            "equicord.stores.me" => Ok(json!({"id":"test"})),
+            "custom.nested.lookup" => Ok(json!({"id":"test"})),
             "host.report" => {
                 tx.send(args.to_vec()).unwrap();
                 Ok(json!(null))
@@ -134,10 +135,10 @@ fn subscriptions_refresh_after_gateway_changes() {
     let mut worker = Worker::start(
         Path::new(WORKER),
         r#"
-        let remove;
+        const extraHooks={gatewayBefore:{}};
         definePlugin({ gateway:{
-            ENABLE(){remove=equicord.gateway.before("UPDATE",d=>({n:d.n+1}))},
-            DISABLE(){remove()}
+            ENABLE(){extraHooks.gatewayBefore.UPDATE=d=>({n:d.n+1})},
+            DISABLE(){extraHooks.gatewayBefore.UPDATE=undefined}
         }});
     "#,
         &json!({}),

@@ -45,7 +45,7 @@ impl Worker {
         settings: &Value,
         timeout: Duration,
     ) -> Result<Self, Error> {
-        Self::start_with_host(executable, source, settings, timeout, &[], |_, _| {
+        Self::start_with_host(executable, source, settings, timeout, "", &[], |_, _| {
             Err("host access denied".into())
         })
     }
@@ -55,6 +55,7 @@ impl Worker {
         source: &str,
         settings: &Value,
         timeout: Duration,
+        prelude: &str,
         grants: &[&str],
         call: impl Fn(&str, &[Value]) -> Result<Value, String> + Send + 'static,
     ) -> Result<Self, Error> {
@@ -156,7 +157,7 @@ impl Worker {
         );
         worker.request(
             "load",
-            Some((source, &serde_json::json!([settings, grants]))),
+            Some((source, &serde_json::json!([settings, grants, prelude]))),
             timeout.saturating_sub(start.elapsed()),
         )?;
         if !worker.subscriptions_changed {

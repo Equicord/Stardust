@@ -1,7 +1,11 @@
 use serde_json::json;
 use stardust::{Error, Limits, Plugin, Program, Sandbox, Storage, Value};
 
+mod support;
+use support::equicord_sandbox;
+
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn settings_and_events_are_scoped_to_the_plugin() {
     let bundle = Program::compile(r#"
         equicord.migrateSettingsFromPlugin("current", "legacy", "saved", "old");
@@ -12,7 +16,7 @@ fn settings_and_events_are_scoped_to_the_plugin() {
         }}});
     "#).unwrap();
     let mut plugin = Plugin::load_with_settings(
-        Sandbox::new(Limits::default()).unwrap(),
+        equicord_sandbox(),
         &bundle,
         &json!({"saved":2}),
         &json!({"legacy":{"saved":3,"old":4,"unused":5}}),
@@ -27,8 +31,9 @@ fn settings_and_events_are_scoped_to_the_plugin() {
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn imports_do_not_grant_host_access() {
-    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let mut vm = equicord_sandbox();
     vm.register_json("equicord.stores.me", |args| {
         assert_eq!(args, &[json!({"key":"id"})]);
         Ok(json!({"id":"local"}))
@@ -47,13 +52,14 @@ fn imports_do_not_grant_host_access() {
         Value::String("local".into())
     );
     assert!(
-        matches!(plugin.call("hide",&[]),Err(Error::Host(message)) if message.contains("equicord.ui.setHidden"))
+        matches!(plugin.call("hide",&[]),Err(Error::Script(message)) if message.contains("equicord.ui.setHidden"))
     );
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn storage_round_trips_and_failed_writes_preserve_data() {
-    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let mut vm = equicord_sandbox();
     let storage = Storage::install(&mut vm, r#"{"old":42}"#.into(), 24).unwrap();
     let bundle=Program::compile(r#"
         equicord.migrateSettingFromStorage("saved","old", n=>n>0);
@@ -116,8 +122,9 @@ fn enumeration_and_conversions() {
 }
 
 #[test]
+#[ignore = "requires the Equicord-2 checkout"]
 fn named_data_stores_are_separate_and_quota_checked() {
-    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let mut vm = equicord_sandbox();
     let saved = Storage::install_data_store(&mut vm, "{}".into(), 150).unwrap();
     let bundle = Program::compile(
         r#"
@@ -143,4 +150,43 @@ fn named_data_stores_are_separate_and_quota_checked() {
     let prior = saved.snapshot();
     assert!(matches!(plugin.call("overflow", &[]), Err(Error::Host(_))));
     assert_eq!(saved.snapshot(), prior);
+}
+
+#[test]
+fn plugin_globals_only_include_the_supplied_api() {
+    let bundle =
+        Program::compile("definePlugin({read(){return typeof equicord + '/' + typeof custom}})")
+            .unwrap();
+    let mut bare = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &bundle).unwrap();
+    assert_eq!(
+        bare.call("read", &[]).unwrap(),
+        Value::String("undefined/undefined".into())
+    );
+    let prelude = Program::compile("const custom = {};").unwrap();
+    let mut hosted = Plugin::load(
+        Sandbox::new(Limits::default())
+            .unwrap()
+            .with_prelude(&prelude),
+        &bundle,
+    )
+    .unwrap();
+    assert_eq!(
+        hosted.call("read", &[]).unwrap(),
+        Value::String("undefined/object".into())
+    );
+}
+
+#[test]
+#[ignore = "requires the Equicord-2 checkout"]
+fn new_host_methods_need_no_engine_declaration() {
+    let mut vm = equicord_sandbox();
+    vm.register_json("equicord.future.lookup", |args| Ok(args[0].clone()))
+        .unwrap();
+    let bundle =
+        Program::compile("definePlugin({read(){return equicord.future.lookup('ok')}})").unwrap();
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    assert_eq!(
+        plugin.call("read", &[]).unwrap(),
+        Value::String("ok".into())
+    );
 }

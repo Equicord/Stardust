@@ -69,10 +69,15 @@ fn main() -> io::Result<()> {
                     ],
                     None,
                 ) if cmd == "load" => {
-                    let [settings, Value::Array(grants)] = config.as_slice() else {
+                    let [settings, Value::Array(grants), Value::String(prelude)] =
+                        config.as_slice()
+                    else {
                         return Err(Error::Closed);
                     };
                     let mut sandbox = Sandbox::new(Limits::default())?;
+                    if !prelude.is_empty() {
+                        sandbox = sandbox.with_prelude(&Program::compile(prelude)?);
+                    }
                     for grant in grants {
                         let method = grant.as_str().ok_or(Error::Closed)?.to_owned();
                         let requests = requests.clone();

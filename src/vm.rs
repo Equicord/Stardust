@@ -554,6 +554,8 @@ pub struct Sandbox {
     pub(crate) limits: Limits,
     heap: Heap,
     plugin: Option<usize>,
+    prelude: Option<Program>,
+    wildcards: Vec<(String, Option<String>)>,
     closed: bool,
 }
 
@@ -622,6 +624,8 @@ impl Sandbox {
             limits: Limits::default(),
             heap,
             plugin: None,
+            prelude: None,
+            wildcards: Vec::new(),
             closed: false,
         };
         thread_local! {
@@ -718,6 +722,11 @@ impl Sandbox {
         )
     }
 
+    pub fn with_prelude(mut self, prelude: &Program) -> Self {
+        self.prelude = Some(prelude.clone());
+        self
+    }
+
     pub(crate) fn load_plugin(
         &mut self,
         program: &Program,
@@ -733,58 +742,19 @@ impl Sandbox {
             .put(0, "pluginSettings", Value::Ref(settings), false)?;
         let id = self.heap.alloc(Kind::DefinePlugin)?;
         self.heap.put(0, "definePlugin", Value::Ref(id), false)?;
-        let api = match self.heap.get(&Value::Ref(0), "equicord")? {
-            Value::Ref(id) => id,
-            Value::Undefined => {
-                let api = self.heap.alloc(Kind::Object)?;
-                self.heap.put(0, "equicord", Value::Ref(api), false)?;
-                api
-            }
-            _ => return Err(Error::Host("invalid equicord namespace".into())),
-        };
-        self.heap.put(api, "definePlugin", Value::Ref(id), false)?;
-        for line in include_str!("equicord.api").lines() {
-            let mut parts = line.split_whitespace();
-            let Some(namespace) = parts.next() else {
-                continue;
-            };
-            let mut parent = api;
-            for key in namespace.split('.') {
-                parent = match self.heap.get(&Value::Ref(parent), key)? {
-                    Value::Ref(id) => id,
-                    Value::Undefined => {
-                        let child = self.heap.alloc(Kind::Object)?;
-                        self.heap.put(parent, key, Value::Ref(child), false)?;
-                        child
-                    }
-                    _ => return Err(Error::Host(format!("invalid namespace {namespace}"))),
-                };
-            }
-            if let Some((read, write)) = match namespace {
-                "storage" => Some(("readStorage", "writeStorage")),
-                "dataStore" => Some(("readDataStore", "writeDataStore")),
-                _ => None,
-            } && let Value::Ref(host) = self.heap.get(&Value::Ref(0), "host")?
-                && self.heap.node(host)?.fields.contains_key(read)
-                && self.heap.node(host)?.fields.contains_key(write)
-            {
-                continue;
-            }
-            for key in parts {
-                if self.heap.node(parent)?.fields.contains_key(key) {
-                    continue;
+        if let Some(prelude) = self.prelude.take() {
+            self.execute(&prelude)?;
+            if let Value::Ref(id) = self.heap.property(&Value::Ref(0), "eventWildcards")? {
+                for (prefix, (value, _)) in &self.heap.node(id)?.fields {
+                    let target = match value {
+                        Value::String(name) => Some(name.clone()),
+                        Value::Null => None,
+                        _ => return Err(Error::Host("invalid event wildcard".into())),
+                    };
+                    self.wildcards.push((prefix.clone(), target));
                 }
-                let path = format!("equicord.{namespace}.{key}");
-                let denied = self.heap.alloc(Kind::Host(Box::new(move |_| {
-                    Err(Error::Host(format!("{path} is not granted")))
-                })))?;
-                self.heap.put(parent, key, Value::Ref(denied), false)?;
             }
         }
-        thread_local! {
-            static PRELUDE: Result<Program, Error> = Program::compile(include_str!("equicord.js"));
-        }
-        PRELUDE.with(|prelude| self.execute(prelude.as_ref().map_err(Clone::clone)?))?;
         self.execute(program)?;
         self.plugin.map(Value::Ref).ok_or(Error::MissingPlugin)
     }
@@ -834,15 +804,14 @@ impl Sandbox {
             return Err(Error::Timeout);
         }
         let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
-        let wildcard = if event.starts_with("equicord:out:") {
-            Some("equicord:out:*")
-        } else if event.starts_with("equicord:") {
-            None
-        } else {
-            Some("*")
-        };
+        let wildcard = self
+            .wildcards
+            .iter()
+            .filter(|(prefix, _)| event.starts_with(prefix))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map_or_else(|| Some("*".to_owned()), |(_, target)| target.clone());
         let mut answer = None;
-        for key in std::iter::once(event).chain(wildcard.filter(|key| *key != event)) {
+        for key in std::iter::once(event).chain(wildcard.as_deref().filter(|key| *key != event)) {
             for owner in [receiver, &extra] {
                 let hooks = self.heap.property(owner, group)?;
                 let Value::Ref(id) = self.heap.property(&hooks, key)? else {

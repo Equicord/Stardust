@@ -105,7 +105,7 @@ fn settings_and_event_exports_obey_the_guest_budget() {
         r#"
         const record = {s: 'x'.repeat(65536)};
         const records = [record,record,record,record,record,record,record,record];
-        equicord.definePluginSettings({records:{default:records}});
+        pluginSettings.current.records = records;
         definePlugin({gatewayBefore:{READY(){return records}}});
     "#,
     )

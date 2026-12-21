@@ -10,7 +10,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 #[test]
 fn loader_polls_local_timers_and_removes_failed_plugins() {
     let mut loader = Loader::default();
-    loader.start("good",plugin("const s=equicord.definePluginSettings({n:{default:0}}).store;definePlugin({start(){setTimeout(()=>s.n++,0)}})")).unwrap();
+    loader.start("good",plugin("const s=pluginSettings.current;s.n=0;definePlugin({start(){setTimeout(()=>s.n++,0)}})")).unwrap();
     loader
         .start(
             "bad",
@@ -46,7 +46,7 @@ fn lifecycle_and_ordered_interception() {
             "a",
             plugin(
                 r#"
-        const s = equicord.definePluginSettings({n:{default:0}}).store;
+        const s = pluginSettings.current;
         definePlugin({
             start(){s.n = 2},
             gatewayBefore:{
@@ -147,23 +147,26 @@ fn wildcard_subscriptions_respect_internal_events() {
     loader
         .start(
             "a",
-            plugin(
-                r#"definePlugin({gatewayBefore:{
+            Plugin::load(
+                Sandbox::new(Limits::default()).unwrap().with_prelude(
+                    &Program::compile(r#"const eventWildcards={"internal:":null,"internal:out:":"internal:out:*"};"#).unwrap()
+                ),
+                &Program::compile(r#"definePlugin({gatewayBefore:{
         "*"(){return false},
-        "equicord:out:*"(data,event){return data+event}
-    }})"#,
-            ),
+        "internal:out:*"(data,event){return data+event}
+    }})"#).unwrap(),
+            ).unwrap(),
         )
         .unwrap();
     for (event, expected) in [
-        ("equicord:send", Verdict::Pass),
+        ("internal:send", Verdict::Pass),
         (
-            "equicord:out:2",
-            Verdict::Replace(json!("op:equicord:out:2")),
+            "internal:out:2",
+            Verdict::Replace(json!("op:internal:out:2")),
         ),
         (
-            "equicord:out:*",
-            Verdict::Replace(json!("op:equicord:out:*")),
+            "internal:out:*",
+            Verdict::Replace(json!("op:internal:out:*")),
         ),
         ("MESSAGE_CREATE", Verdict::Drop),
     ] {

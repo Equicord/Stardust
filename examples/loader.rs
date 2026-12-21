@@ -15,16 +15,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut names = Vec::new();
     let mut paths = std::env::args_os().skip(1).map(PathBuf::from);
     let executable = paths.next().ok_or("pass the Stardust worker executable")?;
+    let prelude = fs::read_to_string(paths.next().ok_or("pass the host prelude")?)?;
     for path in paths {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or("invalid plugin name")?;
-        let worker = Worker::start(
+        let worker = Worker::start_with_host(
             &executable,
             &fs::read_to_string(&path)?,
             &serde_json::json!({}),
             Duration::from_secs(5),
+            &prelude,
+            &[],
+            |_, _| Err("host access denied".into()),
         )?;
         loader.attach(name, worker)?;
         names.push(name.to_owned());
