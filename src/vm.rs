@@ -1139,7 +1139,21 @@ impl Sandbox {
                         Op::Binary(op) => {
                             let right = pop(&mut stack)?;
                             let left = pop(&mut stack)?;
-                            if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
+                            if *op == oxc_syntax::operator::BinaryOperator::In {
+                                let Value::Ref(id) = right else {
+                                    return Err(Error::Script(
+                                        "expected an object after in".into(),
+                                    ));
+                                };
+                                let key = left.text()?;
+                                Value::Bool(
+                                    self.heap.node(id)?.fields.contains_key(&key)
+                                        || !matches!(
+                                            self.heap.get(&right, &key)?,
+                                            Value::Undefined
+                                        ),
+                                )
+                            } else if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
                                 let Value::Ref(class) = right else {
                                     return Err(Error::Script("expected constructor".into()));
                                 };

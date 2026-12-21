@@ -119,6 +119,34 @@ Array.prototype = Object.freeze({
         this.length = length + insert - count;
         return removed;
     },
+    sort(compare) {
+        if (compare !== undefined && typeof compare !== "function") throw "expected a comparator";
+        const length = this.length;
+        if (length < 2) return this;
+        let source = [];
+        let target = [];
+        for (let i = 0; i < length; i++) source.push(this[i]);
+        for (let width = 1; width < length; width *= 2) {
+            for (let start = 0; start < length; start += 2 * width) {
+                const middle = Math.min(start + width, length);
+                const end = Math.min(middle + width, length);
+                let left = start;
+                let right = middle;
+                for (let i = start; i < end; i++) {
+                    const a = source[left];
+                    const b = source[right];
+                    const takeRight = right < end && (left >= middle || (b !== undefined &&
+                        (a === undefined || (compare ? compare(a, b) > 0 : String(a) > String(b)))));
+                    target[i] = takeRight ? source[right++] : source[left++];
+                }
+            }
+            const temp = source;
+            source = target;
+            target = temp;
+        }
+        for (let i = 0; i < length; i++) this[i] = source[i];
+        return this;
+    },
     findIndex(fn) {
         const end = this.length;
         for (let i = 0; i < end; i++) if (fn(this[i], i, this)) return i;

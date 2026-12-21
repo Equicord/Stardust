@@ -44,3 +44,16 @@ fn padding_uses_utf16_and_limits() {
         Err(Error::HeapLimit)
     ));
 }
+
+#[test]
+fn sort_is_stable_and_keeps_undefined_last() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(vm.eval("const a=[12,21,22,11]; a.sort((x,y)=>x%10-y%10)===a && a.join()==='21,11,12,22' && [2,undefined,10,1].sort().join()==='1,10,2,' && [].sort().length===0").unwrap(),Value::Bool(true));
+}
+
+#[test]
+fn membership_distinguishes_undefined_and_missing_keys() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(vm.eval("const obj={saved:undefined}; 'saved' in obj && !('missing' in obj) && 'sort' in [] && 0 in [0]").unwrap(),Value::Bool(true));
+    assert!(matches!(vm.eval("'key' in 1"), Err(Error::Script(_))));
+}
