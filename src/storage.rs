@@ -13,15 +13,20 @@ impl Storage {
         initial: String,
         max_bytes: usize,
     ) -> Result<Self, Error> {
+        Self::register(vm, initial, max_bytes, "readDataStore", "writeDataStore")
+    }
+
+    fn validate(json: &str, max_bytes: usize) -> Result<(), Error> {
+        if json.len() > max_bytes {
+            return Err(Error::Host("storage quota exceeded".into()));
+        }
         if !matches!(
-            serde_json::from_str::<serde_json::Value>(&initial),
+            serde_json::from_str::<serde_json::Value>(json),
             Ok(serde_json::Value::Object(_))
         ) {
-            return Err(Error::Host(
-                "expected a JSON object for the data store".into(),
-            ));
+            return Err(Error::Host("expected a JSON object for storage".into()));
         }
-        Self::register(vm, initial, max_bytes, "readDataStore", "writeDataStore")
+        Ok(())
     }
 
     fn register(
@@ -31,9 +36,7 @@ impl Storage {
         read: &'static str,
         write: &'static str,
     ) -> Result<Self, Error> {
-        if initial.len() > max_bytes {
-            return Err(Error::Host("storage quota exceeded".into()));
-        }
+        Self::validate(&initial, max_bytes)?;
         let data = Rc::new(RefCell::new(initial));
         let reader = data.clone();
         vm.register(&format!("host.{read}"), move |args: &[Value]| {
@@ -47,19 +50,7 @@ impl Storage {
             let [Value::String(json)] = args else {
                 return Err(Error::Host(format!("expected {write}(json)")));
             };
-            if json.len() > max_bytes {
-                return Err(Error::Host("storage quota exceeded".into()));
-            }
-            if write == "writeDataStore"
-                && !matches!(
-                    serde_json::from_str::<serde_json::Value>(json),
-                    Ok(serde_json::Value::Object(_))
-                )
-            {
-                return Err(Error::Host(
-                    "expected a JSON object for the data store".into(),
-                ));
-            }
+            Self::validate(json, max_bytes)?;
             writer.replace(json.clone());
             Ok(Value::Undefined)
         })?;
