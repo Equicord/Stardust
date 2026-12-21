@@ -4,7 +4,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +40,7 @@ pub struct Worker {
     replies: Receiver<Value>,
     io: Option<std::thread::JoinHandle<()>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -87,6 +92,7 @@ impl Worker {
         let (out, replies) = mpsc::sync_channel(1);
         let mut input = child.stdin.take().expect("piped stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let mut worker = Self {
             before_events: Vec::new(),
             after_events: Vec::new(),
@@ -96,6 +102,7 @@ impl Worker {
             replies,
             io: None,
             reader: None,
+            cancelled: cancelled.clone(),
         };
         worker.io = Some(
             std::thread::Builder::new()
@@ -133,7 +140,9 @@ impl Worker {
                             let Some(args) = message.get("args").and_then(Value::as_array) else {
                                 break;
                             };
-                            if !allowed.iter().any(|name| name == method) {
+                            if cancelled.load(Ordering::Acquire)
+                                || !allowed.iter().any(|name| name == method)
+                            {
                                 break;
                             }
                             let mut frame = Frame::default();
@@ -145,7 +154,8 @@ impl Worker {
                                 break;
                             }
                             frame.0.push(b'\n');
-                            if reply.try_send(frame.0).is_err() {
+                            if cancelled.load(Ordering::Acquire) || reply.try_send(frame.0).is_err()
+                            {
                                 break;
                             }
                         } else if out.try_send(message).is_err() {
@@ -246,22 +256,22 @@ impl Worker {
     }
 
     fn terminate(&mut self) {
-        if self.send.take().is_none() {
-            return;
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        if let Some(io) = self.io.take() {
-            let _ = io.join();
+        self.cancelled.store(true, Ordering::Release);
+        if self.send.take().is_some() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.terminate()
+        self.terminate();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(io) = self.io.take() {
+            let _ = io.join();
+        }
     }
 }
