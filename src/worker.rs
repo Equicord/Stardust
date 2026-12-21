@@ -1,0 +1,266 @@
+use super::Error;
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
+
+pub const MAX_FRAME: usize = 8 << 20;
+
+#[derive(Default)]
+struct Frame(Vec<u8>);
+
+impl Write for Frame {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() >= MAX_FRAME - self.0.len() {
+            return Err(std::io::Error::other("worker frame too large"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Worker {
+    pub before_events: Vec<String>,
+    pub after_events: Vec<String>,
+    pub subscriptions_changed: bool,
+    child: Child,
+    send: Option<SyncSender<Vec<u8>>>,
+    replies: Receiver<Value>,
+    io: Option<std::thread::JoinHandle<()>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn start(
+        executable: &Path,
+        source: &str,
+        settings: &Value,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        Self::start_with_host(executable, source, settings, timeout, &[], |_, _| {
+            Err("host access denied".into())
+        })
+    }
+
+    pub fn start_with_host(
+        executable: &Path,
+        source: &str,
+        settings: &Value,
+        timeout: Duration,
+        grants: &[&str],
+        call: impl Fn(&str, &[Value]) -> Result<Value, String> + Send + 'static,
+    ) -> Result<Self, Error> {
+        if source.len() > 1024 * 1024 {
+            return Err(Error::HeapLimit);
+        }
+        if timeout.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let start = Instant::now();
+        let executable = executable
+            .canonicalize()
+            .map_err(|e| Error::Host(e.to_string()))?;
+        let mut cmd = Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child = cmd
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::Host(e.to_string()))?;
+        let (send, requests) = mpsc::sync_channel::<Vec<u8>>(2);
+        let reply = send.clone();
+        let (out, replies) = mpsc::sync_channel(1);
+        let mut input = child.stdin.take().expect("piped stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut worker = Self {
+            before_events: Vec::new(),
+            after_events: Vec::new(),
+            subscriptions_changed: false,
+            child,
+            send: Some(send),
+            replies,
+            io: None,
+            reader: None,
+        };
+        worker.io = Some(
+            std::thread::Builder::new()
+                .name("stardust-io".into())
+                .spawn(move || {
+                    for message in requests {
+                        if input.write_all(&message).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| Error::Host(e.to_string()))?,
+        );
+        let allowed: Vec<_> = grants.iter().map(|s| s.to_string()).collect();
+        worker.reader = Some(
+            std::thread::Builder::new()
+                .name("stardust-replies".into())
+                .spawn(move || {
+                    loop {
+                        let mut line = Vec::new();
+                        if output
+                            .by_ref()
+                            .take(MAX_FRAME as u64 + 1)
+                            .read_until(b'\n', &mut line)
+                            .is_err()
+                            || line.last() != Some(&b'\n')
+                            || line.len() > MAX_FRAME
+                        {
+                            break;
+                        }
+                        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                            break;
+                        };
+                        if let Some(method) = message.get("call").and_then(Value::as_str) {
+                            let Some(args) = message.get("args").and_then(Value::as_array) else {
+                                break;
+                            };
+                            if !allowed.iter().any(|name| name == method) {
+                                break;
+                            }
+                            let mut frame = Frame::default();
+                            let status = match call(method, args) {
+                                Ok(v) => serde_json::to_writer(&mut frame, &("reply", true, v)),
+                                Err(e) => serde_json::to_writer(&mut frame, &("reply", false, e)),
+                            };
+                            if status.is_err() {
+                                break;
+                            }
+                            frame.0.push(b'\n');
+                            if reply.try_send(frame.0).is_err() {
+                                break;
+                            }
+                        } else if out.try_send(message).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| Error::Host(e.to_string()))?,
+        );
+        worker.request(
+            "load",
+            Some((source, &serde_json::json!([settings, grants]))),
+            timeout.saturating_sub(start.elapsed()),
+        )?;
+        if !worker.subscriptions_changed {
+            return Err(Error::Closed);
+        }
+        Ok(worker)
+    }
+
+    fn request(
+        &mut self,
+        command: &str,
+        args: Option<(&str, &Value)>,
+        timeout: Duration,
+    ) -> Result<Option<Value>, Error> {
+        let send = self.send.as_ref().ok_or(Error::Closed)?;
+        let start = Instant::now();
+        let result = (|| {
+            let mut frame = Frame::default();
+            match args {
+                Some((name, value)) => serde_json::to_writer(&mut frame, &(command, name, value)),
+                None => serde_json::to_writer(&mut frame, &[command]),
+            }
+            .map_err(|_| Error::HeapLimit)?;
+            let mut data = frame.0;
+            data.push(b'\n');
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Error::Timeout);
+            }
+            send.try_send(data).map_err(|_| Error::Closed)?;
+            let response = self.replies.recv_timeout(left).map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => Error::Closed,
+            })?;
+            if start.elapsed() >= timeout {
+                return Err(Error::Timeout);
+            }
+            let Value::Object(mut result) = response else {
+                return Err(Error::Closed);
+            };
+            if let Some(Value::String(reason)) = result.remove("error") {
+                return Err(Error::Script(reason));
+            }
+            self.subscriptions_changed = false;
+            if let Some(Value::Object(mut hooks)) = result.remove("hooks") {
+                for (key, list) in [
+                    ("before", &mut self.before_events),
+                    ("after", &mut self.after_events),
+                ] {
+                    *list = serde_json::from_value(hooks.remove(key).ok_or(Error::Closed)?)
+                        .map_err(|_| Error::Closed)?;
+                    if list.len() > 1024
+                        || list.iter().any(|event| {
+                            event.is_empty() || event.len() > 256 || event.contains('\0')
+                        })
+                    {
+                        return Err(Error::Closed);
+                    }
+                }
+                self.subscriptions_changed = true;
+            }
+            Ok(result.remove("value"))
+        })();
+        if result.is_err() {
+            self.terminate()
+        }
+        result
+    }
+
+    pub fn before(
+        &mut self,
+        event: &str,
+        data: &Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, Error> {
+        self.request("before", Some((event, data)), timeout)
+    }
+
+    pub fn after(&mut self, event: &str, data: &Value, timeout: Duration) -> Result<(), Error> {
+        self.request("after", Some((event, data)), timeout)?;
+        Ok(())
+    }
+
+    pub fn stop(mut self, timeout: Duration) -> Result<Value, Error> {
+        self.request("stop", None, timeout)?.ok_or(Error::Closed)
+    }
+
+    fn terminate(&mut self) {
+        if self.send.take().is_none() {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(io) = self.io.take() {
+            let _ = io.join();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.terminate()
+    }
+}

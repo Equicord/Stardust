@@ -3,9 +3,11 @@
 mod bytecode;
 mod compiler;
 pub mod files;
+pub mod loader;
 mod storage;
 mod value;
 mod vm;
+pub mod worker;
 
 pub use storage::Storage;
 pub use value::Value;

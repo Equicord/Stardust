@@ -1,0 +1,164 @@
+use serde_json::{Value, json};
+use stardust::{Error, Limits, Plugin, Program, Sandbox, worker::MAX_FRAME};
+use std::io::{self, BufRead, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Instant;
+use std::{cell::Cell, rc::Rc};
+
+#[cfg(windows)]
+mod limits;
+
+fn main() -> io::Result<()> {
+    #[cfg(windows)]
+    limits::install()?;
+    let (tx, requests) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("stardust-input".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let mut line = Vec::new();
+                if input
+                    .by_ref()
+                    .take(MAX_FRAME as u64 + 1)
+                    .read_until(b'\n', &mut line)
+                    .is_err()
+                    || line.last() != Some(&b'\n')
+                    || line.len() > MAX_FRAME
+                    || tx.send(line).is_err()
+                {
+                    return;
+                }
+            }
+        })?;
+    let requests = Rc::new(requests);
+    let pending = Rc::new(Cell::new(None));
+    let mut plugin: Option<Plugin> = None;
+    let mut subscriptions = Value::Null;
+    loop {
+        if let Some(p) = plugin.as_mut()
+            && p.next_timer().is_some_and(|due| due <= Instant::now())
+        {
+            p.poll_timers(Instant::now(), Limits::default().timeout)
+                .map_err(io::Error::other)?;
+        }
+        let line = if let Some(line) = pending.take() {
+            line
+        } else if let Some(p) = plugin.as_mut()
+            && let Some(due) = p.next_timer()
+        {
+            match requests.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        } else {
+            let Ok(line) = requests.recv() else {
+                return Ok(());
+            };
+            line
+        };
+        let args: Vec<Value> = serde_json::from_slice(&line)?;
+        let result = (|| -> Result<Option<Value>, Error> {
+            match (args.as_slice(), plugin.as_mut()) {
+                (
+                    [
+                        Value::String(cmd),
+                        Value::String(source),
+                        Value::Array(config),
+                    ],
+                    None,
+                ) if cmd == "load" => {
+                    let [settings, Value::Array(grants)] = config.as_slice() else {
+                        return Err(Error::Closed);
+                    };
+                    let mut sandbox = Sandbox::new(Limits::default())?;
+                    for grant in grants {
+                        let method = grant.as_str().ok_or(Error::Closed)?.to_owned();
+                        let requests = requests.clone();
+                        let pending = pending.clone();
+                        sandbox.register_json(&method.clone(), move |args| {
+                            {
+                                let mut out = io::stdout().lock();
+                                serde_json::to_writer(
+                                    &mut out,
+                                    &json!({"call":method,"args":args}),
+                                )
+                                .map_err(|_| Error::Closed)?;
+                                writeln!(out)
+                                    .and_then(|_| out.flush())
+                                    .map_err(|_| Error::Closed)?;
+                            }
+                            loop {
+                                let line = requests.recv().map_err(|_| Error::Closed)?;
+                                let reply: Vec<Value> =
+                                    serde_json::from_slice(&line).map_err(|_| Error::Closed)?;
+                                match reply.as_slice() {
+                                    [Value::String(tag), Value::Bool(ok), value]
+                                        if tag == "reply" =>
+                                    {
+                                        return if *ok {
+                                            Ok(value.clone())
+                                        } else {
+                                            Err(Error::Host(
+                                                value
+                                                    .as_str()
+                                                    .unwrap_or("host call failed")
+                                                    .to_owned(),
+                                            ))
+                                        };
+                                    }
+                                    _ if pending.replace(Some(line)).is_some() => {
+                                        return Err(Error::Closed);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        })?;
+                    }
+                    let mut loaded = Plugin::load_with_settings(
+                        sandbox,
+                        &Program::compile(source)?,
+                        settings,
+                        &json!({}),
+                    )?;
+                    loaded.call_optional("start", &[])?;
+                    plugin = Some(loaded);
+                    Ok(None)
+                }
+                ([Value::String(cmd), Value::String(event), data], Some(p)) if cmd == "before" => {
+                    p.before(event, data, Limits::default().timeout)
+                }
+                ([Value::String(cmd), Value::String(event), data], Some(p)) if cmd == "after" => {
+                    p.after(event, data)?;
+                    Ok(None)
+                }
+                ([Value::String(cmd)], Some(p)) if cmd == "stop" => {
+                    p.call_optional("stop", &[])?;
+                    p.settings().map(Some)
+                }
+                _ => Err(Error::Host("invalid worker request".into())),
+            }
+        })();
+        let done = result.is_err() || args.len() == 1;
+        let mut reply = match result {
+            Ok(Some(value)) => json!({"value":value}),
+            Ok(None) => json!({}),
+            Err(e) => json!({"error":e.to_string()}),
+        };
+        if !done && let Some(p) = &plugin {
+            let hooks = json!({"before":p.event_names("gatewayBefore").map_err(io::Error::other)?,"after":p.event_names("gateway").map_err(io::Error::other)?});
+            if hooks != subscriptions {
+                subscriptions = hooks;
+                reply["hooks"] = subscriptions.clone();
+            }
+        }
+        let mut output = io::stdout().lock();
+        serde_json::to_writer(&mut output, &reply)?;
+        writeln!(output)?;
+        output.flush()?;
+        if done {
+            return Ok(());
+        }
+    }
+}
