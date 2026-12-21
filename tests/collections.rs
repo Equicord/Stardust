@@ -1,0 +1,86 @@
+use stardust::{Error, Limits, Sandbox, Value};
+
+#[test]
+fn spread_preserves_evaluation_order() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval(
+            r#"
+        const a = [2,3];
+        const b = [1, ...a, 4, ...new Uint8Array([5]), ..."👋!"];
+        a[0] = 99;
+        b.length === 7 && b[1] === 2 && b[3] === 4 && b[4] === 5 && b[5] === "👋" && b[6] === "!"
+    "#
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(vm.eval(r#"
+        let i = 0;
+        const original = Object.freeze({name: "original", a: 4});
+        const changed = { a: 1, ...original, ...undefined, ...null, [i++]: i, ["na" + "me"]: "changed" };
+        changed[0] === 1 && i === 1 && changed.name === "changed" && changed.a === 4 && original.name === "original"
+    "#).unwrap(),Value::Bool(true));
+}
+
+#[test]
+fn object_spread_copies_indices_but_not_array_length() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let result = vm
+        .eval(
+            r#"
+        const data = {...[1,2,3], ..."ab", ...new Uint8Array([9])};
+        data[0] === 9 && data[1] === "b" && data[2] === 3 && data.length === undefined
+    "#,
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert!(matches!(vm.eval("[...{}]"), Err(Error::Script(_))));
+}
+
+#[test]
+fn spread_obeys_heap_and_instruction_limits() {
+    let mut vm = Sandbox::new(Limits {
+        instructions: 200,
+        ..Limits::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.eval("let a=[]; a[1000000000] = 1; [...a]"),
+        Err(Error::InstructionLimit)
+    ));
+    let mut vm = Sandbox::new(Limits {
+        heap_bytes: 8192,
+        ..Limits::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.eval("[...new Uint8Array(512)]"),
+        Err(Error::HeapLimit)
+    ));
+}
+
+#[test]
+fn iterate_collections_and_truncate_arrays() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval(
+            r#"
+        const m = new Map([["one",1],["two",2]]);
+        const s = new Set(["a","b","a"]);
+        let result = "";
+        for (const [key, value] of m) result += key + value;
+        for (const item of s) result += item;
+        const a = [...s];
+        result === "one1two2ab" && a.pop() === "b" && a.length === 1 && a[1] === undefined
+    "#
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        vm.eval("const [first, second] = '🙂b'; first==='🙂' && second==='b'")
+            .unwrap(),
+        Value::Bool(true)
+    );
+}

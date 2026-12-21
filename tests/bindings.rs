@@ -1,0 +1,57 @@
+use stardust::{Limits, Sandbox, Value};
+
+fn run(source: &str) -> Value {
+    Sandbox::new(Limits::default())
+        .unwrap()
+        .eval(source)
+        .unwrap()
+}
+
+#[test]
+fn nested_bindings_and_computed_keys() {
+    assert_eq!(
+        run("const key='x'; const {[key]:[a,,{n:b}], other=2} = {x:[10,0,{n:30}]}; a+b+other"),
+        Value::Number(42.)
+    );
+    assert_eq!(run("const [a=2,,b=40]=[]; a+b"), Value::Number(42.));
+    assert_eq!(
+        run("let n=0; const {a,b}=(()=>{ n++; return {a:1,b:2}; })(); n+a+b"),
+        Value::Number(4.)
+    );
+}
+
+#[test]
+fn defaults_are_lazy_and_only_replace_undefined() {
+    assert_eq!(
+        run(
+            "let n=0; function f(a=++n,{b=a+1}={}){ return b; } f(null); f(false); f(0); f(undefined); n"
+        ),
+        Value::Number(1.)
+    );
+    assert_eq!(
+        run("const f = ([a=40,b=a+2]=[]) => b; f()"),
+        Value::Number(42.)
+    );
+    assert_eq!(run("const {a=42}={a:null}; a"), Value::Null);
+}
+
+#[test]
+fn loop_and_catch_bindings() {
+    assert_eq!(
+        run("let total=0; for(const [a,{b=2}] of [[10,{}],[20,{b:10}]]) total+=a+b; total"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        run("let x; try{throw {data:[42]}}catch({data:[n]}){x=n} x"),
+        Value::Number(42.)
+    );
+}
+
+#[test]
+fn rest_parameters_preserve_order() {
+    assert_eq!(
+        run("function f(a,...xs){ return a+xs[0]+xs[1]+xs.length; } f(10,20,10)"),
+        Value::Number(42.)
+    );
+    assert_eq!(run("const f=(a,...xs)=>xs.length; f()"), Value::Number(0.));
+}

@@ -1,0 +1,38 @@
+native
+stores me status user guild guilds channel channels cachedDmSummaries unreadChannels activeChannelId windowFocused relationship friends blocked voiceState voiceChannelUsers presence messages message frecency loadFrecency profile
+composer
+commands.uploads
+settings
+images decode canvas encodePng encodeGif
+audio soundpacks addAudioProcessor createAudioPlayer defaultAudioNames identifyAudioType playAudio removeAudioProcessor
+badges addProfileBadge get list removeProfileBadge
+commands generateId list register sendBotMessage unregister
+dataStore clear createStore del delMany entries get getMany keys set setMany update values
+files pickFiles pickJson saveBytes saveJson zipSync
+gateway beforeSend dispatch onSend send
+localSocket connectWs sendUdp
+memberListDecorators addMemberListDecorator refresh removeMemberListDecorator
+messages updateMessage
+notices current dismiss list pop show
+notifications clear delete getLog openLog show
+storage delete get set
+styles deleteTheme getQuickCss list listThemes onThemeChange readTheme setQuickCss writeTheme
+SurfaceClasses addSurfacePropsProvider getSurfaceData isAvailable notifySurfaceClassesChanged
+ui counts list setHidden
+ui.chatBox add list openMenu remove update
+ui.contextMenus add addGlobalPatch addPatch list remove removeGlobalPatch removePatch update
+ui.expressionPicker add list openMenu remove update
+ui.gifPicker add list openMenu remove update
+ui.headerBar addChannelToolbarButton addHeaderBarButton list openMenu remove update
+ui.memberList add list openMenu remove update
+ui.messageAccessories add addMessageAccessory list openMenu remove removeMessageAccessory update
+ui.messageDecorations list openMenu update addMessageDecoration removeMessageDecoration
+ui.messagePopover list openMenu update addMessagePopoverButton removeMessagePopoverButton
+ui.modals alert confirm open
+ui.overlay viewport draw
+PluginManager isPluginEnabled isPluginRequired startPlugin stopPlugin
+ui.profileSections addProfileSection list openMenu removeProfileSection update
+ui.serverList add list openMenu remove update
+ui.userArea add list openMenu remove update
+users get
+userSettings definitions getSetting updateSetting get getAll getProto onChange update

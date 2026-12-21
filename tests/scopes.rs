@@ -1,0 +1,56 @@
+use stardust::{Error, Limits, Program, Sandbox, Value};
+
+fn eval(code: &str) -> Value {
+    Sandbox::new(Limits::default()).unwrap().eval(code).unwrap()
+}
+
+#[test]
+fn var_uses_function_scope_and_hoists_without_overwriting() {
+    assert_eq!(eval("var a=1; { var a=2; } var a; a"), Value::Number(2.0));
+    assert_eq!(
+        eval(
+            "function f(x){ if(false){var hidden=1} var x; return hidden===undefined && x===42 } f(42)"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval("let x=1; function f(){ {var x=3} return x; } f()+x"),
+        Value::Number(4.0)
+    );
+    assert_eq!(
+        eval("{var {n}={n:2}} for(var i of [3,4]){} n+i"),
+        Value::Number(6.0)
+    );
+}
+
+#[test]
+fn loop_closures_capture_their_own_iteration() {
+    assert_eq!(
+        eval("let a=[];for(let i=0;i<3;i++){a[i]=()=>i} a[0]()+a[1]()+a[2]()"),
+        Value::Number(3.0)
+    );
+    assert_eq!(
+        eval("let a=[];for(var i=0;i<3;i++){a[i]=()=>i} a[0]()+a[1]()+a[2]()"),
+        Value::Number(9.0)
+    );
+    assert_eq!(
+        eval("let f; for(let i=0, start=()=>i;i<3;i++){f=start;continue} f()"),
+        Value::Number(0.0)
+    );
+}
+
+#[test]
+fn duplicate_lexical_declarations_fail_before_execution() {
+    for code in [
+        "let n; let n;",
+        "var x; const x=2",
+        "let {a:x,b:x}={}",
+        "if(false){let x; var x;}",
+    ] {
+        assert!(
+            matches!(Program::compile(code), Err(Error::Syntax(_))),
+            "{code}"
+        );
+    }
+    assert_eq!(eval("let x=1;{let x=2} x"), Value::Number(1.0));
+}

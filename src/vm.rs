@@ -1,0 +1,1725 @@
+use crate::{Error, Limits, Program, Value, bytecode::Op};
+use indexmap::IndexMap;
+use serde_json::Value as Json;
+#[path = "buffers.rs"]
+mod buffers;
+#[path = "collections.rs"]
+mod collections;
+#[path = "date.rs"]
+mod date;
+#[path = "intrinsics.rs"]
+mod intrinsics;
+#[path = "jobs.rs"]
+mod jobs;
+#[path = "regexp.rs"]
+mod regexp;
+#[path = "rest.rs"]
+mod rest;
+#[path = "strings.rs"]
+mod strings;
+#[path = "timers.rs"]
+mod timers;
+#[path = "url.rs"]
+mod url;
+use jobs::{Handler, Job, Queue};
+use std::time::{Duration, Instant};
+
+type JsonHost = Box<dyn Fn(&[Json]) -> Result<Json, Error>>;
+type Host = Box<dyn Fn(&[Value]) -> Result<Value, Error>>;
+
+enum Kind {
+    Scope(Option<usize>),
+    Object,
+    Class(usize, usize, bool),
+    Instance(usize),
+    Array,
+    Closure(Program, usize, usize),
+    Host(Host),
+    Timer(Option<bool>),
+    JsonHost(JsonHost),
+    Pending(Vec<Job>),
+    Promise(Result<Value, Value>),
+    NewPromise,
+    Settle(usize, bool),
+    Url,
+    UrlValue,
+    ParamsValue(Option<usize>),
+    SearchParams,
+    UrlMethod(&'static str),
+    Date,
+    DateValue(f64),
+    DateMethod(&'static str),
+    RegExp,
+    RegexTest,
+    Getter(usize),
+    Bound(Box<(usize, Value, Vec<Value>)>),
+    Bind,
+    StringMethod(&'static str),
+    Builtin(&'static str),
+    Proxy(usize, usize),
+    DefinePlugin,
+    Freeze,
+    Keys,
+    Buffer(Vec<u8>),
+    WeakMap(std::collections::HashMap<usize, Value>),
+    View(buffers::View),
+}
+
+#[derive(Default)]
+struct Heap {
+    nodes: Vec<Option<Node>>,
+    free: Vec<usize>,
+    remaining: usize,
+    bind: usize,
+    timers: timers::Timers,
+}
+
+struct Node {
+    frozen: bool,
+    kind: Kind,
+    fields: IndexMap<String, (Value, bool)>,
+}
+
+fn payload(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    }
+}
+
+impl Heap {
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or(Error::HeapLimit)?;
+        Ok(())
+    }
+
+    fn alloc(&mut self, kind: Kind) -> Result<usize, Error> {
+        self.charge(size_of::<Node>() + 32)?;
+        let node = Some(Node {
+            frozen: false,
+            kind,
+            fields: IndexMap::new(),
+        });
+        if let Some(index) = self.free.pop() {
+            self.nodes[index] = node;
+            return Ok(index);
+        }
+        self.nodes.push(node);
+        Ok(self.nodes.len() - 1)
+    }
+
+    fn node(&self, id: usize) -> Result<&Node, Error> {
+        self.nodes
+            .get(id)
+            .and_then(Option::as_ref)
+            .ok_or(Error::InvalidBytecode)
+    }
+
+    fn put(&mut self, id: usize, key: &str, value: Value, mutable: bool) -> Result<(), Error> {
+        let node = self.node(id)?;
+        let existing = node.fields.get(key);
+        if node.frozen || existing.is_some_and(|(_, writable)| !writable) {
+            return Err(Error::Script(format!("cannot assign to {key}")));
+        }
+        let cost = if existing.is_some() {
+            0
+        } else {
+            128 + key.len()
+        };
+        self.charge(cost + payload(&value))?;
+        let node = self.nodes[id].as_mut().ok_or(Error::InvalidBytecode)?;
+        if matches!(node.kind, Kind::Array)
+            && let Ok(index) = key.parse::<u32>()
+            && index < u32::MAX
+            && index.to_string() == key
+            && let Some((Value::Number(length), _)) = node.fields.get_mut("length")
+        {
+            *length = length.max(f64::from(index) + 1.0);
+        }
+        node.fields.insert(key.to_owned(), (value, mutable));
+        Ok(())
+    }
+
+    fn lookup(&self, mut id: usize, key: &str) -> Result<Option<(usize, &Value)>, Error> {
+        loop {
+            let node = self.node(id)?;
+            if let Some((value, _)) = node.fields.get(key) {
+                return Ok(Some((id, value)));
+            }
+            let Kind::Scope(Some(parent)) = node.kind else {
+                return Ok(None);
+            };
+            id = parent;
+        }
+    }
+
+    fn property(&self, parent: &Value, key: &str) -> Result<Value, Error> {
+        let Value::Ref(id) = parent else {
+            return Ok(Value::Undefined);
+        };
+        Ok(self
+            .node(*id)?
+            .fields
+            .get(key)
+            .map_or(Value::Undefined, |(value, _)| value.clone()))
+    }
+
+    fn keys(&mut self, obj: usize) -> Result<Value, Error> {
+        let node = self.node(obj)?;
+        let mut keys: Vec<_> = node
+            .fields
+            .keys()
+            .filter(|key| !(matches!(node.kind, Kind::Array) && *key == "length"))
+            .cloned()
+            .collect();
+        keys.sort_by_key(|key| {
+            key.parse::<u32>()
+                .ok()
+                .filter(|n| n.to_string() == *key)
+                .unwrap_or(u32::MAX)
+        });
+        let array = self.alloc(Kind::Array)?;
+        self.put(array, "length", Value::Number(keys.len() as f64), false)?;
+        for (i, key) in keys.into_iter().enumerate() {
+            self.put(array, &i.to_string(), Value::String(key), true)?;
+        }
+        Ok(Value::Ref(array))
+    }
+
+    fn get(&self, receiver: &Value, key: &str) -> Result<Value, Error> {
+        if key == "bind" && self.type_of(receiver)? == Value::String("function".into()) {
+            return Ok(Value::Ref(self.bind));
+        }
+        if let Value::Ref(id) = receiver {
+            match self.node(*id)?.kind {
+                Kind::Buffer(ref b) if key == "byteLength" => {
+                    return Ok(Value::Number(b.len() as f64));
+                }
+                Kind::View(view) => match key {
+                    "buffer" => return Ok(Value::Ref(view.buffer)),
+                    "byteLength" => return Ok(Value::Number(view.bytes as f64)),
+                    "byteOffset" => return Ok(Value::Number(view.start as f64)),
+                    "length" if view.name != "DataView" => {
+                        return Ok(Value::Number(view.len() as f64));
+                    }
+                    _ if view.name != "DataView" => {
+                        if let Ok(i) = key.parse::<usize>()
+                            && i.to_string() == key
+                        {
+                            return view.read(self, i);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        match receiver {
+            Value::Ref(id)
+                if matches!(self.node(*id)?.kind, Kind::Instance(_))
+                    && !self.node(*id)?.fields.contains_key(key) =>
+            {
+                let Kind::Instance(class) = self.node(*id)?.kind else {
+                    return Err(Error::InvalidBytecode);
+                };
+                let Kind::Class(_, methods, _) = self.node(class)?.kind else {
+                    return Err(Error::InvalidBytecode);
+                };
+                self.property(&Value::Ref(methods), key)
+            }
+            Value::Ref(id)
+                if matches!(self.node(*id)?.kind, Kind::Promise(_) | Kind::Pending(_))
+                    && matches!(key, "then" | "catch") =>
+            {
+                let promise = self.get(&Value::Ref(0), "Promise")?;
+                let proto = self.get(&promise, "prototype")?;
+                self.property(&proto, key)
+            }
+            Value::Ref(id)
+                if matches!(self.node(*id)?.kind, Kind::DateValue(_))
+                    && !self.node(*id)?.fields.contains_key(key) =>
+            {
+                let date = self.get(&Value::Ref(0), "Date")?;
+                let prototype = self.get(&date, "prototype")?;
+                self.property(&prototype, key)
+            }
+            Value::Ref(id)
+                if matches!(self.node(*id)?.kind, Kind::Array)
+                    && !self.node(*id)?.fields.contains_key(key) =>
+            {
+                let array = self.get(&Value::Ref(0), "Array")?;
+                let proto = self.get(&array, "prototype")?;
+                self.property(&proto, key)
+            }
+            Value::Ref(id) => Ok(self
+                .node(*id)?
+                .fields
+                .get(key)
+                .map_or(Value::Undefined, |(v, _)| v.clone())),
+            Value::String(s) if key == "length" => {
+                Ok(Value::Number(s.encode_utf16().count() as f64))
+            }
+            Value::String(s) => {
+                if let Ok(index) = key.parse::<usize>()
+                    && index.to_string() == key
+                {
+                    return match s.encode_utf16().nth(index) {
+                        Some(unit) => Ok(Value::String(
+                            String::from_utf16(&[unit])
+                                .map_err(|_| Error::Unsupported("unpaired surrogate".into()))?,
+                        )),
+                        None => Ok(Value::Undefined),
+                    };
+                }
+                let string = self.get(&Value::Ref(0), "String")?;
+                let proto = self.get(&string, "prototype")?;
+                self.property(&proto, key)
+            }
+            Value::Number(_) => {
+                let number = self.get(&Value::Ref(0), "Number")?;
+                let proto = self.get(&number, "prototype")?;
+                self.property(&proto, key)
+            }
+            Value::Bytes(b) if key == "length" => Ok(Value::Number(b.len() as f64)),
+            Value::Bytes(b) => Ok(key
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| b.get(i))
+                .map_or(Value::Undefined, |n| Value::Number(*n as f64))),
+            Value::Null | Value::Undefined => Err(Error::Script(format!("cannot read {key}"))),
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    fn type_of(&self, value: &Value) -> Result<Value, Error> {
+        let name = match value {
+            Value::Ref(id)
+                if matches!(
+                    self.node(*id)?.kind,
+                    Kind::Host(_)
+                        | Kind::Timer(_)
+                        | Kind::JsonHost(_)
+                        | Kind::Closure(..)
+                        | Kind::Class(..)
+                        | Kind::NewPromise
+                        | Kind::Settle(..)
+                        | Kind::Bind
+                        | Kind::Bound(_)
+                        | Kind::Date
+                        | Kind::DateMethod(_)
+                        | Kind::RegExp
+                        | Kind::RegexTest
+                        | Kind::Url
+                        | Kind::SearchParams
+                        | Kind::UrlMethod(_)
+                        | Kind::StringMethod(_)
+                        | Kind::Builtin(_)
+                        | Kind::DefinePlugin
+                        | Kind::Freeze
+                        | Kind::Keys
+                ) =>
+            {
+                "function"
+            }
+            Value::Ref(_) | Value::Bytes(_) | Value::Null => "object",
+            Value::Undefined => "undefined",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::BigInt(_) => "bigint",
+            Value::String(_) => "string",
+        };
+        Ok(Value::String(name.into()))
+    }
+
+    fn import(&mut self, value: &Json, depth: usize) -> Result<Value, Error> {
+        if depth > 64 {
+            return Err(Error::StackLimit);
+        }
+        Ok(match value {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Number(n) => Value::Number(
+                n.as_f64()
+                    .ok_or_else(|| Error::Script("invalid number".into()))?,
+            ),
+            Json::String(s) => Value::String(s.clone()),
+            Json::Array(items) => {
+                let id = self.alloc(Kind::Array)?;
+                for (i, item) in items.iter().enumerate() {
+                    let v = self.import(item, depth + 1)?;
+                    self.put(id, &i.to_string(), v, true)?;
+                }
+                self.put(id, "length", Value::Number(items.len() as f64), false)?;
+                Value::Ref(id)
+            }
+            Json::Object(items) => {
+                let id = self.alloc(Kind::Object)?;
+                for (key, item) in items {
+                    let v = self.import(item, depth + 1)?;
+                    self.put(id, key, v, true)?;
+                }
+                Value::Ref(id)
+            }
+        })
+    }
+
+    fn export(&self, value: &Value, depth: usize, budget: &mut usize) -> Result<Json, Error> {
+        if depth > 64 {
+            return Err(Error::StackLimit);
+        }
+        *budget = budget
+            .checked_sub(64 + payload(value))
+            .ok_or(Error::HeapLimit)?;
+        Ok(match value {
+            Value::Null | Value::Undefined => Json::Null,
+            Value::Bool(b) => Json::Bool(*b),
+            Value::Number(n) if n.fract() == 0.0 && n.abs() <= 9007199254740991.0 => {
+                Json::from(*n as i64)
+            }
+            Value::Number(n) => Json::from(*n),
+            Value::String(s) => Json::String(s.clone()),
+            Value::Ref(id) => {
+                let node = self.node(*id)?;
+                match node.kind {
+                    Kind::Object => {
+                        let mut map = serde_json::Map::new();
+                        for (key, (item, _)) in &node.fields {
+                            if matches!(item, Value::Undefined) {
+                                continue;
+                            }
+                            *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;
+                            map.insert(key.clone(), self.export(item, depth + 1, budget)?);
+                        }
+                        Json::Object(map)
+                    }
+                    Kind::Array => {
+                        let Value::Number(len) = self.get(value, "length")? else {
+                            return Err(Error::InvalidBytecode);
+                        };
+                        let mut items = Vec::new();
+                        for i in 0..len as usize {
+                            items.push(self.export(
+                                &self.get(value, &i.to_string())?,
+                                depth + 1,
+                                budget,
+                            )?);
+                        }
+                        Json::Array(items)
+                    }
+                    _ => return Err(Error::Script("expected JSON data".into())),
+                }
+            }
+            _ => return Err(Error::Script("expected JSON data".into())),
+        })
+    }
+
+    fn collect(
+        &mut self,
+        plugin: Option<usize>,
+        result: &Value,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut todo = vec![0, self.bind];
+        todo.extend(plugin);
+        if let Value::Ref(id) = result {
+            todo.push(*id);
+        }
+        let mut programs = std::collections::HashSet::new();
+        let mut weak = std::collections::HashMap::<usize, Vec<usize>>::new();
+        let mut used = self.timers.trace(&mut todo);
+        while let Some(id) = todo.pop() {
+            let node = self.node(id)?;
+            if std::mem::replace(&mut seen[id], true) {
+                continue;
+            }
+            used += size_of::<Node>() + 32;
+            if let Some(values) = weak.remove(&id) {
+                todo.extend(values)
+            }
+            if let Kind::WeakMap(entries) = &node.kind {
+                used += entries.capacity() * (size_of::<Value>() + 32);
+                for (&key, value) in entries {
+                    used += payload(value);
+                    if let Value::Ref(target) = value {
+                        if seen[key] {
+                            todo.push(*target)
+                        } else {
+                            weak.entry(key).or_default().push(*target)
+                        }
+                    }
+                }
+            }
+            if let Kind::Closure(program, ..) = &node.kind
+                && programs.insert(program.0.as_ptr())
+            {
+                used += program.1;
+            }
+            if let Kind::Buffer(bytes) = &node.kind {
+                used += bytes.capacity();
+            }
+            if let Kind::View(view) = node.kind {
+                todo.push(view.buffer);
+            }
+            if let Kind::Proxy(target, traps) = node.kind {
+                todo.extend([target, traps]);
+            }
+            if let Kind::Instance(class) = node.kind {
+                todo.push(class)
+            }
+            if let Kind::Class(ctor, methods, _) = node.kind {
+                todo.extend([ctor, methods])
+            }
+            if let Kind::Getter(getter) = node.kind {
+                todo.push(getter);
+            }
+            if let Kind::Bound(bound) = &node.kind {
+                todo.push(bound.0);
+                for v in std::iter::once(&bound.1).chain(&bound.2) {
+                    used += size_of::<Value>() + payload(v);
+                    if let Value::Ref(id) = v {
+                        todo.push(*id);
+                    }
+                }
+            }
+            if let Kind::Pending(waiting) = &node.kind {
+                used += waiting.capacity() * size_of::<Job>();
+                for job in waiting {
+                    todo.push(job.frame.scope);
+                    todo.extend(job.frame.promise);
+                    todo.extend(job.handlers.iter().map(|h| h.1));
+                    used += job.handlers.capacity() * size_of::<Handler>()
+                        + job.stack.capacity() * size_of::<Value>();
+                    if programs.insert(job.frame.program.0.as_ptr()) {
+                        used += job.frame.program.1;
+                    }
+                    for value in &job.stack {
+                        used += payload(value);
+                        if let Value::Ref(id) = value {
+                            todo.push(*id);
+                        }
+                    }
+                }
+            }
+            if let Kind::Promise(Ok(value) | Err(value)) = &node.kind {
+                used += payload(value);
+                if let Value::Ref(i) = value {
+                    todo.push(*i);
+                }
+            }
+            if let Kind::Scope(Some(parent))
+            | Kind::Settle(parent, _)
+            | Kind::ParamsValue(Some(parent))
+            | Kind::Closure(_, _, parent) = node.kind
+            {
+                todo.push(parent);
+            }
+            for (key, (value, _)) in &node.fields {
+                used += 128 + key.len() + payload(value);
+                if let Value::Ref(i) = value {
+                    todo.push(*i);
+                }
+            }
+        }
+        self.free.clear();
+        for (i, slot) in self.nodes.iter_mut().enumerate() {
+            if !seen[i] {
+                *slot = None;
+                self.free.push(i);
+            } else if let Some(Node {
+                kind: Kind::WeakMap(entries),
+                ..
+            }) = slot
+            {
+                entries.retain(|key, _| seen[*key]);
+            }
+        }
+        self.remaining = limit.checked_sub(used).ok_or(Error::HeapLimit)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Frame {
+    promise: Option<usize>,
+    program: Program,
+    function: usize,
+    pc: usize,
+    scope: usize,
+    base: usize,
+}
+
+pub struct Sandbox {
+    pub(crate) limits: Limits,
+    heap: Heap,
+    plugin: Option<usize>,
+    closed: bool,
+}
+
+impl Sandbox {
+    pub fn new(limits: Limits) -> Result<Self, Error> {
+        if limits.timeout.is_zero()
+            || limits.stack_bytes == 0
+            || limits.heap_bytes == 0
+            || limits.instructions == 0
+        {
+            return Err(Error::InvalidLimits);
+        }
+        let mut heap = Heap {
+            remaining: Limits::default().heap_bytes,
+            ..Heap::default()
+        };
+        let global = heap.alloc(Kind::Scope(None))?;
+        heap.bind = heap.alloc(Kind::Bind)?;
+        let object = heap.alloc(Kind::Object)?;
+        let freeze = heap.alloc(Kind::Freeze)?;
+        heap.put(global, "Object", Value::Ref(object), false)?;
+        heap.put(object, "freeze", Value::Ref(freeze), false)?;
+        let keys = heap.alloc(Kind::Keys)?;
+        heap.put(object, "keys", Value::Ref(keys), false)?;
+        let date = heap.alloc(Kind::Date)?;
+        heap.put(global, "Date", Value::Ref(date), false)?;
+        for name in ["now", "parse", "UTC"] {
+            let func = heap.alloc(Kind::DateMethod(name))?;
+            heap.put(date, name, Value::Ref(func), false)?;
+        }
+        let regex = heap.alloc(Kind::RegExp)?;
+        heap.put(global, "RegExp", Value::Ref(regex), false)?;
+        for (key, kind) in [("URL", Kind::Url), ("URLSearchParams", Kind::SearchParams)] {
+            let constructor = heap.alloc(kind)?;
+            heap.put(global, key, Value::Ref(constructor), false)?;
+            if key == "URL" {
+                for name in ["parse", "canParse"] {
+                    let method = heap.alloc(Kind::UrlMethod(name))?;
+                    heap.put(constructor, name, Value::Ref(method), false)?;
+                }
+            }
+        }
+
+        let promise = heap.alloc(Kind::NewPromise)?;
+        for (name, value) in [
+            ("Promise", Value::Ref(promise)),
+            ("globalThis", Value::Ref(global)),
+            ("this", Value::Ref(global)),
+            ("undefined", Value::Undefined),
+            ("NaN", Value::Number(f64::NAN)),
+            ("Infinity", Value::Number(f64::INFINITY)),
+        ] {
+            heap.put(global, name, value, false)?;
+        }
+        heap.intrinsics()?;
+        for (name, repeat) in [
+            ("setTimeout", Some(false)),
+            ("setInterval", Some(true)),
+            ("clearTimeout", None),
+            ("clearInterval", None),
+        ] {
+            let id = heap.alloc(Kind::Timer(repeat))?;
+            heap.put(global, name, Value::Ref(id), false)?;
+        }
+        let mut vm = Self {
+            limits: Limits::default(),
+            heap,
+            plugin: None,
+            closed: false,
+        };
+        thread_local! {
+            static BUILTINS: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
+        }
+        BUILTINS.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        let baseline = vm.limits.heap_bytes - vm.heap.remaining;
+        vm.limits = limits;
+        vm.limits.heap_bytes = limits
+            .heap_bytes
+            .checked_add(baseline)
+            .ok_or(Error::InvalidLimits)?;
+        vm.heap
+            .collect(None, &Value::Undefined, vm.limits.heap_bytes)?;
+        Ok(vm)
+    }
+
+    pub fn register(
+        &mut self,
+        path: &str,
+        callback: impl Fn(&[Value]) -> Result<Value, Error> + 'static,
+    ) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.install(path, Kind::Host(Box::new(callback)))
+    }
+
+    pub fn register_json(
+        &mut self,
+        path: &str,
+        callback: impl Fn(&[Json]) -> Result<Json, Error> + 'static,
+    ) -> Result<(), Error> {
+        self.install(path, Kind::JsonHost(Box::new(callback)))
+    }
+
+    fn install(&mut self, path: &str, kind: Kind) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let mut parent = 0;
+        let mut parts = path.split('.').peekable();
+        while let Some(key) = parts.next() {
+            if key.is_empty() {
+                return Err(Error::Host("empty host name".into()));
+            }
+            if parts.peek().is_none() {
+                let id = self.heap.alloc(kind)?;
+                return self.heap.put(parent, key, Value::Ref(id), false);
+            }
+            parent = match self.heap.get(&Value::Ref(parent), key)? {
+                Value::Undefined => {
+                    let id = self.heap.alloc(Kind::Object)?;
+                    self.heap.put(parent, key, Value::Ref(id), false)?;
+                    id
+                }
+                Value::Ref(id) => id,
+                _ => return Err(Error::Host("invalid host namespace".into())),
+            };
+        }
+        Err(Error::Host("invalid host name".into()))
+    }
+
+    pub fn eval(&mut self, source: &str) -> Result<Value, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if source.len() > self.heap.remaining {
+            return Err(Error::HeapLimit);
+        }
+        self.execute(&Program::compile(source)?)
+    }
+
+    pub fn execute(&mut self, program: &Program) -> Result<Value, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.heap.charge(program.1)?;
+        for name in &program.0[0].vars {
+            if !self.heap.node(0)?.fields.contains_key(name) {
+                self.heap.put(0, name, Value::Undefined, true)?;
+            }
+        }
+        self.run(
+            Frame {
+                promise: None,
+                program: program.clone(),
+                function: 0,
+                pc: 0,
+                scope: 0,
+                base: 0,
+            },
+            self.limits.timeout,
+        )
+    }
+
+    pub(crate) fn load_plugin(
+        &mut self,
+        program: &Program,
+        current: &Json,
+        legacy: &Json,
+    ) -> Result<Value, Error> {
+        let settings = self.heap.alloc(Kind::Object)?;
+        for (key, values) in [("current", current), ("legacy", legacy)] {
+            let data = self.heap.import(values, 0)?;
+            self.heap.put(settings, key, data, false)?;
+        }
+        self.heap
+            .put(0, "pluginSettings", Value::Ref(settings), false)?;
+        let id = self.heap.alloc(Kind::DefinePlugin)?;
+        self.heap.put(0, "definePlugin", Value::Ref(id), false)?;
+        let api = match self.heap.get(&Value::Ref(0), "equicord")? {
+            Value::Ref(id) => id,
+            Value::Undefined => {
+                let api = self.heap.alloc(Kind::Object)?;
+                self.heap.put(0, "equicord", Value::Ref(api), false)?;
+                api
+            }
+            _ => return Err(Error::Host("invalid equicord namespace".into())),
+        };
+        self.heap.put(api, "definePlugin", Value::Ref(id), false)?;
+        for line in include_str!("equicord.api").lines() {
+            let mut parts = line.split_whitespace();
+            let Some(namespace) = parts.next() else {
+                continue;
+            };
+            let mut parent = api;
+            for key in namespace.split('.') {
+                parent = match self.heap.get(&Value::Ref(parent), key)? {
+                    Value::Ref(id) => id,
+                    Value::Undefined => {
+                        let child = self.heap.alloc(Kind::Object)?;
+                        self.heap.put(parent, key, Value::Ref(child), false)?;
+                        child
+                    }
+                    _ => return Err(Error::Host(format!("invalid namespace {namespace}"))),
+                };
+            }
+            if let Some((read, write)) = match namespace {
+                "storage" => Some(("readStorage", "writeStorage")),
+                "dataStore" => Some(("readDataStore", "writeDataStore")),
+                _ => None,
+            } && let Value::Ref(host) = self.heap.get(&Value::Ref(0), "host")?
+                && self.heap.node(host)?.fields.contains_key(read)
+                && self.heap.node(host)?.fields.contains_key(write)
+            {
+                continue;
+            }
+            for key in parts {
+                if self.heap.node(parent)?.fields.contains_key(key) {
+                    continue;
+                }
+                let path = format!("equicord.{namespace}.{key}");
+                let denied = self.heap.alloc(Kind::Host(Box::new(move |_| {
+                    Err(Error::Host(format!("{path} is not granted")))
+                })))?;
+                self.heap.put(parent, key, Value::Ref(denied), false)?;
+            }
+        }
+        thread_local! {
+            static PRELUDE: Result<Program, Error> = Program::compile(include_str!("equicord.js"));
+        }
+        PRELUDE.with(|prelude| self.execute(prelude.as_ref().map_err(Clone::clone)?))?;
+        self.execute(program)?;
+        self.plugin.map(Value::Ref).ok_or(Error::MissingPlugin)
+    }
+
+    pub(crate) fn settings(&self) -> Result<Json, Error> {
+        let settings = self.heap.get(&Value::Ref(0), "pluginSettings")?;
+        let current = self.heap.get(&settings, "current")?;
+        let mut budget = self.heap.remaining;
+        self.heap.export(&current, 0, &mut budget)
+    }
+
+    pub(crate) fn event_names(&self, receiver: &Value, group: &str) -> Result<Vec<String>, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if !matches!(group, "gatewayBefore" | "gateway") {
+            return Err(Error::Host("invalid event group".into()));
+        }
+        let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
+        let mut names = indexmap::IndexSet::new();
+        for owner in [receiver, &extra] {
+            if let Value::Ref(id) = self.heap.property(owner, group)? {
+                for (key, (value, _)) in &self.heap.node(id)?.fields {
+                    if !matches!(value, Value::Undefined) {
+                        names.insert(key.clone());
+                    }
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        receiver: &Value,
+        group: &str,
+        event: &str,
+        data: &Json,
+        timeout: Duration,
+    ) -> Result<Option<Json>, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let start = Instant::now();
+        let timeout = timeout.min(self.limits.timeout);
+        if timeout.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
+        let wildcard = if event.starts_with("equicord:out:") {
+            Some("equicord:out:*")
+        } else if event.starts_with("equicord:") {
+            None
+        } else {
+            Some("*")
+        };
+        let mut answer = None;
+        for key in std::iter::once(event).chain(wildcard.filter(|key| *key != event)) {
+            for owner in [receiver, &extra] {
+                let hooks = self.heap.property(owner, group)?;
+                let Value::Ref(id) = self.heap.property(&hooks, key)? else {
+                    continue;
+                };
+                self.closed = true;
+                let input = self.heap.import(answer.as_ref().unwrap_or(data), 0)?;
+                let frame = self.frame(
+                    id,
+                    receiver.clone(),
+                    &[input, Value::String(event.into())],
+                    0,
+                )?;
+                self.closed = false;
+                let result = self.run(frame, timeout.saturating_sub(start.elapsed()))?;
+                self.closed = true;
+                if group == "gatewayBefore" && !matches!(result, Value::Undefined) {
+                    let mut budget = self.heap.remaining;
+                    answer = Some(self.heap.export(&result, 0, &mut budget)?);
+                }
+                if start.elapsed() >= timeout {
+                    return Err(Error::Timeout);
+                }
+                self.closed = false;
+                if answer == Some(Json::Bool(false)) {
+                    return Ok(answer);
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        timeout: Duration,
+        receiver: Value,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if timeout.is_zero() {
+            return Err(Error::Timeout);
+        }
+        if args.iter().any(|v| matches!(v, Value::Ref(_))) {
+            return Err(Error::Host("cannot import object references".into()));
+        }
+        let id = match self.heap.get(&receiver, method)? {
+            Value::Ref(id) => id,
+            Value::Undefined => return Ok(None),
+            _ => return Err(Error::Script(format!("{method} is not a function"))),
+        };
+        self.closed = true;
+        let frame = self.frame(id, receiver, args, 0)?;
+        self.closed = false;
+        self.run(frame, timeout.min(self.limits.timeout)).map(Some)
+    }
+
+    fn frame(
+        &mut self,
+        id: usize,
+        receiver: Value,
+        args: &[Value],
+        base: usize,
+    ) -> Result<Frame, Error> {
+        let Kind::Closure(program, index, parent) = &self.heap.node(id)?.kind else {
+            return Err(Error::Script("not a function".into()));
+        };
+        let (program, function, parent) = (program.clone(), *index, *parent);
+        let f = &program.0[function];
+        let scope = self.heap.alloc(Kind::Scope(Some(parent)))?;
+        if !f.arrow {
+            self.heap.put(scope, "this", receiver, false)?;
+        }
+        for (i, name) in f.params.iter().enumerate() {
+            self.heap.put(
+                scope,
+                name,
+                args.get(i).cloned().unwrap_or(Value::Undefined),
+                true,
+            )?;
+        }
+        if let Some(name) = &f.rest {
+            let extras = args.get(f.params.len()..).unwrap_or_default();
+            let array = self.heap.alloc(Kind::Array)?;
+            for (index, value) in extras.iter().enumerate() {
+                self.heap
+                    .put(array, &index.to_string(), value.clone(), true)?;
+            }
+            self.heap
+                .put(array, "length", Value::Number(extras.len() as f64), false)?;
+            self.heap.put(scope, name, Value::Ref(array), true)?;
+        }
+        for name in &f.vars {
+            if !self.heap.node(scope)?.fields.contains_key(name) {
+                self.heap.put(scope, name, Value::Undefined, true)?;
+            }
+        }
+        let promise = if f.is_async {
+            Some(self.heap.alloc(Kind::Pending(Vec::new()))?)
+        } else {
+            None
+        };
+        Ok(Frame {
+            promise,
+            program,
+            function,
+            pc: 0,
+            scope,
+            base,
+        })
+    }
+
+    fn run(&mut self, frame: Frame, timeout: Duration) -> Result<Value, Error> {
+        self.run_with_fuel(frame, timeout, &mut (0..self.limits.instructions))
+    }
+
+    fn run_with_fuel(
+        &mut self,
+        frame: Frame,
+        timeout: Duration,
+        fuel: &mut std::ops::Range<u64>,
+    ) -> Result<Value, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let end = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidLimits)?;
+        self.closed = true;
+        let mut queue = Queue::default();
+        let first = Job {
+            frame,
+            stack: Vec::new(),
+            handlers: Vec::new(),
+            awaited: Value::Undefined,
+        };
+        let result = self.run_job(first, &mut queue, fuel, end)?;
+        while let Some(job) = queue.ready.pop_front() {
+            self.run_job(job, &mut queue, fuel, end)?;
+        }
+        let value = if let Value::Ref(id) = result {
+            match &self.heap.node(id)?.kind {
+                Kind::Promise(Ok(v)) => v.clone(),
+                Kind::Promise(Err(v)) => {
+                    return Err(Error::Script(
+                        v.text().unwrap_or_else(|_| "promise rejected".into()),
+                    ));
+                }
+                Kind::Pending(_) => return Err(Error::Script("unresolved promise".into())),
+                _ => result,
+            }
+        } else {
+            result
+        };
+        if !queue.rejected.is_empty() {
+            return Err(Error::Script("unhandled promise rejection".into()));
+        }
+        self.heap
+            .collect(self.plugin, &value, self.limits.heap_bytes)?;
+        if Instant::now() >= end {
+            return Err(Error::Timeout);
+        }
+        self.closed = false;
+        Ok(value)
+    }
+
+    fn run_job(
+        &mut self,
+        job: Job,
+        queue: &mut Queue,
+        fuel: &mut std::ops::Range<u64>,
+        end: Instant,
+    ) -> Result<Value, Error> {
+        let Job {
+            mut frame,
+            mut stack,
+            mut handlers,
+            awaited,
+        } = job;
+        let mut callers: Vec<Frame> = Vec::new();
+        let mut rejection = None;
+        if frame.pc != 0 {
+            let value = if let Value::Ref(id) = awaited
+                && let Kind::Promise(state) = &self.heap.node(id)?.kind
+            {
+                state.clone()
+            } else {
+                Ok(awaited)
+            };
+            match value {
+                Ok(v) => {
+                    self.heap.charge(payload(&v))?;
+                    stack.push(v);
+                }
+                Err(v) => rejection = Some(v),
+            }
+        }
+        let mut thrown = None;
+        'execute: loop {
+            let outcome = (|| {
+                if let Some(value) = rejection.take() {
+                    thrown = Some(value);
+                    return Err(Error::Script("promise rejected".into()));
+                }
+                while fuel.next().is_some() {
+                    if Instant::now() >= end {
+                        return Err(Error::Timeout);
+                    }
+                    if handlers.len() * size_of::<[usize; 4]>()
+                        + (callers.len() + 1) * size_of::<Frame>()
+                        + stack.len() * size_of::<Value>()
+                        > self.limits.stack_bytes
+                    {
+                        return Err(Error::StackLimit);
+                    }
+                    let program = frame.program.clone();
+                    let op = program.0[frame.function]
+                        .code
+                        .get(frame.pc)
+                        .ok_or(Error::InvalidBytecode)?;
+                    frame.pc += 1;
+                    let pop = |stack: &mut Vec<Value>| stack.pop().ok_or(Error::InvalidBytecode);
+                    let result = match op {
+                        Op::Undefined => Value::Undefined,
+                        Op::Null => Value::Null,
+                        Op::Number(n) => Value::Number(*n),
+                        Op::String(s) => Value::String(s.clone()),
+                        Op::Bool(b) => Value::Bool(*b),
+                        Op::Pop => {
+                            pop(&mut stack)?;
+                            continue;
+                        }
+                        Op::Dup(distance) => stack
+                            .get(
+                                stack
+                                    .len()
+                                    .checked_sub(distance + 1)
+                                    .ok_or(Error::InvalidBytecode)?,
+                            )
+                            .ok_or(Error::InvalidBytecode)?
+                            .clone(),
+                        Op::SaveOld => {
+                            let start = stack.len().checked_sub(3).ok_or(Error::InvalidBytecode)?;
+                            let old = stack.last().ok_or(Error::InvalidBytecode)?.clone();
+                            stack.insert(start, old);
+                            continue;
+                        }
+                        Op::Dup2 => {
+                            let i = stack.len().checked_sub(2).ok_or(Error::InvalidBytecode)?;
+                            self.heap
+                                .charge(payload(&stack[i]) + payload(&stack[i + 1]))?;
+                            stack.extend_from_within(i..);
+                            continue;
+                        }
+                        Op::BigInt(n) => Value::BigInt(*n),
+                        Op::Load(key) => self
+                            .heap
+                            .lookup(frame.scope, key)?
+                            .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
+                            .1
+                            .clone(),
+                        Op::TypeofName(key) => {
+                            let v = self
+                                .heap
+                                .lookup(frame.scope, key)?
+                                .map_or(&Value::Undefined, |(_, v)| v);
+                            self.heap.type_of(v)?
+                        }
+                        Op::Declare(key, mutable) => {
+                            let v = pop(&mut stack)?;
+                            self.heap.put(frame.scope, key, v, *mutable)?;
+                            continue;
+                        }
+                        Op::Store(key) => {
+                            let (scope, _) = self
+                                .heap
+                                .lookup(frame.scope, key)?
+                                .ok_or_else(|| Error::Script(format!("{key} is not defined")))?;
+                            self.heap.put(
+                                scope,
+                                key,
+                                stack.last().ok_or(Error::InvalidBytecode)?.clone(),
+                                true,
+                            )?;
+                            continue;
+                        }
+                        Op::Enter => {
+                            frame.scope = self.heap.alloc(Kind::Scope(Some(frame.scope)))?;
+                            continue;
+                        }
+                        Op::Leave => {
+                            let Kind::Scope(Some(parent)) = self.heap.node(frame.scope)?.kind
+                            else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            frame.scope = parent;
+                            continue;
+                        }
+                        Op::Binary(op) => {
+                            let right = pop(&mut stack)?;
+                            let left = pop(&mut stack)?;
+                            if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
+                                let Value::Ref(class) = right else {
+                                    return Err(Error::Script("expected constructor".into()));
+                                };
+                                let mut result = false;
+                                if let Value::Ref(id) = left
+                                    && let Kind::Instance(actual) = self.heap.node(id)?.kind
+                                {
+                                    result = actual == class
+                                        || (matches!(
+                                            self.heap.node(actual)?.kind,
+                                            Kind::Class(_, _, true)
+                                        ) && self.heap.get(&Value::Ref(0), "Error")? == right);
+                                }
+                                Value::Bool(result)
+                            } else {
+                                left.binary(*op, right)?
+                            }
+                        }
+                        Op::Unary(op) => {
+                            let value = pop(&mut stack)?;
+                            if op.is_typeof() {
+                                self.heap.type_of(&value)?
+                            } else {
+                                value.unary(*op)?
+                            }
+                        }
+                        Op::Keys => match pop(&mut stack)? {
+                            Value::Ref(id) => self.heap.keys(id)?,
+                            Value::Null | Value::Undefined => {
+                                let empty = self.heap.alloc(Kind::Object)?;
+                                self.heap.keys(empty)?
+                            }
+                            _ => return Err(Error::Unsupported("primitive enumeration".into())),
+                        },
+                        Op::Iterate => {
+                            let source = pop(&mut stack)?;
+                            if let Value::Ref(id) = source
+                                && matches!(self.heap.node(id)?.kind, Kind::Object)
+                                && let Value::Ref(registry) =
+                                    self.heap.get(&Value::Ref(0), "collectionIterators")?
+                                && let Kind::WeakMap(entries) = &self.heap.node(registry)?.kind
+                                && let Some(Value::Ref(method)) = entries.get(&id)
+                            {
+                                let next = self.frame(*method, source, &[], stack.len())?;
+                                callers.push(std::mem::replace(&mut frame, next));
+                                continue;
+                            }
+                            if matches!(source, Value::String(_)) {
+                                let array = self.heap.import(&serde_json::json!([]), 0)?;
+                                self.heap.spread_array(&array, &source, fuel)?;
+                                array
+                            } else {
+                                source
+                            }
+                        }
+                        Op::Next(end) => {
+                            let [.., source, Value::Number(index)] = stack.as_mut_slice() else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            if !matches!(source, Value::Bytes(_))
+                                && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
+                            {
+                                return Err(Error::Unsupported("non-array iteration".into()));
+                            }
+                            let Value::Number(len) = self.heap.get(source, "length")? else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            if *index >= len {
+                                frame.pc = *end;
+                                continue;
+                            }
+                            let value = self.heap.get(source, &index.to_string())?;
+                            *index += 1.0;
+                            value
+                        }
+                        Op::Jump(pc) => {
+                            frame.pc = *pc;
+                            continue;
+                        }
+                        Op::JumpFalse(pc) | Op::JumpTrue(pc) | Op::JumpNotNullish(pc) => {
+                            let v = pop(&mut stack)?;
+                            let jump = match op {
+                                Op::JumpFalse(_) => !v.truthy(),
+                                Op::JumpTrue(_) => v.truthy(),
+                                _ => !matches!(v, Value::Null | Value::Undefined),
+                            };
+                            if jump {
+                                frame.pc = *pc;
+                            }
+                            continue;
+                        }
+                        Op::Class(error) => {
+                            let (Value::Ref(ctor), Value::Ref(methods)) =
+                                (pop(&mut stack)?, pop(&mut stack)?)
+                            else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            Value::Ref(self.heap.alloc(Kind::Class(ctor, methods, *error))?)
+                        }
+                        Op::Construct(builtin) => {
+                            let Value::Ref(id) = pop(&mut stack)? else {
+                                return Err(Error::Script("expected constructor".into()));
+                            };
+                            if let Kind::Class(ctor, ..) = self.heap.node(id)?.kind {
+                                stack.push(Value::Ref(self.heap.alloc(Kind::Instance(id))?));
+                                Value::Ref(ctor)
+                            } else if *builtin {
+                                stack.push(Value::Undefined);
+                                Value::Ref(id)
+                            } else {
+                                return Err(Error::Unsupported("constructor".into()));
+                            }
+                        }
+                        Op::Closure(index) => Value::Ref(self.heap.alloc(Kind::Closure(
+                            program.clone(),
+                            *index,
+                            frame.scope,
+                        ))?),
+                        Op::Object(keys) => {
+                            let id = self.heap.alloc(Kind::Object)?;
+                            let start = stack
+                                .len()
+                                .checked_sub(keys.len())
+                                .ok_or(Error::InvalidBytecode)?;
+                            for (k, v) in keys.iter().zip(stack.drain(start..)) {
+                                self.heap.put(id, k, v, true)?;
+                            }
+                            Value::Ref(id)
+                        }
+                        Op::Array(len) => {
+                            let id = self.heap.alloc(Kind::Array)?;
+                            let start = stack
+                                .len()
+                                .checked_sub(*len)
+                                .ok_or(Error::InvalidBytecode)?;
+                            for (i, v) in stack.drain(start..).enumerate() {
+                                self.heap.put(id, &i.to_string(), v, true)?;
+                            }
+                            self.heap
+                                .put(id, "length", Value::Number(*len as f64), false)?;
+                            Value::Ref(id)
+                        }
+                        Op::DropReference => {
+                            let value = pop(&mut stack)?;
+                            pop(&mut stack)?;
+                            pop(&mut stack)?;
+                            value
+                        }
+                        Op::Get | Op::PrepareMethod => {
+                            let key = pop(&mut stack)?.text()?;
+                            let receiver = pop(&mut stack)?;
+                            if matches!(op, Op::PrepareMethod) {
+                                stack.push(receiver.clone());
+                            }
+                            let value = if let Value::Ref(id) = receiver
+                                && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
+                            {
+                                let handler = Value::Ref(traps);
+                                if let Value::Ref(func) = self.heap.get(&handler, "get")? {
+                                    let next = self.frame(
+                                        func,
+                                        handler,
+                                        &[Value::Ref(target), Value::String(key), receiver],
+                                        stack.len(),
+                                    )?;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue;
+                                }
+                                self.heap.get(&Value::Ref(target), &key)?
+                            } else {
+                                self.heap.get(&receiver, &key)?
+                            };
+                            if let Value::Ref(id) = value
+                                && let Kind::Getter(getter) = self.heap.node(id)?.kind
+                            {
+                                let next = self.frame(getter, receiver, &[], stack.len())?;
+                                callers.push(std::mem::replace(&mut frame, next));
+                                continue;
+                            }
+                            value
+                        }
+                        Op::Getter | Op::Set => {
+                            let value = pop(&mut stack)?;
+                            let key = pop(&mut stack)?.text()?;
+                            let Value::Ref(id) = pop(&mut stack)? else {
+                                return Err(Error::Script("expected object".into()));
+                            };
+                            if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
+                                return Err(Error::Unsupported("proxy write".into()));
+                            }
+                            if matches!(op, Op::Getter) {
+                                let Value::Ref(func) = value else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                let getter = self.heap.alloc(Kind::Getter(func))?;
+                                self.heap.put(id, &key, Value::Ref(getter), false)?;
+                            } else {
+                                if key == "length"
+                                    && matches!(self.heap.node(id)?.kind, Kind::Array)
+                                {
+                                    let len = value.number()?;
+                                    if len.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&len)
+                                    {
+                                        return Err(Error::Script("invalid array length".into()));
+                                    }
+                                    let node = self.heap.nodes[id]
+                                        .as_mut()
+                                        .ok_or(Error::InvalidBytecode)?;
+                                    if node.frozen {
+                                        return Err(Error::Script(
+                                            "cannot assign to length".into(),
+                                        ));
+                                    }
+                                    if fuel.nth(node.fields.len()).is_none() {
+                                        return Err(Error::InstructionLimit);
+                                    }
+                                    node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==*k));
+                                    node.fields.insert(key, (Value::Number(len), false));
+                                } else if let Kind::View(view) = self.heap.node(id)?.kind {
+                                    if view.name == "DataView" {
+                                        return Err(Error::Script("invalid view property".into()));
+                                    }
+                                    let i = key
+                                        .parse::<usize>()
+                                        .map_err(|_| Error::Script("invalid array index".into()))?;
+                                    view.set(&mut self.heap, i, &value)?;
+                                } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
+                                    self.heap.url_set(id, &key, &value)?;
+                                } else {
+                                    self.heap.put(id, &key, value.clone(), true)?;
+                                }
+                            }
+                            value
+                        }
+
+                        Op::SpreadObject | Op::SpreadArray | Op::Append => {
+                            let source = pop(&mut stack)?;
+                            let target = stack.last().ok_or(Error::InvalidBytecode)?;
+                            match op {
+                                Op::SpreadObject => {
+                                    self.heap.spread_object(target, &source, fuel)?
+                                }
+                                Op::SpreadArray => self.heap.spread_array(target, &source, fuel)?,
+                                _ => self.heap.append(target, &source)?,
+                            }
+                            continue;
+                        }
+                        Op::KeepKey | Op::ObjectRest(_) | Op::ArrayRest => {
+                            self.heap.rest(op, &mut stack, fuel)?;
+                            continue;
+                        }
+                        Op::Call(_) | Op::Invoke(_) | Op::CallSpread(_) => {
+                            let mut args = self.heap.arguments(op, &mut stack, fuel)?;
+                            if args.len() > self.limits.stack_bytes / size_of::<Value>() {
+                                return Err(Error::StackLimit);
+                            }
+                            let target = pop(&mut stack)?;
+                            let (callee, mut receiver) =
+                                if matches!(op, Op::Invoke(_) | Op::CallSpread(true)) {
+                                    (target, pop(&mut stack)?)
+                                } else {
+                                    (target, Value::Undefined)
+                                };
+                            let Value::Ref(mut id) = callee else {
+                                return Err(Error::Script("not a function".into()));
+                            };
+                            while let Kind::Bound(bound) = &self.heap.node(id)?.kind {
+                                if fuel.nth(args.len()).is_none() {
+                                    return Err(Error::InstructionLimit);
+                                }
+                                if (args.len() + bound.2.len()) * size_of::<Value>()
+                                    > self.limits.stack_bytes
+                                {
+                                    return Err(Error::StackLimit);
+                                }
+                                let (target, context, mut prefix) = *bound.clone();
+                                self.heap.charge(
+                                    payload(&context)
+                                        + prefix
+                                            .iter()
+                                            .map(|v| payload(v) + size_of::<Value>())
+                                            .sum::<usize>(),
+                                )?;
+                                prefix.append(&mut args);
+                                args = prefix;
+                                receiver = context;
+                                id = target;
+                            }
+                            match &self.heap.node(id)?.kind {
+                                Kind::Timer(repeat) => self.heap.timer(*repeat, &args)?,
+                                Kind::Bind => {
+                                    let Value::Ref(target) = receiver else {
+                                        return Err(Error::Script(
+                                            "bind requires a function".into(),
+                                        ));
+                                    };
+                                    let mut args = args.into_iter();
+                                    let context = args.next().unwrap_or(Value::Undefined);
+                                    let prefix: Vec<_> = args.collect();
+                                    self.heap.charge(prefix.len() * size_of::<Value>())?;
+                                    Value::Ref(
+                                        self.heap.alloc(Kind::Bound(Box::new((
+                                            target, context, prefix,
+                                        ))))?,
+                                    )
+                                }
+                                Kind::Url => self.heap.url(&args)?,
+                                Kind::SearchParams => self.heap.search_params(&args)?,
+                                Kind::UrlMethod(method) => {
+                                    self.heap.url_method(method, &receiver, &args)?
+                                }
+                                Kind::Date => {
+                                    if !self.heap.node(id)?.fields.contains_key("prototype") {
+                                        let prototype = self.heap.date_prototype()?;
+                                        self.heap.put(id, "prototype", prototype, false)?;
+                                    }
+                                    self.heap.date(&args)?
+                                }
+                                Kind::DateMethod(method) => {
+                                    self.heap.date_method(method, &receiver, &args)?
+                                }
+                                Kind::RegExp => self.heap.regexp(&args)?,
+                                Kind::RegexTest => self.heap.regex_test(&receiver, &args, fuel)?,
+                                Kind::JsonHost(callback) => {
+                                    let mut budget = self.heap.remaining;
+                                    let input = args
+                                        .iter()
+                                        .map(|v| self.heap.export(v, 0, &mut budget))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    if Instant::now() >= end {
+                                        return Err(Error::Timeout);
+                                    }
+                                    let output = callback(&input)?;
+                                    self.heap.import(&output, 0)?
+                                }
+                                Kind::StringMethod(method) => {
+                                    let replace = matches!(*method, "replace" | "replaceAll");
+                                    let result =
+                                        self.heap.string_method(method, &receiver, &args, fuel)?;
+                                    if replace && matches!(result, Value::Ref(_)) {
+                                        let Value::Ref(apply) =
+                                            self.heap.get(&Value::Ref(0), "applyReplacements")?
+                                        else {
+                                            return Err(Error::InvalidBytecode);
+                                        };
+                                        let next = self.frame(
+                                            apply,
+                                            Value::Undefined,
+                                            &[result, args[1].clone()],
+                                            stack.len(),
+                                        )?;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue;
+                                    }
+                                    result
+                                }
+                                Kind::Builtin(method) => {
+                                    self.heap.builtin(method, &receiver, &args, fuel)?
+                                }
+                                Kind::Host(callback) => {
+                                    let mut remaining = self.heap.remaining;
+                                    for arg in &mut args {
+                                        if let Value::Ref(id) = arg
+                                            && matches!(
+                                                self.heap.node(*id)?.kind,
+                                                Kind::View(buffers::View {
+                                                    name: "Uint8Array",
+                                                    ..
+                                                })
+                                            )
+                                        {
+                                            let data = self.heap.byte_slice(*id)?;
+                                            remaining = remaining
+                                                .checked_sub(data.len())
+                                                .ok_or(Error::HeapLimit)?;
+                                            *arg = Value::Bytes(data.to_vec());
+                                        }
+                                    }
+                                    if Instant::now() >= end {
+                                        return Err(Error::Timeout);
+                                    }
+                                    let value = callback(&args)?;
+                                    if matches!(value, Value::Ref(_)) {
+                                        return Err(Error::Host(
+                                            "cannot import object references".into(),
+                                        ));
+                                    }
+                                    value
+                                }
+                                Kind::Keys => {
+                                    let Some(Value::Ref(obj)) = args.first() else {
+                                        return Err(Error::Script("expected object".into()));
+                                    };
+                                    self.heap.keys(*obj)?
+                                }
+                                Kind::Freeze => {
+                                    if let Some(Value::Ref(id)) = args.first() {
+                                        self.heap.nodes[*id]
+                                            .as_mut()
+                                            .ok_or(Error::InvalidBytecode)?
+                                            .frozen = true;
+                                    }
+                                    args.into_iter().next().unwrap_or(Value::Undefined)
+                                }
+                                Kind::NewPromise => {
+                                    let Some(executor) = args.first() else {
+                                        return Err(Error::Script(
+                                            "expected a promise executor".into(),
+                                        ));
+                                    };
+                                    if self.heap.type_of(executor)?
+                                        != Value::String("function".into())
+                                    {
+                                        return Err(Error::Script(
+                                            "expected a promise executor".into(),
+                                        ));
+                                    }
+                                    let Value::Ref(run) =
+                                        self.heap.get(&Value::Ref(0), "runExecutor")?
+                                    else {
+                                        return Err(Error::InvalidBytecode);
+                                    };
+                                    let pending = self.heap.alloc(Kind::Pending(Vec::new()))?;
+                                    let fulfill = self.heap.alloc(Kind::Settle(pending, true))?;
+                                    let reject = self.heap.alloc(Kind::Settle(pending, false))?;
+                                    let next = self.frame(
+                                        run,
+                                        Value::Undefined,
+                                        &[
+                                            executor.clone(),
+                                            Value::Ref(pending),
+                                            Value::Ref(fulfill),
+                                            Value::Ref(reject),
+                                        ],
+                                        stack.len(),
+                                    )?;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue;
+                                }
+                                Kind::Settle(pending, success) => {
+                                    let pending = *pending;
+                                    if matches!(self.heap.node(pending)?.kind, Kind::Pending(_)) {
+                                        let value =
+                                            args.into_iter().next().unwrap_or(Value::Undefined);
+                                        let result = if *success { Ok(value) } else { Err(value) };
+                                        queue.settle(&mut self.heap, pending, result)?;
+                                    }
+                                    Value::Undefined
+                                }
+                                Kind::DefinePlugin => {
+                                    let [Value::Ref(object)] = args.as_slice() else {
+                                        return Err(Error::Script("expected plugin object".into()));
+                                    };
+                                    if self.plugin.is_some()
+                                        || !matches!(self.heap.node(*object)?.kind, Kind::Object)
+                                    {
+                                        return Err(Error::Script(
+                                            "invalid plugin registration".into(),
+                                        ));
+                                    }
+                                    self.plugin = Some(*object);
+                                    Value::Ref(*object)
+                                }
+                                Kind::Closure(..) => {
+                                    let next = self.frame(id, receiver, &args, stack.len())?;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue;
+                                }
+
+                                _ => return Err(Error::Script("not a function".into())),
+                            }
+                        }
+                        Op::Try(pc) => {
+                            handlers.push((callers.len(), frame.scope, stack.len(), *pc));
+                            continue;
+                        }
+                        Op::EndTry => {
+                            handlers.pop().ok_or(Error::InvalidBytecode)?;
+                            continue;
+                        }
+                        Op::Throw => {
+                            let value = pop(&mut stack)?;
+                            let message =
+                                value.text().unwrap_or_else(|_| "uncaught exception".into());
+                            thrown = Some(value);
+                            return Err(Error::Script(message));
+                        }
+                        Op::Await | Op::Return => {
+                            let mut result = pop(&mut stack)?;
+                            let depth = callers.len();
+                            let start = handlers.partition_point(|h| h.0 < depth);
+                            if let Some(promise) = frame.promise {
+                                let adopting = matches!(op, Op::Return)
+                                    && matches!(&result,Value::Ref(id) if matches!(self.heap.node(*id)?.kind,Kind::Promise(_) | Kind::Pending(_)));
+                                if adopting && result == Value::Ref(promise) {
+                                    return Err(Error::Script(
+                                        "promise cannot resolve to itself".into(),
+                                    ));
+                                }
+                                if matches!(op, Op::Await) || adopting {
+                                    let mut saved = frame.clone();
+                                    if adopting {
+                                        saved.pc -= 1;
+                                        handlers.truncate(start);
+                                    }
+                                    let mut catches = handlers.split_off(start);
+                                    for h in &mut catches {
+                                        h.0 = 0;
+                                        h.2 -= frame.base;
+                                    }
+                                    saved.base = 0;
+                                    let job = Job {
+                                        frame: saved,
+                                        stack: stack.split_off(frame.base),
+                                        handlers: catches,
+                                        awaited: result,
+                                    };
+                                    queue.suspend(&mut self.heap, job)?;
+                                    result = Value::Ref(promise);
+                                } else {
+                                    result = queue.settle(&mut self.heap, promise, Ok(result))?;
+                                }
+                            } else if matches!(op, Op::Await) {
+                                return Err(Error::Unsupported(
+                                    "await outside async function".into(),
+                                ));
+                            }
+                            stack.truncate(frame.base);
+                            handlers.truncate(start);
+                            let Some(previous) = callers.pop() else {
+                                return Ok(result);
+                            };
+                            frame = previous;
+                            result
+                        }
+                    };
+                    self.heap.charge(payload(&result))?;
+                    stack.push(result);
+                }
+                Err(Error::InstructionLimit)
+            })();
+            let Err(Error::Script(message)) = outcome else {
+                return outcome;
+            };
+            while handlers.last().is_none_or(|h| h.0 < callers.len()) {
+                if let Some(id) = frame.promise {
+                    let reason = thrown
+                        .take()
+                        .unwrap_or_else(|| Value::String(message.clone()));
+                    let promise = queue.settle(&mut self.heap, id, Err(reason))?;
+                    stack.truncate(frame.base);
+                    let Some(previous) = callers.pop() else {
+                        return Ok(promise);
+                    };
+                    frame = previous;
+                    stack.push(promise);
+                    continue 'execute;
+                }
+                let Some(previous) = callers.pop() else {
+                    return Err(Error::Script(message));
+                };
+                frame = previous;
+            }
+            let Some((depth, scope, base, pc)) = handlers.pop() else {
+                return Err(Error::Script(message));
+            };
+            while callers.len() > depth {
+                frame = callers.pop().ok_or(Error::InvalidBytecode)?;
+            }
+            frame.scope = scope;
+            frame.pc = pc;
+            stack.truncate(base);
+            stack.push(thrown.take().unwrap_or(Value::String(message)));
+        }
+    }
+}

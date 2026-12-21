@@ -1,0 +1,194 @@
+#![forbid(unsafe_code)]
+
+mod bytecode;
+mod compiler;
+pub mod files;
+mod storage;
+mod value;
+mod vm;
+
+pub use storage::Storage;
+pub use value::Value;
+pub use vm::Sandbox;
+
+use bytecode::{Function, Op};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub heap_bytes: usize,
+    pub stack_bytes: usize,
+    pub instructions: u64,
+    pub timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            heap_bytes: 32 << 20,
+            stack_bytes: 512 << 10,
+            instructions: 1_000_000,
+            timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid runtime limits")]
+    InvalidLimits,
+    #[error("JavaScript deadline exceeded")]
+    Timeout,
+    #[error("instruction limit exceeded")]
+    InstructionLimit,
+    #[error("heap limit exceeded")]
+    HeapLimit,
+    #[error("stack limit exceeded")]
+    StackLimit,
+    #[error("plugin did not call definePlugin")]
+    MissingPlugin,
+    #[error("sandbox closed")]
+    Closed,
+    #[error("syntax error: {0}")]
+    Syntax(String),
+    #[error("unsupported JavaScript: {0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Script(String),
+    #[error("{0}")]
+    Host(String),
+    #[error("invalid bytecode")]
+    InvalidBytecode,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program(Rc<[Function]>, usize);
+
+impl Program {
+    pub fn compile(source: &str) -> Result<Self, Error> {
+        if source.len() > 1024 * 1024 {
+            return Err(Error::HeapLimit);
+        }
+        let functions = compiler::compile(source)?;
+        let mut bytes = functions.len() * size_of::<Function>();
+        for function in &functions {
+            bytes += function.code.capacity() * size_of::<Op>()
+                + (function.params.capacity() + function.vars.capacity()) * size_of::<String>();
+            bytes += function
+                .params
+                .iter()
+                .chain(&function.vars)
+                .chain(&function.rest)
+                .map(String::capacity)
+                .sum::<usize>();
+            for op in &function.code {
+                bytes += match op {
+                    Op::String(s)
+                    | Op::Load(s)
+                    | Op::TypeofName(s)
+                    | Op::Declare(s, _)
+                    | Op::Store(s) => s.capacity(),
+                    Op::Object(keys) => {
+                        keys.capacity() * size_of::<String>()
+                            + keys.iter().map(String::capacity).sum::<usize>()
+                    }
+                    _ => 0,
+                };
+            }
+        }
+        Ok(Self(functions.into(), bytes))
+    }
+}
+
+pub struct Plugin {
+    sandbox: Sandbox,
+    receiver: Value,
+}
+
+impl Plugin {
+    pub fn load(sandbox: Sandbox, bundle: &Program) -> Result<Self, Error> {
+        Self::load_with_settings(
+            sandbox,
+            bundle,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+    }
+
+    pub fn load_with_settings(
+        mut sandbox: Sandbox,
+        bundle: &Program,
+        current: &serde_json::Value,
+        legacy: &serde_json::Value,
+    ) -> Result<Self, Error> {
+        if !current.is_object() || !legacy.is_object() {
+            return Err(Error::Host("settings must be objects".into()));
+        }
+        let receiver = sandbox.load_plugin(bundle, current, legacy)?;
+        Ok(Self { sandbox, receiver })
+    }
+
+    pub fn settings(&self) -> Result<serde_json::Value, Error> {
+        self.sandbox.settings()
+    }
+
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.sandbox.next_timer()
+    }
+
+    pub fn event_names(&self, group: &str) -> Result<Vec<String>, Error> {
+        self.sandbox.event_names(&self.receiver, group)
+    }
+
+    pub fn poll_timers(&mut self, now: Instant, timeout: Duration) -> Result<usize, Error> {
+        self.sandbox.poll_timers(now, timeout)
+    }
+
+    pub fn before(
+        &mut self,
+        event: &str,
+        data: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        self.sandbox
+            .dispatch(&self.receiver, "gatewayBefore", event, data, timeout)
+    }
+
+    pub fn after(&mut self, event: &str, data: &serde_json::Value) -> Result<(), Error> {
+        self.sandbox.dispatch(
+            &self.receiver,
+            "gateway",
+            event,
+            data,
+            self.sandbox.limits.timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, Error> {
+        self.call_with_timeout(self.sandbox.limits.timeout, method, args)
+    }
+
+    pub fn call_optional(&mut self, method: &str, args: &[Value]) -> Result<Option<Value>, Error> {
+        self.sandbox.call(
+            self.sandbox.limits.timeout,
+            self.receiver.clone(),
+            method,
+            args,
+        )
+    }
+
+    pub fn call_with_timeout(
+        &mut self,
+        timeout: Duration,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        self.sandbox
+            .call(timeout, self.receiver.clone(), method, args)?
+            .ok_or_else(|| Error::Script(format!("missing method {method}")))
+    }
+}

@@ -1,0 +1,146 @@
+use serde_json::json;
+use stardust::{Error, Limits, Plugin, Program, Sandbox, Storage, Value};
+
+#[test]
+fn settings_and_events_are_scoped_to_the_plugin() {
+    let bundle = Program::compile(r#"
+        equicord.migrateSettingsFromPlugin("current", "legacy", "saved", "old");
+        equicord.migratePluginSetting("current", "renamed", "old");
+        const settings = equicord.definePluginSettings({saved:{default:1},count:{default:0}}).withPrivateSettings();
+        definePlugin({gateway:{READY(data, event) {
+            if (event === "READY") settings.store.count += data.items.length;
+        }}});
+    "#).unwrap();
+    let mut plugin = Plugin::load_with_settings(
+        Sandbox::new(Limits::default()).unwrap(),
+        &bundle,
+        &json!({"saved":2}),
+        &json!({"legacy":{"saved":3,"old":4,"unused":5}}),
+    )
+    .unwrap();
+    plugin.after("OTHER", &json!({})).unwrap();
+    plugin.after("READY", &json!({"items":[1,2]})).unwrap();
+    assert_eq!(
+        plugin.settings().unwrap(),
+        json!({"saved":2,"renamed":4,"count":2})
+    );
+}
+
+#[test]
+fn imports_do_not_grant_host_access() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.register_json("equicord.stores.me", |args| {
+        assert_eq!(args, &[json!({"key":"id"})]);
+        Ok(json!({"id":"local"}))
+    })
+    .unwrap();
+    let bundle = Program::compile(
+        r#"
+        const hide = equicord.ui.setHidden.bind(null, "item");
+        definePlugin({read(){return equicord.stores.me({key:"id"}).id}, hide(){hide(true)}});
+    "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    assert_eq!(
+        plugin.call("read", &[]).unwrap(),
+        Value::String("local".into())
+    );
+    assert!(
+        matches!(plugin.call("hide",&[]),Err(Error::Host(message)) if message.contains("equicord.ui.setHidden"))
+    );
+}
+
+#[test]
+fn storage_round_trips_and_failed_writes_preserve_data() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let storage = Storage::install(&mut vm, r#"{"old":42}"#.into(), 24).unwrap();
+    let bundle=Program::compile(r#"
+        equicord.migrateSettingFromStorage("saved","old", n=>n>0);
+        const s=equicord.storage;
+        definePlugin({
+            run(){s.delete("old");s.set("n",null);return s.get("n",1) === null && s.get("old",2) === 2},
+            overflow(){s.set("a","12345678901234567890")}
+        });
+    "#).unwrap();
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    assert_eq!(plugin.settings().unwrap(), json!({"saved":42}));
+    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Bool(true));
+    assert!(matches!(plugin.call("overflow", &[]), Err(Error::Host(_))));
+    assert_eq!(storage.snapshot(), r#"{"n":null}"#);
+}
+
+#[test]
+fn maps_distinguish_types_and_object_identity() {
+    let bundle = Program::compile(
+        r#"
+        definePlugin({run(){
+            const a={}, b={};
+            const m=new Map([[a,1],[b,2],[1,3],["1",4],[NaN,5],[NaN,6]]);
+            if (m.size!==5 || m.get(1)!==3 || m.get("1")!==4 || m.get(NaN)!==6) return false;
+            if (!m.delete(a) || m.has(a) || m.get(b)!==2 || !m.delete(1) || m.has(1)) return false;
+            m.clear();
+            return m.size===0 && !m.has(b) && !m.has("1");
+        }});
+    "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &bundle).unwrap();
+    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn enumeration_and_conversions() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval(
+            r#"
+        let keys="";
+        for(const k in {z:0,10:1,2:0,a:2}) keys+=k;
+        for(const i in [1,2]) keys+=i;
+        keys
+    "#
+        )
+        .unwrap(),
+        Value::String("210za01".into())
+    );
+    assert_eq!(
+        vm.eval("(-35).toString(36) + (255).toString(16)").unwrap(),
+        Value::String("-zff".into())
+    );
+    assert_eq!(
+        vm.eval("new TextDecoder().decode(new TextEncoder().encode('snow ☃'))")
+            .unwrap(),
+        Value::String("snow ☃".into())
+    );
+}
+
+#[test]
+fn named_data_stores_are_separate_and_quota_checked() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let saved = Storage::install_data_store(&mut vm, "{}".into(), 150).unwrap();
+    let bundle = Program::compile(
+        r#"
+        const api=equicord.dataStore;
+        const a=api.createStore("db","a");
+        const b=api.createStore("db","b");
+        definePlugin({
+            async run() {
+                await a.setMany([[1,5],["1",2]]);
+                await api.set(1,8,b);
+                await a.update(1,n=>n+1);
+                const nums=await a.getMany([1,"1"]);
+                await a.delMany([1,"1"]);
+                return nums[0] * nums[1] + await b.get(1);
+            },
+            overflow(){return b.set("large","x".repeat(200))}
+        });
+    "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Number(20.));
+    let prior = saved.snapshot();
+    assert!(matches!(plugin.call("overflow", &[]), Err(Error::Host(_))));
+    assert_eq!(saved.snapshot(), prior);
+}
