@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 type JsonHost = Box<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Box<dyn Fn(&[Value]) -> Result<Value, Error>>;
+const FIELD_BYTES: usize = 128;
 
 enum Kind {
     Scope(Option<usize>),
@@ -125,7 +126,7 @@ impl Heap {
         let cost = if existing.is_some() {
             0
         } else {
-            128 + key.len()
+            FIELD_BYTES + key.len()
         };
         self.charge(cost + payload(&value))?;
         let node = self.nodes[id].as_mut().ok_or(Error::InvalidBytecode)?;
@@ -346,19 +347,34 @@ impl Heap {
             Json::String(s) => Value::String(s.clone()),
             Json::Array(items) => {
                 let id = self.alloc(Kind::Array)?;
+                self.charge(items.len().saturating_mul(FIELD_BYTES))?;
+                let mut fields = IndexMap::with_capacity(items.len() + 1);
                 for (i, item) in items.iter().enumerate() {
                     let v = self.import(item, depth + 1)?;
-                    self.put(id, &i.to_string(), v, true)?;
+                    let key = i.to_string();
+                    self.charge(key.len() + payload(&v))?;
+                    fields.insert(key, (v, true));
                 }
+                self.nodes[id]
+                    .as_mut()
+                    .ok_or(Error::InvalidBytecode)?
+                    .fields = fields;
                 self.put(id, "length", Value::Number(items.len() as f64), false)?;
                 Value::Ref(id)
             }
             Json::Object(items) => {
                 let id = self.alloc(Kind::Object)?;
+                self.charge(items.len().saturating_mul(FIELD_BYTES))?;
+                let mut fields = IndexMap::with_capacity(items.len());
                 for (key, item) in items {
                     let v = self.import(item, depth + 1)?;
-                    self.put(id, key, v, true)?;
+                    self.charge(key.len() + payload(&v))?;
+                    fields.insert(key.clone(), (v, true));
                 }
+                self.nodes[id]
+                    .as_mut()
+                    .ok_or(Error::InvalidBytecode)?
+                    .fields = fields;
                 Value::Ref(id)
             }
         })
@@ -397,13 +413,21 @@ impl Heap {
                         let Value::Number(len) = self.get(value, "length")? else {
                             return Err(Error::InvalidBytecode);
                         };
-                        let mut items = Vec::new();
-                        for i in 0..len as usize {
-                            items.push(self.export(
-                                &self.get(value, &i.to_string())?,
-                                depth + 1,
-                                budget,
-                            )?);
+                        let len = len as usize;
+                        if len > *budget / 64 {
+                            return Err(Error::HeapLimit);
+                        }
+                        let mut items = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let key = i.to_string();
+                            let inherited;
+                            let item = if let Some((v, _)) = node.fields.get(&key) {
+                                v
+                            } else {
+                                inherited = self.get(value, &key)?;
+                                &inherited
+                            };
+                            items.push(self.export(item, depth + 1, budget)?);
                         }
                         Json::Array(items)
                     }
@@ -516,7 +540,7 @@ impl Heap {
                 todo.push(parent);
             }
             for (key, (value, _)) in &node.fields {
-                used += 128 + key.len() + payload(value);
+                used += FIELD_BYTES + key.len() + payload(value);
                 if let Value::Ref(i) = value {
                     todo.push(*i);
                 }

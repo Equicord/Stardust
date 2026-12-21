@@ -146,11 +146,12 @@ fn main() -> io::Result<()> {
             }
         })();
         let done = result.is_err() || args.len() == 1;
-        let mut reply = match result {
-            Ok(Some(value)) => json!({"value":value}),
-            Ok(None) => json!({}),
-            Err(e) => json!({"error":e.to_string()}),
-        };
+        let mut reply = json!({});
+        match result {
+            Ok(Some(value)) => reply["value"] = value,
+            Ok(None) => {}
+            Err(e) => reply["error"] = Value::String(e.to_string()),
+        }
         if !done && let Some(p) = &plugin {
             let hooks = json!({"before":p.event_names("gatewayBefore").map_err(io::Error::other)?,"after":p.event_names("gateway").map_err(io::Error::other)?});
             if hooks != subscriptions {
@@ -158,7 +159,7 @@ fn main() -> io::Result<()> {
                 reply["hooks"] = subscriptions.clone();
             }
         }
-        let mut output = io::stdout().lock();
+        let mut output = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;
