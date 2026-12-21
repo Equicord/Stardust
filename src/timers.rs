@@ -8,6 +8,7 @@ const MAX_TIMERS: usize = 1024;
 const MAX_BATCH: usize = 64;
 
 struct Timer {
+    nesting: u8,
     due: Instant,
     period: Option<Duration>,
     callback: usize,
@@ -19,6 +20,7 @@ pub(super) struct Timers {
     entries: BTreeMap<u32, Timer>,
     next_id: u32,
     now: Option<Instant>,
+    nesting: u8,
 }
 
 impl Timers {
@@ -51,11 +53,18 @@ impl Heap {
         if self.timers.entries.len() >= MAX_TIMERS {
             return Err(Error::Script("timer limit exceeded".into()));
         }
+        let minimum = if repeat {
+            10.
+        } else if self.timers.nesting >= 5 {
+            4.
+        } else {
+            0.
+        };
         let delay = args
             .get(1)
             .unwrap_or(&Value::Undefined)
             .number()?
-            .max(if repeat { 10. } else { 0. })
+            .max(minimum)
             .min(i32::MAX as f64);
         let delay = Duration::from_millis(delay as u64);
         let due = self
@@ -80,6 +89,7 @@ impl Heap {
         self.timers.entries.insert(
             id,
             Timer {
+                nesting: self.timers.nesting.saturating_add(1),
                 due,
                 period: repeat.then_some(delay),
                 callback: *callback,
@@ -99,6 +109,15 @@ impl Sandbox {
     }
 
     pub fn poll_timers(&mut self, now: Instant, timeout: Duration) -> Result<usize, Error> {
+        self.poll_batch(now, timeout, MAX_BATCH)
+    }
+
+    fn poll_batch(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        batch: usize,
+    ) -> Result<usize, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -119,9 +138,8 @@ impl Sandbox {
         let Value::Ref(run) = self.heap.get(&Value::Ref(0), "fireTimer")? else {
             return Err(Error::InvalidBytecode);
         };
-        let mut fuel = 0..self.limits.instructions;
         let mut count = 0;
-        for (_, id) in due.into_iter().take(MAX_BATCH) {
+        for (_, id) in due.into_iter().take(batch) {
             if start.elapsed() >= timeout {
                 return Err(Error::Timeout);
             }
@@ -129,6 +147,7 @@ impl Sandbox {
                 continue;
             };
             let args = [Value::Ref(timer.callback), Value::Ref(timer.args)];
+            let nesting = timer.nesting;
             if let Some(period) = timer.period {
                 timer.due = now.checked_add(period).ok_or(Error::InvalidLimits)?;
             } else {
@@ -138,12 +157,38 @@ impl Sandbox {
             let frame = self.frame(run, Value::Undefined, &args, 0)?;
             self.closed = false;
             self.heap.timers.now = Some(now);
-            let result =
-                self.run_with_fuel(frame, timeout.saturating_sub(start.elapsed()), &mut fuel);
+            self.heap.timers.nesting = nesting;
+            let result = self.run(frame, timeout.saturating_sub(start.elapsed()));
             self.heap.timers.now = None;
+            self.heap.timers.nesting = 0;
             result?;
             count += 1;
         }
         Ok(count)
+    }
+}
+
+impl crate::Plugin {
+    /// Run at most one callback so the worker can service IPC between timers.
+    #[doc(hidden)]
+    pub fn poll_worker_timer(&mut self, now: Instant, timeout: Duration) -> Result<usize, Error> {
+        let vm = &mut self.sandbox;
+        let result = vm.poll_batch(now, timeout, 1);
+        // The failed job and its ready queue are gone. Revalidate live roots
+        // and restore heap accounting before accepting another turn.
+        if matches!(
+            result,
+            Err(Error::Script(_)
+                | Error::Host(_)
+                | Error::InstructionLimit
+                | Error::Timeout
+                | Error::StackLimit
+                | Error::HeapLimit)
+        ) {
+            vm.heap
+                .collect(vm.plugin, &Value::Undefined, vm.limits.heap_bytes)?;
+            vm.closed = false;
+        }
+        result
     }
 }

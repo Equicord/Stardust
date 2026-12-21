@@ -37,10 +37,7 @@ impl Heap {
                         })
                 ) =>
             {
-                let Value::Number(len) = self.get(source, "length")? else {
-                    return Err(Error::InvalidBytecode);
-                };
-                let len = len as usize;
+                let len = self.iteration_length(source)? as usize;
                 spend(fuel, len)?;
                 if len > self.remaining / 128 {
                     return Err(Error::HeapLimit);
@@ -62,7 +59,7 @@ impl Heap {
                     self.append(target, &Value::String(ch.to_string()))?;
                 }
             }
-            _ => return Err(Error::Script("value is not iterable".into())),
+            _ => return Err(Error::Script("TypeError: value is not iterable".into())),
         }
         Ok(())
     }

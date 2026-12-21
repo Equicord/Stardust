@@ -73,8 +73,6 @@ impl Heap {
         for (key, text) in [
             ("href", url.as_str()),
             ("protocol", quirks::protocol(url)),
-            ("username", url.username()),
-            ("password", quirks::password(url)),
             ("host", quirks::host(url)),
             ("hostname", quirks::hostname(url)),
             ("port", quirks::port(url)),
@@ -85,6 +83,18 @@ impl Heap {
             self.url_field(id, key, Value::String(text.into()))?;
         }
         self.url_field(id, "origin", Value::String(quirks::origin(url)))
+    }
+
+    /// Credentials are not stored as fields so spread, `Object.keys` and JSON never expose them.
+    pub(super) fn url_credential(&self, id: usize, key: &str) -> Result<Value, Error> {
+        let Some((Value::String(href), _)) = self.node(id)?.fields.get("href") else {
+            return Err(Error::InvalidBytecode);
+        };
+        let url = Url::parse(href).map_err(|_| Error::InvalidBytecode)?;
+        Ok(Value::String(match key {
+            "username" => url.username().into(),
+            _ => quirks::password(&url).into(),
+        }))
     }
 
     pub(super) fn url_set(&mut self, id: usize, key: &str, value: &Value) -> Result<(), Error> {

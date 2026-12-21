@@ -155,7 +155,7 @@ impl Heap {
             };
         }
         let date = OffsetDateTime::from_unix_timestamp_nanos(millis as i128 * 1_000_000)
-            .map_err(|_| Error::Unsupported("date outside supported calendar range".into()))?;
+            .map_err(|_| Error::Script("invalid time value".into()))?;
         if matches!(method, "toISOString" | "toJSON") {
             let year = date.year();
             let year = if (0..=9999).contains(&year) {

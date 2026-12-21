@@ -27,6 +27,33 @@ use std::time::{Duration, Instant};
 type JsonHost = Box<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Box<dyn Fn(&[Value]) -> Result<Value, Error>>;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_function_indices_are_bytecode_errors() {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        let mut program = Program::compile("1").unwrap();
+        std::rc::Rc::get_mut(&mut program.0).unwrap()[0].code = vec![Op::Closure(1), Op::Return];
+        assert!(matches!(vm.execute(&program), Err(Error::InvalidBytecode)));
+
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        let frame = Frame {
+            promise: None,
+            program,
+            function: 1,
+            pc: 0,
+            scope: 0,
+            base: 0,
+        };
+        assert!(matches!(
+            vm.run(frame, Duration::from_secs(1)),
+            Err(Error::InvalidBytecode)
+        ));
+    }
+}
+
 enum Kind {
     Scope(Option<usize>),
     Object,
@@ -187,12 +214,29 @@ impl Heap {
         Ok(Value::Ref(array))
     }
 
+    fn get_metered(
+        &self,
+        receiver: &Value,
+        key: &str,
+        fuel: &mut std::ops::Range<u64>,
+    ) -> Result<Value, Error> {
+        if let Value::String(text) = receiver
+            && (key == "length" || key.parse::<usize>().is_ok_and(|i| i.to_string() == key))
+        {
+            strings::spend(fuel, text.len())?;
+        }
+        self.get(receiver, key)
+    }
+
     fn get(&self, receiver: &Value, key: &str) -> Result<Value, Error> {
         if key == "bind" && self.type_of(receiver)? == Value::String("function".into()) {
             return Ok(Value::Ref(self.bind));
         }
         if let Value::Ref(id) = receiver {
             match self.node(*id)?.kind {
+                Kind::UrlValue if matches!(key, "username" | "password") => {
+                    return self.url_credential(*id, key);
+                }
                 Kind::Buffer(ref b) if key == "byteLength" => {
                     return Ok(Value::Number(b.len() as f64));
                 }
@@ -322,7 +366,7 @@ impl Heap {
             {
                 "function"
             }
-            Value::Ref(_) | Value::Bytes(_) | Value::Null => "object",
+            Value::Ref(_) | Value::Bytes(_) | Value::Null | Value::Opaque => "object",
             Value::Undefined => "undefined",
             Value::Bool(_) => "boolean",
             Value::Number(_) => "number",
@@ -407,6 +451,7 @@ impl Heap {
                         }
                         Json::Array(items)
                     }
+                    Kind::UrlValue => Json::String(self.get(value, "href")?.text()?),
                     _ => return Err(Error::Script("expected JSON data".into())),
                 }
             }
@@ -582,6 +627,8 @@ impl Sandbox {
         heap.put(object, "keys", Value::Ref(keys), false)?;
         let date = heap.alloc(Kind::Date)?;
         heap.put(global, "Date", Value::Ref(date), false)?;
+        let prototype = heap.date_prototype()?;
+        heap.put(date, "prototype", prototype, false)?;
         for name in ["now", "parse", "UTC"] {
             let func = heap.alloc(Kind::DateMethod(name))?;
             heap.put(date, name, Value::Ref(func), false)?;
@@ -632,6 +679,16 @@ impl Sandbox {
             static BUILTINS: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
         }
         BUILTINS.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        // Only bootstrap nodes exist here. Leave the global scope extensible
+        // for host registrations and guest declarations, not replacements.
+        for (id, node) in vm.heap.nodes.iter_mut().enumerate() {
+            if let Some(node) = node {
+                node.frozen = id != global;
+                for (_, writable) in node.fields.values_mut() {
+                    *writable = false;
+                }
+            }
+        }
         let baseline = vm.limits.heap_bytes - vm.heap.remaining;
         vm.limits = limits;
         vm.limits.heap_bytes = limits
@@ -643,6 +700,7 @@ impl Sandbox {
         Ok(vm)
     }
 
+    /// Validate arguments natively: guest code can bypass any JS prelude.
     pub fn register(
         &mut self,
         path: &str,
@@ -654,6 +712,7 @@ impl Sandbox {
         self.install(path, Kind::Host(Box::new(callback)))
     }
 
+    /// Validate arguments natively: guest code can bypass any JS prelude.
     pub fn register_json(
         &mut self,
         path: &str,
@@ -704,9 +763,11 @@ impl Sandbox {
             return Err(Error::Closed);
         }
         self.heap.charge(program.1)?;
-        for name in &program.0[0].vars {
-            if !self.heap.node(0)?.fields.contains_key(name) {
-                self.heap.put(0, name, Value::Undefined, true)?;
+        for name in &program.0.first().ok_or(Error::InvalidBytecode)?.vars {
+            match self.heap.node(0)?.fields.get(name) {
+                Some((_, false)) => return Err(Error::Script(format!("cannot redeclare {name}"))),
+                Some(_) => {}
+                None => self.heap.put(0, name, Value::Undefined, true)?,
             }
         }
         self.run(
@@ -722,6 +783,8 @@ impl Sandbox {
         )
     }
 
+    /// Global bindings become read-only after initialization. Keep mutable
+    /// prelude state in closures or in properties of user-created objects.
     pub fn with_prelude(mut self, prelude: &Program) -> Self {
         self.prelude = Some(prelude.clone());
         self
@@ -744,6 +807,10 @@ impl Sandbox {
         self.heap.put(0, "definePlugin", Value::Ref(id), false)?;
         if let Some(prelude) = self.prelude.take() {
             self.execute(&prelude)?;
+            let global = self.heap.nodes[0].as_mut().ok_or(Error::InvalidBytecode)?;
+            for (_, writable) in global.fields.values_mut() {
+                *writable = false;
+            }
             if let Value::Ref(id) = self.heap.property(&Value::Ref(0), "eventWildcards")? {
                 for (prefix, (value, _)) in &self.heap.node(id)?.fields {
                     let target = match value {
@@ -811,6 +878,7 @@ impl Sandbox {
             .max_by_key(|(prefix, _)| prefix.len())
             .map_or_else(|| Some("*".to_owned()), |(_, target)| target.clone());
         let mut answer = None;
+        let mut fuel = 0..self.limits.instructions;
         for key in std::iter::once(event).chain(wildcard.as_deref().filter(|key| *key != event)) {
             for owner in [receiver, &extra] {
                 let hooks = self.heap.property(owner, group)?;
@@ -826,7 +894,8 @@ impl Sandbox {
                     0,
                 )?;
                 self.closed = false;
-                let result = self.run(frame, timeout.saturating_sub(start.elapsed()))?;
+                let result =
+                    self.run_with_fuel(frame, timeout.saturating_sub(start.elapsed()), &mut fuel)?;
                 self.closed = true;
                 if group == "gatewayBefore" && !matches!(result, Value::Undefined) {
                     let mut budget = self.heap.remaining;
@@ -857,7 +926,10 @@ impl Sandbox {
         if timeout.is_zero() {
             return Err(Error::Timeout);
         }
-        if args.iter().any(|v| matches!(v, Value::Ref(_))) {
+        if args
+            .iter()
+            .any(|v| matches!(v, Value::Ref(_) | Value::Opaque))
+        {
             return Err(Error::Host("cannot import object references".into()));
         }
         let id = match self.heap.get(&receiver, method)? {
@@ -882,7 +954,7 @@ impl Sandbox {
             return Err(Error::Script("not a function".into()));
         };
         let (program, function, parent) = (program.clone(), *index, *parent);
-        let f = &program.0[function];
+        let f = program.0.get(function).ok_or(Error::InvalidBytecode)?;
         let scope = self.heap.alloc(Kind::Scope(Some(parent)))?;
         if !f.arrow {
             self.heap.put(scope, "this", receiver, false)?;
@@ -928,6 +1000,10 @@ impl Sandbox {
 
     fn run(&mut self, frame: Frame, timeout: Duration) -> Result<Value, Error> {
         self.run_with_fuel(frame, timeout, &mut (0..self.limits.instructions))
+            .map(|value| match value {
+                Value::Ref(_) => Value::Opaque,
+                other => other,
+            })
     }
 
     fn run_with_fuel(
@@ -1030,9 +1106,10 @@ impl Sandbox {
                         return Err(Error::StackLimit);
                     }
                     let program = frame.program.clone();
-                    let op = program.0[frame.function]
-                        .code
-                        .get(frame.pc)
+                    let op = program
+                        .0
+                        .get(frame.function)
+                        .and_then(|function| function.code.get(frame.pc))
                         .ok_or(Error::InvalidBytecode)?;
                     frame.pc += 1;
                     let pop = |stack: &mut Vec<Value>| stack.pop().ok_or(Error::InvalidBytecode);
@@ -1178,11 +1255,11 @@ impl Sandbox {
                             if !matches!(source, Value::Bytes(_))
                                 && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
                             {
-                                return Err(Error::Unsupported("non-array iteration".into()));
+                                return Err(Error::Script(
+                                    "TypeError: value is not iterable".into(),
+                                ));
                             }
-                            let Value::Number(len) = self.heap.get(source, "length")? else {
-                                return Err(Error::InvalidBytecode);
-                            };
+                            let len = self.heap.iteration_length(source)?;
                             if *index >= len {
                                 frame.pc = *end;
                                 continue;
@@ -1229,11 +1306,14 @@ impl Sandbox {
                                 return Err(Error::Unsupported("constructor".into()));
                             }
                         }
-                        Op::Closure(index) => Value::Ref(self.heap.alloc(Kind::Closure(
-                            program.clone(),
-                            *index,
-                            frame.scope,
-                        ))?),
+                        Op::Closure(index) => {
+                            program.0.get(*index).ok_or(Error::InvalidBytecode)?;
+                            Value::Ref(self.heap.alloc(Kind::Closure(
+                                program.clone(),
+                                *index,
+                                frame.scope,
+                            ))?)
+                        }
                         Op::Object(keys) => {
                             let id = self.heap.alloc(Kind::Object)?;
                             let start = stack
@@ -1286,7 +1366,7 @@ impl Sandbox {
                                 }
                                 self.heap.get(&Value::Ref(target), &key)?
                             } else {
-                                self.heap.get(&receiver, &key)?
+                                self.heap.get_metered(&receiver, &key, fuel)?
                             };
                             if let Value::Ref(id) = value
                                 && let Kind::Getter(getter) = self.heap.node(id)?.kind
@@ -1427,13 +1507,7 @@ impl Sandbox {
                                 Kind::UrlMethod(method) => {
                                     self.heap.url_method(method, &receiver, &args)?
                                 }
-                                Kind::Date => {
-                                    if !self.heap.node(id)?.fields.contains_key("prototype") {
-                                        let prototype = self.heap.date_prototype()?;
-                                        self.heap.put(id, "prototype", prototype, false)?;
-                                    }
-                                    self.heap.date(&args)?
-                                }
+                                Kind::Date => self.heap.date(&args)?,
                                 Kind::DateMethod(method) => {
                                     self.heap.date_method(method, &receiver, &args)?
                                 }
@@ -1492,13 +1566,15 @@ impl Sandbox {
                                                 .checked_sub(data.len())
                                                 .ok_or(Error::HeapLimit)?;
                                             *arg = Value::Bytes(data.to_vec());
+                                        } else if matches!(arg, Value::Ref(_)) {
+                                            *arg = Value::Opaque;
                                         }
                                     }
                                     if Instant::now() >= end {
                                         return Err(Error::Timeout);
                                     }
                                     let value = callback(&args)?;
-                                    if matches!(value, Value::Ref(_)) {
+                                    if matches!(value, Value::Ref(_) | Value::Opaque) {
                                         return Err(Error::Host(
                                             "cannot import object references".into(),
                                         ));

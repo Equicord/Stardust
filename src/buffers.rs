@@ -247,7 +247,7 @@ impl Heap {
         if method == "set" {
             let src = args.first().ok_or_else(bounds)?;
             let start = index(args.get(1), 0)?;
-            let len = index(Some(&self.get(src, "length")?), 0)?;
+            let len = index(Some(&self.get_metered(src, "length", fuel)?), 0)?;
             if start > view.len() || len > view.len() - start {
                 return Err(bounds());
             }
@@ -256,7 +256,7 @@ impl Heap {
             }
             self.charge(len.checked_mul(8).ok_or(Error::HeapLimit)?)?;
             let values = (0..len)
-                .map(|i| self.get(src, &i.to_string())?.number())
+                .map(|i| self.get_metered(src, &i.to_string(), fuel)?.number())
                 .collect::<Result<Vec<_>, Error>>()?;
             for (i, v) in values.into_iter().enumerate() {
                 view.set(self, start + i, &Value::Number(v))?

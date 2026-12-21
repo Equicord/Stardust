@@ -3,6 +3,33 @@ use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(1);
 
+#[test]
+fn nested_timeouts_clamp_after_five_levels() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.eval("function f(){setTimeout(f,0)} setTimeout(f,0)")
+        .unwrap();
+    let now = vm.next_timer().unwrap();
+    for _ in 0..5 {
+        assert_eq!(vm.poll_timers(now, BUDGET).unwrap(), 1);
+    }
+    assert_eq!(vm.next_timer(), Some(now + Duration::from_millis(4)));
+    assert_eq!(vm.poll_timers(now, BUDGET).unwrap(), 0);
+}
+
+#[test]
+fn each_callback_gets_fresh_fuel() {
+    let mut vm = Sandbox::new(Limits {
+        instructions: 10_000,
+        ..Limits::default()
+    })
+    .unwrap();
+    vm.eval("let n=0; for(let i=0;i<32;i++)setTimeout(()=>{for(let j=0;j<100;j++)n++},0)")
+        .unwrap();
+    let now = vm.next_timer().unwrap() + BUDGET;
+    assert_eq!(vm.poll_timers(now, BUDGET).unwrap(), 32);
+    assert_eq!(vm.eval("n").unwrap(), Value::Number(3200.));
+}
+
 fn plugin(code: &str) -> Plugin {
     Plugin::load(
         Sandbox::new(Limits::default()).unwrap(),

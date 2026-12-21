@@ -1,5 +1,11 @@
 use crate::{Error, Sandbox, Value};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        mpsc::{SyncSender, TrySendError},
+    },
+};
 
 #[derive(Default, Clone, Copy)]
 pub struct Permissions {
@@ -38,21 +44,72 @@ fn request_id(id: f64) -> Result<u32, Error> {
     Ok(id as u32)
 }
 
-fn submit(queue: &SyncSender<Request>, request: Request) -> Result<Value, Error> {
+/// Request IDs already handed to the host. There is no completion signal, so an ID stays
+/// taken for the lifetime of the sandbox and the host can key replies by ID unambiguously.
+type Issued = Arc<Mutex<HashSet<u32>>>;
+
+fn submit(issued: &Issued, queue: &SyncSender<Request>, request: Request) -> Result<Value, Error> {
+    let id = match &request {
+        Request::PickText { id }
+        | Request::PickFiles { id, .. }
+        | Request::SaveText { id, .. }
+        | Request::SaveBytes { id, .. } => *id,
+    };
+    let mut issued = issued.lock().unwrap_or_else(|poison| poison.into_inner());
+    if issued.contains(&id) {
+        return Err(Error::Host("duplicate file request ID".into()));
+    }
     queue.try_send(request).map_err(|err| match err {
         TrySendError::Full(_) => Error::Host("file request queue full".into()),
         TrySendError::Disconnected(_) => Error::Host("file service unavailable".into()),
     })?;
+    issued.insert(id);
     Ok(Value::Undefined)
+}
+
+/// Format characters (Unicode category Cf) such as bidi overrides and zero-width joiners.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 fn suggestion(name: &str) -> Result<String, Error> {
     if name.is_empty()
         || name.len() > 255
+        || name.starts_with(['.', ' '])
         || name.ends_with(['.', ' '])
-        || name
-            .chars()
-            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        || name.chars().any(|c| {
+            c.is_control()
+                || is_format(c)
+                || r#"\/:*?"<>|"#.contains(c)
+                // line/paragraph separators (Zl, Zp) and slash/backslash lookalikes
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{2215}' | '\u{2044}' | '\u{FF0F}' | '\u{FF3C}'
+                )
+        })
     {
         return Err(Error::Host("invalid file name".into()));
     }
@@ -68,7 +125,7 @@ fn suggestion(name: &str) -> Result<String, Error> {
     ) || matches!(
         stem.strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT")),
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
     ) {
         return Err(Error::Host("reserved file name".into()));
     }
@@ -81,13 +138,16 @@ pub fn install(
     max_save_bytes: usize,
     queue: SyncSender<Request>,
 ) -> Result<(), Error> {
+    let issued = Issued::default();
     if permissions.pick_text {
         let tx = queue.clone();
+        let issued = issued.clone();
         vm.register("host.pickFile", move |args: &[Value]| {
             let [Value::Number(id)] = args else {
                 return Err(Error::Host("expected pickFile(id)".into()));
             };
             submit(
+                &issued,
                 &tx,
                 Request::PickText {
                     id: request_id(*id)?,
@@ -97,6 +157,7 @@ pub fn install(
     }
     if permissions.pick_files {
         let tx = queue.clone();
+        let issued = issued.clone();
         vm.register("host.pickFiles", move |args: &[Value]| {
             let [
                 Value::Number(id),
@@ -116,8 +177,12 @@ pub fn install(
                 .filter_map(|s| s.trim().strip_prefix('.'))
                 .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
                 .map(str::to_ascii_lowercase)
-                .collect();
+                .collect::<Vec<_>>();
+            if extensions.is_empty() {
+                return Err(Error::Host("empty file filter".into()));
+            }
             submit(
+                &issued,
                 &tx,
                 Request::PickFiles {
                     id: request_id(*id)?,
@@ -129,6 +194,7 @@ pub fn install(
     }
     if permissions.save_text {
         let tx = queue.clone();
+        let issued = issued.clone();
         vm.register("host.saveFile", move |args: &[Value]| {
             let [Value::Number(id), Value::String(name), Value::String(text)] = args else {
                 return Err(Error::Host("expected saveFile(id, name, text)".into()));
@@ -137,6 +203,7 @@ pub fn install(
                 return Err(Error::Host("file too large".into()));
             }
             submit(
+                &issued,
                 &tx,
                 Request::SaveText {
                     id: request_id(*id)?,
@@ -155,6 +222,7 @@ pub fn install(
                 return Err(Error::Host("file too large".into()));
             }
             submit(
+                &issued,
                 &queue,
                 Request::SaveBytes {
                     id: request_id(*id)?,

@@ -7,6 +7,88 @@ fn sandbox() -> Sandbox {
 }
 
 #[test]
+fn bootstrap_objects_and_bindings_are_read_only() {
+    let vm = sandbox().with_prelude(&Program::compile("function check() {return false}").unwrap());
+    let code = Program::compile("function check() {return true} definePlugin({})").unwrap();
+    assert!(matches!(Plugin::load(vm, &code), Err(Error::Script(_))));
+    for source in [
+        "Array.prototype = {}",
+        "Array.from = 1",
+        "Object.entries = 1",
+        "String.raw = 1",
+        "String.prototype.extra = 1",
+        "Number.prototype.extra = 1",
+        "Date.prototype.extra = 1",
+        "Math.extra = 1",
+        "JSON.extra = 1",
+        "Intl.extra = 1",
+        "function Error() {}",
+        "globalThis.Map = 1",
+        "var Set;",
+        "function checkLocale() {}",
+    ] {
+        assert!(
+            matches!(sandbox().eval(source), Err(Error::Script(_))),
+            "{source}"
+        );
+    }
+    let vm = sandbox()
+        .with_prelude(&Program::compile("function check() {return [1].includes(2)}").unwrap());
+    let code = Program::compile(
+        "try { Array.prototype = {} } catch {} definePlugin({run(){return check()}})",
+    )
+    .unwrap();
+    assert_eq!(
+        Plugin::load(vm, &code).unwrap().call("run", &[]).unwrap(),
+        Value::Bool(false)
+    );
+}
+
+#[test]
+fn string_property_scans_consume_fuel() {
+    let text = "é".repeat(256);
+    for key in [".length", "[255]"] {
+        let mut vm = Sandbox::new(Limits {
+            instructions: 100,
+            ..Limits::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            vm.eval(&format!("'{text}'{key}")),
+            Err(Error::InstructionLimit)
+        ));
+    }
+    let mut vm = Sandbox::new(Limits {
+        instructions: 100,
+        ..Limits::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.eval("new Uint8Array(16).set('1234567890123456')"),
+        Err(Error::InstructionLimit)
+    ));
+}
+
+#[test]
+fn dispatch_shares_fuel_across_matching_hooks() {
+    let vm = Sandbox::new(Limits {
+        instructions: 1000,
+        ..Limits::default()
+    })
+    .unwrap();
+    let code = Program::compile(
+        "function work(){for(let i=0;i<45;i++);} definePlugin({gateway:{READY:work,'*':work}})",
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(vm, &code).unwrap();
+    plugin.after("OTHER", &json!({})).unwrap();
+    assert!(matches!(
+        plugin.after("READY", &json!({})),
+        Err(Error::InstructionLimit)
+    ));
+}
+
+#[test]
 fn separate_globals_and_no_ambient_host() {
     let mut first = sandbox();
     first.eval("globalThis.secret = 42").unwrap();

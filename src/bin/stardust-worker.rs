@@ -1,12 +1,53 @@
 use serde_json::{Value, json};
 use stardust::{Error, Limits, Plugin, Program, Sandbox, worker::MAX_FRAME};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{cell::Cell, rc::Rc};
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 mod limits;
+
+// Charge elapsed time (including GC and host waits), a conservative bound
+// on single-threaded VM CPU. Coalesce small charges to bound history.
+const TIMER_BUDGET: Duration = Duration::from_millis(100);
+const WINDOW: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct TimerBudget(VecDeque<(Instant, Duration)>);
+
+impl TimerBudget {
+    fn charge(&mut self, start: Instant) {
+        let end = Instant::now();
+        if let Some((at, used)) = self.0.back_mut()
+            && *used < Duration::from_millis(5)
+        {
+            *at = end;
+            *used += end - start;
+        } else {
+            self.0.push_back((end, end - start));
+        }
+    }
+
+    fn schedule(&mut self, due: Instant, now: Instant) -> (Instant, Duration) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let used = self.0.iter().map(|(_, time)| *time).sum();
+        let left = TIMER_BUDGET.saturating_sub(used);
+        if left < Duration::from_millis(1)
+            && let Some((at, _)) = self.0.front()
+        {
+            return (due.max(*at + WINDOW), Duration::ZERO);
+        }
+        (due, left)
+    }
+}
 
 fn main() -> io::Result<()> {
     #[cfg(windows)]
@@ -31,26 +72,41 @@ fn main() -> io::Result<()> {
                 }
             }
         })?;
+    // Linux counts threads against RLIMIT_NPROC. Start the input thread
+    // first, but install limits before receiving or parsing any request.
+    #[cfg(unix)]
+    limits::install()?;
     let requests = Rc::new(requests);
     let pending = Rc::new(Cell::new(None));
     let mut plugin: Option<Plugin> = None;
     let mut subscriptions = Value::Null;
+    let mut budget = TimerBudget::default();
+    let mut sequence = 0u64;
     loop {
-        if let Some(p) = plugin.as_mut()
-            && p.next_timer().is_some_and(|due| due <= Instant::now())
-        {
-            p.poll_timers(Instant::now(), Limits::default().timeout)
-                .map_err(io::Error::other)?;
-        }
         let line = if let Some(line) = pending.take() {
             line
         } else if let Some(p) = plugin.as_mut()
             && let Some(due) = p.next_timer()
         {
-            match requests.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            let now = Instant::now();
+            let (due, left) = budget.schedule(due, now);
+            match requests.recv_timeout(due.saturating_duration_since(now)) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !left.is_zero() {
+                        let start = Instant::now();
+                        if let Err(error) = p.poll_worker_timer(start, left) {
+                            let mut out = io::stdout().lock();
+                            let reason: String = error.to_string().chars().take(1024).collect();
+                            serde_json::to_writer(&mut out, &json!({"timer_error":reason}))?;
+                            writeln!(out)?;
+                            out.flush()?;
+                        }
+                        budget.charge(start);
+                    }
+                    continue;
+                }
             }
         } else {
             let Ok(line) = requests.recv() else {
@@ -59,8 +115,13 @@ fn main() -> io::Result<()> {
             line
         };
         let args: Vec<Value> = serde_json::from_slice(&line)?;
+        sequence += 1;
+        if args.first().and_then(Value::as_u64) != Some(sequence) {
+            return Err(io::Error::other("unexpected request id"));
+        }
+        let args = &args[1..];
         let result = (|| -> Result<Option<Value>, Error> {
-            match (args.as_slice(), plugin.as_mut()) {
+            match (args, plugin.as_mut()) {
                 (
                     [
                         Value::String(cmd),
@@ -78,29 +139,39 @@ fn main() -> io::Result<()> {
                     if !prelude.is_empty() {
                         sandbox = sandbox.with_prelude(&Program::compile(prelude)?);
                     }
+                    let calls = Rc::new(Cell::new(0u64));
                     for grant in grants {
+                        let calls = calls.clone();
                         let method = grant.as_str().ok_or(Error::Closed)?.to_owned();
                         let requests = requests.clone();
                         let pending = pending.clone();
                         sandbox.register_json(&method.clone(), move |args| {
+                            let id = calls.get() + 1;
+                            calls.set(id);
                             {
                                 let mut out = io::stdout().lock();
                                 serde_json::to_writer(
                                     &mut out,
-                                    &json!({"call":method,"args":args}),
+                                    &json!({"call":method,"args":args,"call_id":id}),
                                 )
                                 .map_err(|_| Error::Closed)?;
                                 writeln!(out)
                                     .and_then(|_| out.flush())
                                     .map_err(|_| Error::Closed)?;
                             }
+                            let start = Instant::now();
                             loop {
-                                let line = requests.recv().map_err(|_| Error::Closed)?;
+                                let left =
+                                    Limits::default().timeout.saturating_sub(start.elapsed());
+                                let line = requests.recv_timeout(left).map_err(|e| match e {
+                                    RecvTimeoutError::Timeout => Error::Timeout,
+                                    RecvTimeoutError::Disconnected => Error::Closed,
+                                })?;
                                 let reply: Vec<Value> =
                                     serde_json::from_slice(&line).map_err(|_| Error::Closed)?;
                                 match reply.as_slice() {
-                                    [Value::String(tag), Value::Bool(ok), value]
-                                        if tag == "reply" =>
+                                    [Value::String(tag), seq, Value::Bool(ok), value]
+                                        if tag == "reply" && seq.as_u64() == Some(id) =>
                                     {
                                         return if *ok {
                                             Ok(value.clone())
@@ -113,10 +184,11 @@ fn main() -> io::Result<()> {
                                             ))
                                         };
                                     }
-                                    _ if pending.replace(Some(line)).is_some() => {
+                                    [Value::Number(_), ..]
+                                        if pending.replace(Some(line)).is_none() => {}
+                                    _ => {
                                         return Err(Error::Closed);
                                     }
-                                    _ => {}
                                 }
                             }
                         })?;
@@ -151,6 +223,7 @@ fn main() -> io::Result<()> {
             Ok(None) => json!({}),
             Err(e) => json!({"error":e.to_string()}),
         };
+        reply["id"] = json!(sequence);
         if !done && let Some(p) = &plugin {
             let hooks = json!({"before":p.event_names("gatewayBefore").map_err(io::Error::other)?,"after":p.event_names("gateway").map_err(io::Error::other)?});
             if hooks != subscriptions {

@@ -14,6 +14,10 @@ pub enum Value {
     BigInt(i128),
     String(String),
     Bytes(Vec<u8>),
+    /// Host-only marker for a guest object. Carries no identity and cannot
+    /// be passed back into the VM. Use `register_json` for structured data.
+    Opaque,
+    /// Internal VM reference, never exported to host code.
     Ref(usize),
 }
 
@@ -25,7 +29,7 @@ impl Value {
             Self::BigInt(n) => *n != 0,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
-            Self::Bytes(_) | Self::Ref(_) => true,
+            Self::Bytes(_) | Self::Ref(_) | Self::Opaque => true,
         }
     }
 
@@ -37,7 +41,7 @@ impl Value {
             Self::Number(value) => value.to_js_string(),
             Self::BigInt(n) => n.to_string(),
             Self::String(value) => value.clone(),
-            Self::Bytes(_) | Self::Ref(_) => {
+            Self::Bytes(_) | Self::Ref(_) | Self::Opaque => {
                 return Err(Error::Unsupported("object to string".into()));
             }
         })
@@ -52,7 +56,7 @@ impl Value {
             Self::BigInt(_) => return Err(Error::Script("cannot convert BigInt to number".into())),
             Self::String(value) => value
                 .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')),
-            Self::Bytes(_) | Self::Ref(_) => {
+            Self::Bytes(_) | Self::Ref(_) | Self::Opaque => {
                 return Err(Error::Unsupported("object to number".into()));
             }
         };
@@ -105,7 +109,7 @@ impl Value {
             Typeof => Self::String(
                 match self {
                     Self::Undefined => "undefined",
-                    Self::Null | Self::Bytes(_) | Self::Ref(_) => "object",
+                    Self::Null | Self::Bytes(_) | Self::Ref(_) | Self::Opaque => "object",
                     Self::String(_) => "string",
                     Self::Number(_) => "number",
                     Self::BigInt(_) => "bigint",

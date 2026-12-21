@@ -69,6 +69,7 @@ fn json_export_counts_every_copy_of_shared_data() {
 fn host_references_are_not_portable() {
     let mut first = Sandbox::new(Limits::default()).unwrap();
     let local = first.eval("({private:true})").unwrap();
+    assert_eq!(local, Value::Opaque);
     let program = Program::compile("definePlugin({run(v){return v.private}})").unwrap();
     let mut second = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &program).unwrap();
     assert!(matches!(
@@ -79,6 +80,26 @@ fn host_references_are_not_portable() {
     vm.register("host.read", move |_| Ok(local.clone()))
         .unwrap();
     assert!(matches!(vm.eval("host.read()"), Err(Error::Host(_))));
+}
+
+#[test]
+fn callbacks_and_method_results_hide_heap_ids() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.register("inspect", |args| {
+        assert_eq!(args.len(), 5);
+        assert!(args[..4].iter().all(|arg| *arg == Value::Opaque));
+        assert_eq!(args[4], Value::Bytes(vec![42]));
+        Ok(Value::Bool(true))
+    })
+    .unwrap();
+    assert_eq!(
+        vm.eval("inspect({}, [], () => 1, globalThis, new Uint8Array([42]))")
+            .unwrap(),
+        Value::Bool(true)
+    );
+    let code = Program::compile("definePlugin({run(){return this}})").unwrap();
+    let mut plugin = Plugin::load(vm, &code).unwrap();
+    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Opaque);
 }
 
 #[test]

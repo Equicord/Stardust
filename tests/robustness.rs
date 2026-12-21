@@ -167,3 +167,123 @@ fn retained_data_exhausts_a_fixed_budget() {
     }
     panic!("retained buffers exceeded the guest heap");
 }
+
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn deep_nesting_is_rejected_without_exhausting_the_stack() {
+    let units = [
+        "[",
+        "{",
+        "(",
+        "({a:",
+        "${",
+        "!",
+        "-",
+        "- ",
+        "~",
+        "typeof ",
+        "new ",
+        "...[",
+        "a=",
+        "a?a:",
+        "x=>",
+        "a**",
+        "if(1)",
+        "if(1){}else ",
+        "L:",
+        "await ",
+    ];
+    on_small_stack(move || {
+        for depth in [10_000, 100_000] {
+            for unit in units {
+                let body = unit.repeat(depth);
+                let source = if unit == "${" {
+                    format!("`{body}1")
+                } else {
+                    format!("{body}1")
+                };
+                let result = Program::compile(&source);
+                assert!(
+                    match result {
+                        Err(Error::HeapLimit) => source.len() > 1 << 20,
+                        Err(Error::Unsupported(_)) => true,
+                        _ => false,
+                    },
+                    "{unit:?} x {depth}: {result:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn ambiguous_slashes_cannot_hide_nesting() {
+    let deep = "(".repeat(50_000);
+    on_small_stack(move || {
+        for prefix in [
+            "x = {} / ",
+            "if (a) {} /\"/; ",
+            "a = await / ",
+            "function f(){} /'/; ",
+            "x = a\n/ ",
+            "<!-- \"\n",
+            "-->'\n",
+            "x\n-->\n",
+        ] {
+            let result = Program::compile(&format!("{prefix}{deep}"));
+            assert!(
+                matches!(result, Err(Error::Unsupported(_))),
+                "{prefix:?}: {result:?}"
+            );
+        }
+        for chain in ["if (a) x; else ", "if (a) x, y; else "] {
+            let result = Program::compile(&format!("{}1", chain.repeat(20_000)));
+            assert!(
+                matches!(result, Err(Error::Unsupported(_))),
+                "{chain:?}: {result:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn brackets_inside_literals_and_comments_do_not_count() {
+    let open = "([{".repeat(400);
+    let tick = '`';
+    let source = format!(
+        r#"
+        // {open}
+        /* {open}
+           {open} */
+        const s = "{open}" + '{open}' + {tick}{open}${{"{open}".length}}{open}{tick};
+        const re = /[([{{]{{1}}\(\[\{{/g;
+        let n = 0;
+        if (s.length) {{}} /\(/.test("(") && n++;
+        const half = (s.length) / 2 / 1;
+        n += [re.test("(([{{"), half > 0].filter(Boolean).length;
+        n
+        "#
+    );
+    on_small_stack(move || {
+        let program = Program::compile(&source).unwrap();
+        assert_eq!(sandbox().execute(&program).unwrap(), Value::Number(3.));
+    });
+}
+
+#[test]
+fn long_flat_programs_still_compile() {
+    let statements = "if (x) { x = x + 1 } else if (y) { y = !y }\nx = -x;\n".repeat(100);
+    let source = format!("let x = 1, y = false;\n{statements}x");
+    on_small_stack(move || {
+        let program = Program::compile(&source).unwrap();
+        assert_eq!(sandbox().execute(&program).unwrap(), Value::Number(1.));
+    });
+}

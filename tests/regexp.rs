@@ -151,3 +151,26 @@ fn rejects_unsupported_patterns_and_bounds_work() {
         Err(Error::Script(_))
     ));
 }
+
+#[test]
+fn class_and_group_syntax_follows_javascript() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    for (source, expected) in [
+        (r#"/[a&&b]/.test('&')"#, true),
+        (r#"/[a~~b]/.test('~')"#, true),
+        (r#"/[!--]/.test('&')"#, true),
+        (r#"/[!--]/.test('a')"#, false),
+        (r#"/[[]/.test('[')"#, true),
+        (r#"/[^]/.test('\n')"#, true),
+        (r#"/a[]/.test('a')"#, false),
+        (r#"/\bé/.test('é')"#, false),
+        (r#"/a\b/.test('aé')"#, true),
+        (r#"/[\b]/.test('\b')"#, true),
+        (r#"/(?:a)(?<n>b)/.test('ab')"#, true),
+    ] {
+        assert_eq!(vm.eval(source).unwrap(), Value::Bool(expected), "{source}");
+    }
+    for source in [r#"/(?i)a/.test('A')"#, r#"/(?s)./.test('x')"#] {
+        assert!(vm.eval(source).is_err(), "{source}");
+    }
+}

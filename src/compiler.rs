@@ -17,7 +17,29 @@ fn unsupported(feature: &str) -> Error {
     Error::Unsupported(feature.into())
 }
 
+/// Bound on the nesting measured by [`check_nesting`]. The compiler rejects
+/// far shallower trees; this only keeps oxc's recursive descent bounded.
+const MAX_NESTING: usize = 256;
+/// Simultaneous lexer readings kept while a `/` is ambiguous.
+const MAX_READINGS: usize = 64;
+/// Stack for the parse and compile thread. Bounded nesting needs far less;
+/// the slack covers oxc's frame sizes in debug builds.
+const COMPILER_STACK: usize = 64 << 20;
+
 pub(crate) fn compile(source: &str) -> Result<Vec<Function>> {
+    check_nesting(source)?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("stardust-compiler".into())
+            .stack_size(COMPILER_STACK)
+            .spawn_scoped(scope, || compile_program(source))
+            .map_err(|e| Error::Host(format!("cannot start compiler thread: {e}")))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn compile_program(source: &str) -> Result<Vec<Function>> {
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, source, SourceType::script()).parse();
     if let Some(error) = parsed.diagnostics.first() {
@@ -103,16 +125,21 @@ impl Compiler {
         index
     }
 
-    fn patch(&mut self, index: usize) {
+    fn patch(&mut self, index: usize) -> Result<()> {
         let end = self.code.len();
-        match &mut self.code[index] {
-            Op::Next(x)
-            | Op::Try(x)
-            | Op::Jump(x)
-            | Op::JumpFalse(x)
-            | Op::JumpTrue(x)
-            | Op::JumpNotNullish(x) => *x = end,
-            _ => unreachable!(),
+        match self.code.get_mut(index) {
+            Some(
+                Op::Next(x)
+                | Op::Try(x)
+                | Op::Jump(x)
+                | Op::JumpFalse(x)
+                | Op::JumpTrue(x)
+                | Op::JumpNotNullish(x),
+            ) => {
+                *x = end;
+                Ok(())
+            }
+            _ => Err(Error::InvalidBytecode),
         }
     }
 
@@ -134,7 +161,7 @@ impl Compiler {
         let defined = self.jump(Op::JumpFalse(0));
         self.code.push(Op::Pop);
         self.expr(expr)?;
-        self.patch(defined);
+        self.patch(defined)?;
         Ok(())
     }
 
@@ -199,9 +226,9 @@ impl Compiler {
                 for element in &pattern.elements {
                     let exhausted = self.jump(Op::Next(0));
                     let bind = self.jump(Op::Jump(0));
-                    self.patch(exhausted);
+                    self.patch(exhausted)?;
                     self.code.push(Op::Undefined);
-                    self.patch(bind);
+                    self.patch(bind)?;
                     if let Some(p) = element {
                         self.binding(p, mutable)?;
                     } else {
@@ -276,7 +303,7 @@ impl Compiler {
         self.stmt(body)?;
         let block = self.loops.pop().ok_or(Error::InvalidBytecode)?;
         for branch in block.continues {
-            self.patch(branch);
+            self.patch(branch)?;
         }
         Ok(block.breaks)
     }
@@ -396,7 +423,7 @@ impl Compiler {
                     if branch.alternate.is_some() {
                         ends.push(self.jump(Op::Jump(0)));
                     }
-                    self.patch(fail);
+                    self.patch(fail)?;
                     match &branch.alternate {
                         Some(S::IfStatement(next)) => branch = next,
                         Some(other) => {
@@ -407,7 +434,7 @@ impl Compiler {
                     }
                 }
                 for end in ends {
-                    self.patch(end);
+                    self.patch(end)?;
                 }
             }
             S::WhileStatement(s) => {
@@ -416,9 +443,9 @@ impl Compiler {
                 let end = self.jump(Op::JumpFalse(0));
                 let breaks = self.loop_body(&s.body)?;
                 self.code.push(Op::Jump(start));
-                self.patch(end);
+                self.patch(end)?;
                 for branch in breaks {
-                    self.patch(branch);
+                    self.patch(branch)?;
                 }
             }
             S::DoWhileStatement(s) => {
@@ -427,7 +454,7 @@ impl Compiler {
                 self.expr(&s.test)?;
                 self.code.push(Op::JumpTrue(start));
                 for branch in breaks {
-                    self.patch(branch);
+                    self.patch(branch)?;
                 }
             }
             S::ForStatement(s) => {
@@ -467,10 +494,10 @@ impl Compiler {
                 }
                 self.code.push(Op::Jump(start));
                 if let Some(end) = end {
-                    self.patch(end);
+                    self.patch(end)?;
                 }
                 for branch in breaks {
-                    self.patch(branch);
+                    self.patch(branch)?;
                 }
                 self.code.push(Op::Leave);
             }
@@ -508,7 +535,7 @@ impl Compiler {
                 if let (Some(handler), Some(catch)) = (&s.handler, catch) {
                     self.code.push(Op::EndTry);
                     let end = self.jump(Op::Jump(0));
-                    self.patch(catch);
+                    self.patch(catch)?;
                     self.code.push(Op::Enter);
                     if let Some(param) = &handler.param {
                         self.binding(&param.pattern, true)?;
@@ -523,13 +550,13 @@ impl Compiler {
                         l.scopes -= 1;
                     }
                     self.code.push(Op::Leave);
-                    self.patch(end);
+                    self.patch(end)?;
                 }
                 if let (Some(finalizer), Some(entry)) = (&s.finalizer, cleanup) {
                     let cleanup = self.cleanups.pop().ok_or(Error::InvalidBytecode)?;
                     self.code
                         .extend([Op::EndTry, Op::Null, Op::Store(cleanup.tag.clone())]);
-                    self.patch(entry);
+                    self.patch(entry)?;
                     self.code
                         .extend([Op::Declare("@completion".into(), false), Op::Enter]);
                     if let Some(l) = self.loops.last_mut() {
@@ -551,7 +578,7 @@ impl Compiler {
                             self.code.push(Op::Load("@completion".into()));
                         }
                         self.exit(exit)?;
-                        self.patch(skip);
+                        self.patch(skip)?;
                     }
                     self.code.extend([
                         Op::Load(cleanup.tag),
@@ -561,7 +588,7 @@ impl Compiler {
                     let normal = self.jump(Op::JumpFalse(0));
                     self.code
                         .extend([Op::Load("@completion".into()), Op::Throw]);
-                    self.patch(normal);
+                    self.patch(normal)?;
                     self.code.push(Op::Leave);
                     if let Some(l) = self.loops.last_mut() {
                         l.scopes -= 1;
@@ -595,10 +622,10 @@ impl Compiler {
                 let breaks = self.loop_body(body)?;
                 self.code.extend([Op::Leave, Op::Jump(start)]);
                 for branch in breaks {
-                    self.patch(branch);
+                    self.patch(branch)?;
                 }
                 self.code.push(Op::Leave);
-                self.patch(start);
+                self.patch(start)?;
                 self.code.extend([Op::Pop, Op::Pop]);
             }
             S::BreakStatement(_) | S::ContinueStatement(_) => {
@@ -634,17 +661,17 @@ impl Compiler {
                 let mut matches = matches.into_iter();
                 for case in &s.cases {
                     if case.test.is_some() {
-                        self.patch(matches.next().ok_or(Error::InvalidBytecode)?);
+                        self.patch(matches.next().ok_or(Error::InvalidBytecode)?)?;
                     } else {
-                        self.patch(fallback);
+                        self.patch(fallback)?;
                     }
                     self.statements(&case.consequent)?;
                 }
                 if !s.cases.iter().any(|case| case.test.is_none()) {
-                    self.patch(fallback);
+                    self.patch(fallback)?;
                 }
                 for branch in self.loops.pop().ok_or(Error::InvalidBytecode)?.breaks {
-                    self.patch(branch);
+                    self.patch(branch)?;
                 }
                 self.code.push(Op::Leave);
             }
@@ -844,7 +871,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn optional_guard(&mut self, exits: &mut Vec<usize>, method: bool) {
+    fn optional_guard(&mut self, exits: &mut Vec<usize>, method: bool) -> Result<()> {
         self.code.push(Op::Dup(0));
         let read = self.jump(Op::JumpNotNullish(0));
         self.code.push(Op::Pop);
@@ -853,7 +880,7 @@ impl Compiler {
         }
         self.code.push(Op::Undefined);
         exits.push(self.jump(Op::Jump(0)));
-        self.patch(read);
+        self.patch(read)
     }
 
     fn access(&mut self, expr: &E<'_>, as_callee: bool, exits: &mut Vec<usize>) -> Result<bool> {
@@ -873,7 +900,7 @@ impl Compiler {
         let method = if let Some(member) = member {
             self.access(member.object(), false, exits)?;
             if member.optional() {
-                self.optional_guard(exits, false);
+                self.optional_guard(exits, false)?;
             }
             match member {
                 ast::MemberExpression::StaticMemberExpression(m) => {
@@ -891,7 +918,7 @@ impl Compiler {
         } else if let Some(call) = call {
             let bound = self.access(&call.callee, true, exits)?;
             if call.optional {
-                self.optional_guard(exits, bound);
+                self.optional_guard(exits, bound)?;
             }
             let op = self.arguments(&call.arguments, bound)?;
             self.code.push(op);
@@ -907,11 +934,11 @@ impl Compiler {
         if matches!(expr, E::ChainExpression(_)) {
             let done = method.then(|| self.jump(Op::Jump(0)));
             for end in exits.drain(first_exit..) {
-                self.patch(end);
+                self.patch(end)?;
             }
             if let Some(done) = done {
                 self.code.push(Op::Undefined);
-                self.patch(done);
+                self.patch(done)?;
             }
         }
         self.depth -= 1;
@@ -1192,11 +1219,11 @@ impl Compiler {
                     self.code.push(store);
                     if member {
                         let end = self.jump(Op::Jump(0));
-                        self.patch(skip);
+                        self.patch(skip)?;
                         self.code.push(Op::DropReference);
-                        self.patch(end);
+                        self.patch(end)?;
                     } else {
-                        self.patch(skip);
+                        self.patch(skip)?;
                     }
                     self.depth -= 1;
                     return Ok(());
@@ -1329,16 +1356,16 @@ impl Compiler {
                     E::LogicalExpression(v) => {
                         self.expr(&v.left)?;
                         let end = self.logical_rhs(v.operator, &v.right)?;
-                        self.patch(end);
+                        self.patch(end)?;
                     }
                     E::ConditionalExpression(v) => {
                         self.expr(&v.test)?;
                         let fail = self.jump(Op::JumpFalse(0));
                         self.expr(&v.consequent)?;
                         let end = self.jump(Op::Jump(0));
-                        self.patch(fail);
+                        self.patch(fail)?;
                         self.expr(&v.alternate)?;
-                        self.patch(end);
+                        self.patch(end)?;
                     }
                     E::SequenceExpression(v) => {
                         for (i, e) in v.expressions.iter().enumerate() {
@@ -1369,6 +1396,553 @@ impl Compiler {
         };
         self.code.push(op);
         self.depth -= 1;
+        Ok(())
+    }
+}
+
+/// Rejects sources whose nesting would drive oxc's recursive descent deep
+/// into the native stack. One linear pass tracks brackets, template
+/// substitutions, prefix-operator runs, right-associative chains (assignment,
+/// conditional, arrow, `**`) and statement prefixes (`if`, `else`, loops,
+/// labels). Strings, template text, comments and regular expressions are
+/// skipped. Where `/` could start either a regular expression or a division
+/// (after `}` or a contextual keyword), both readings are kept so that brackets
+/// cannot be hidden from the count; readings that reach a lexical error are
+/// dropped because the parser stops at that error.
+fn check_nesting(source: &str) -> Result<()> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut first = Reading::default();
+    if source.starts_with("#!") {
+        first.mode = Mode::LineComment;
+    }
+    let mut readings = vec![first];
+    for index in 0..chars.len() {
+        let mut next = Vec::with_capacity(readings.len());
+        for mut reading in readings {
+            match reading.step(&chars, index)? {
+                Step::Keep => next.push(reading),
+                Step::Drop => {}
+                Step::Fork(other) => {
+                    next.push(reading);
+                    next.push(*other);
+                }
+            }
+        }
+        let mut i = 1;
+        while i < next.len() {
+            if next[..i].contains(&next[i]) {
+                next.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if next.is_empty() {
+            return Ok(());
+        }
+        if next.len() > MAX_READINGS {
+            return Err(unsupported("ambiguous regular expression syntax"));
+        }
+        readings = next;
+    }
+    Ok(())
+}
+
+enum Step {
+    Keep,
+    Drop,
+    Fork(Box<Reading>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Code,
+    String(char),
+    Template,
+    Regex { class: bool },
+    Flags,
+    LineComment,
+    BlockComment,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prev {
+    Start,
+    Operator,
+    Operand,
+    Brace,
+    Ambiguous,
+    Dot,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Root,
+    Paren,
+    Bracket,
+    Brace,
+    Substitution,
+}
+
+#[derive(Clone, PartialEq)]
+struct Frame {
+    open: Open,
+    control: bool,
+    statements: usize,
+    chain: usize,
+    prefix: usize,
+    conditionals: usize,
+    cases: usize,
+    statement_ended: bool,
+}
+
+impl Frame {
+    fn new(open: Open, control: bool) -> Self {
+        Self {
+            open,
+            control,
+            statements: 0,
+            chain: 0,
+            prefix: 0,
+            conditionals: 0,
+            cases: 0,
+            statement_ended: false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Reading {
+    mode: Mode,
+    prev: Prev,
+    skip: usize,
+    newline: bool,
+    control: bool,
+    total: usize,
+    frames: Vec<Frame>,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Code,
+            prev: Prev::Start,
+            skip: 0,
+            newline: true,
+            control: false,
+            total: 0,
+            frames: vec![Frame::new(Open::Root, false)],
+        }
+    }
+}
+
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_space(c: char) -> bool {
+    (c.is_whitespace() || c == '\u{feff}') && !is_line_terminator(c)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '$' | '\\' | '#')
+        || (!c.is_ascii() && !is_space(c) && !is_line_terminator(c))
+}
+
+fn word_len(chars: &[char], start: usize) -> usize {
+    let number = chars[start].is_ascii_digit() || chars[start] == '.';
+    let mut end = start;
+    while let Some(&c) = chars.get(end) {
+        if c == '\\' && chars.get(end + 1) == Some(&'u') && chars.get(end + 2) == Some(&'{') {
+            end += 3;
+            while chars.get(end).is_some_and(|&c| c != '}') {
+                end += 1;
+            }
+        } else if !(is_word_char(c) || (number && c == '.')) {
+            break;
+        }
+        end += 1;
+    }
+    end.min(chars.len()) - start
+}
+
+impl Reading {
+    fn top(&mut self) -> &mut Frame {
+        self.frames.last_mut().expect("root frame")
+    }
+
+    fn count(&mut self, field: fn(&mut Frame) -> &mut usize) -> Result<()> {
+        *field(self.top()) += 1;
+        self.total += 1;
+        if self.total > MAX_NESTING {
+            return Err(unsupported("nesting depth"));
+        }
+        Ok(())
+    }
+
+    fn operand(&mut self) {
+        let prefix = std::mem::take(&mut self.top().prefix);
+        self.total -= prefix;
+        self.prev = Prev::Operand;
+    }
+
+    fn end_expression(&mut self) {
+        let frame = self.top();
+        let ended = frame.chain + frame.prefix;
+        frame.chain = 0;
+        frame.prefix = 0;
+        frame.conditionals = 0;
+        self.total -= ended;
+    }
+
+    fn end_statement(&mut self) {
+        self.end_expression();
+        let ended = std::mem::take(&mut self.top().statements);
+        self.top().statement_ended = false;
+        self.total -= ended;
+    }
+
+    fn open(&mut self, open: Open, control: bool) -> Result<()> {
+        self.frames.push(Frame::new(open, control));
+        self.total += 1;
+        if self.total > MAX_NESTING {
+            return Err(unsupported("nesting depth"));
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, c: char) -> Step {
+        let Some(frame) = self.frames.pop_if(|frame| frame.open != Open::Root) else {
+            return Step::Drop;
+        };
+        let matches = match c {
+            ')' => frame.open == Open::Paren,
+            ']' => frame.open == Open::Bracket,
+            _ => matches!(frame.open, Open::Brace | Open::Substitution),
+        };
+        if !matches {
+            return Step::Drop;
+        }
+        self.total -= 1 + frame.statements + frame.chain + frame.prefix;
+        match frame.open {
+            Open::Substitution => self.mode = Mode::Template,
+            Open::Paren if frame.control => self.prev = Prev::Start,
+            Open::Brace => {
+                self.operand();
+                self.prev = Prev::Brace;
+            }
+            _ => self.operand(),
+        }
+        Step::Keep
+    }
+
+    fn regex(&mut self) {
+        self.operand();
+        self.mode = Mode::Regex { class: false };
+    }
+
+    fn division(&mut self, assign: bool) -> Result<()> {
+        self.prev = Prev::Operator;
+        if assign {
+            self.skip = 1;
+            self.count(|f| &mut f.chain)?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, chars: &[char], index: usize) -> Result<Step> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Ok(Step::Keep);
+        }
+        let c = chars[index];
+        let at = |offset: usize| chars.get(index + offset).copied();
+        match self.mode {
+            Mode::Code => return self.code(chars, index),
+            Mode::LineComment => {
+                if is_line_terminator(c) {
+                    self.mode = Mode::Code;
+                    self.newline = true;
+                }
+            }
+            Mode::BlockComment => {
+                if c == '*' && at(1) == Some('/') {
+                    self.mode = Mode::Code;
+                    self.skip = 1;
+                } else if is_line_terminator(c) {
+                    self.newline = true;
+                }
+            }
+            Mode::String(quote) => {
+                if c == quote {
+                    self.mode = Mode::Code;
+                } else if c == '\\' {
+                    self.skip = if at(1) == Some('\r') && at(2) == Some('\n') {
+                        2
+                    } else {
+                        1
+                    };
+                } else if c == '\n' || c == '\r' {
+                    return Ok(Step::Drop);
+                }
+            }
+            Mode::Template => {
+                if c == '\u{60}' {
+                    self.mode = Mode::Code;
+                    self.prev = Prev::Operand;
+                } else if c == '\\' {
+                    self.skip = 1;
+                } else if c == '$' && at(1) == Some('{') {
+                    self.skip = 1;
+                    self.mode = Mode::Code;
+                    self.prev = Prev::Start;
+                    self.open(Open::Substitution, false)?;
+                }
+            }
+            Mode::Regex { class } => {
+                if is_line_terminator(c) {
+                    return Ok(Step::Drop);
+                }
+                match c {
+                    '\\' => {
+                        if at(1).is_none_or(is_line_terminator) {
+                            return Ok(Step::Drop);
+                        }
+                        self.skip = 1;
+                    }
+                    '[' => self.mode = Mode::Regex { class: true },
+                    ']' => self.mode = Mode::Regex { class: false },
+                    '/' if !class => self.mode = Mode::Flags,
+                    _ => {}
+                }
+            }
+            Mode::Flags => {
+                if !is_word_char(c) {
+                    self.mode = Mode::Code;
+                    return self.code(chars, index);
+                }
+            }
+        }
+        Ok(Step::Keep)
+    }
+
+    fn code(&mut self, chars: &[char], index: usize) -> Result<Step> {
+        let c = chars[index];
+        let at = |offset: usize| chars.get(index + offset).copied();
+        let starts = |text: &str| text.chars().enumerate().all(|(i, t)| at(i) == Some(t));
+        if is_line_terminator(c) {
+            self.newline = true;
+            return Ok(Step::Keep);
+        }
+        if is_space(c) {
+            return Ok(Step::Keep);
+        }
+        if starts("//") || starts("<!--") || (self.newline && starts("-->")) {
+            self.mode = Mode::LineComment;
+            return Ok(Step::Keep);
+        }
+        if starts("/*") {
+            self.mode = Mode::BlockComment;
+            self.skip = 1;
+            return Ok(Step::Keep);
+        }
+        let newline = std::mem::take(&mut self.newline);
+        let control = std::mem::take(&mut self.control);
+        let word = if is_word_char(c) || (c == '.' && at(1).is_some_and(|c| c.is_ascii_digit())) {
+            let len = word_len(chars, index);
+            self.skip = len - 1;
+            Some(if len <= 10 {
+                chars[index..index + len].iter().collect()
+            } else {
+                String::new()
+            })
+        } else {
+            None
+        };
+        if std::mem::take(&mut self.top().statement_ended) && word.as_deref() != Some("else") {
+            self.end_statement();
+        }
+        if let Some(word) = word {
+            self.word(&word, control)?;
+            return Ok(Step::Keep);
+        }
+        let operand = self.prev == Prev::Operand;
+        match c {
+            '(' => {
+                self.open(Open::Paren, control)?;
+                self.prev = Prev::Operator;
+            }
+            '[' => {
+                self.open(Open::Bracket, false)?;
+                self.prev = Prev::Operator;
+            }
+            '{' => {
+                self.open(Open::Brace, false)?;
+                self.prev = Prev::Start;
+            }
+            ')' | ']' | '}' => return Ok(self.close(c)),
+            '"' | '\'' => {
+                self.operand();
+                self.mode = Mode::String(c);
+            }
+            '\u{60}' => {
+                self.operand();
+                self.mode = Mode::Template;
+            }
+            '/' => {
+                let assign = at(1) == Some('=');
+                match self.prev {
+                    Prev::Operand | Prev::Dot => self.division(assign)?,
+                    Prev::Start | Prev::Operator => self.regex(),
+                    Prev::Brace | Prev::Ambiguous => {
+                        let mut other = self.clone();
+                        other.regex();
+                        self.division(assign)?;
+                        return Ok(Step::Fork(Box::new(other)));
+                    }
+                }
+            }
+            '.' => {
+                if starts("...") {
+                    self.skip = 2;
+                    self.count(|f| &mut f.prefix)?;
+                    self.prev = Prev::Operator;
+                } else {
+                    self.prev = Prev::Dot;
+                }
+            }
+            '?' => {
+                self.prev = Prev::Operator;
+                if at(1) == Some('?') {
+                    self.skip = 1;
+                    if at(2) == Some('=') {
+                        self.skip = 2;
+                        self.count(|f| &mut f.chain)?;
+                    }
+                } else if at(1) == Some('.') && !at(2).is_some_and(|c| c.is_ascii_digit()) {
+                    self.skip = 1;
+                    self.prev = Prev::Dot;
+                } else {
+                    self.top().conditionals += 1;
+                    self.count(|f| &mut f.chain)?;
+                }
+            }
+            ':' => {
+                let frame = self.top();
+                if frame.conditionals > 0 {
+                    frame.conditionals -= 1;
+                } else if frame.cases > 0 {
+                    frame.cases -= 1;
+                } else {
+                    self.count(|f| &mut f.chain)?;
+                }
+                self.prev = Prev::Operator;
+            }
+            ',' => {
+                self.end_expression();
+                self.prev = Prev::Operator;
+            }
+            ';' => {
+                self.end_expression();
+                self.top().statement_ended = true;
+                self.prev = Prev::Start;
+            }
+            '=' => {
+                self.prev = Prev::Operator;
+                if at(1) == Some('>') {
+                    self.skip = 1;
+                    self.count(|f| &mut f.chain)?;
+                } else if at(1) == Some('=') {
+                    self.skip = if at(2) == Some('=') { 2 } else { 1 };
+                } else {
+                    self.count(|f| &mut f.chain)?;
+                }
+            }
+            '!' => {
+                self.prev = Prev::Operator;
+                if at(1) == Some('=') {
+                    self.skip = if at(2) == Some('=') { 2 } else { 1 };
+                } else {
+                    self.count(|f| &mut f.prefix)?;
+                }
+            }
+            '~' => {
+                self.prev = Prev::Operator;
+                self.count(|f| &mut f.prefix)?;
+            }
+            '+' | '-' => {
+                if at(1) == Some(c) {
+                    self.skip = 1;
+                    if operand && !newline {
+                        return Ok(Step::Keep);
+                    }
+                    self.count(|f| &mut f.prefix)?;
+                } else if at(1) == Some('=') {
+                    self.skip = 1;
+                    self.count(|f| &mut f.chain)?;
+                } else if !operand {
+                    self.count(|f| &mut f.prefix)?;
+                }
+                self.prev = Prev::Operator;
+            }
+            '*' | '%' | '^' | '&' | '|' | '<' | '>' => {
+                let run = if c == '>' {
+                    3
+                } else if matches!(c, '*' | '&' | '|' | '<') {
+                    2
+                } else {
+                    1
+                };
+                let mut len = 1;
+                while len < run && at(len) == Some(c) {
+                    len += 1;
+                }
+                let assign = at(len) == Some('=');
+                self.skip = len - 1 + usize::from(assign);
+                let chain = c == '*' && len == 2;
+                if chain || (assign && (len > 1 || !matches!(c, '<' | '>'))) {
+                    self.count(|f| &mut f.chain)?;
+                }
+                self.prev = Prev::Operator;
+            }
+            _ => self.prev = Prev::Operator,
+        }
+        Ok(Step::Keep)
+    }
+
+    fn word(&mut self, word: &str, control: bool) -> Result<()> {
+        if self.prev == Prev::Dot {
+            self.operand();
+            return Ok(());
+        }
+        if matches!(self.prev, Prev::Operand | Prev::Brace)
+            && !matches!(
+                word,
+                "in" | "instanceof" | "of" | "else" | "catch" | "finally" | "extends"
+            )
+        {
+            self.end_statement();
+        }
+        self.prev = Prev::Operator;
+        match word {
+            "if" | "while" | "for" | "with" => {
+                self.control = true;
+                self.count(|f| &mut f.statements)?;
+            }
+            "else" | "do" => self.count(|f| &mut f.statements)?,
+            "typeof" | "void" | "delete" | "new" => self.count(|f| &mut f.prefix)?,
+            "await" | "yield" => {
+                self.control = control && word == "await";
+                self.prev = Prev::Ambiguous;
+                self.count(|f| &mut f.prefix)?;
+            }
+            "of" | "let" | "async" => self.prev = Prev::Ambiguous,
+            "case" | "default" => self.top().cases += 1,
+            "return" | "throw" | "in" | "instanceof" | "extends" | "function" | "class" | "var"
+            | "const" | "switch" | "try" | "catch" | "finally" | "break" | "continue"
+            | "debugger" | "import" | "export" => {}
+            _ => self.operand(),
+        }
         Ok(())
     }
 }

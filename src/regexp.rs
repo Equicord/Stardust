@@ -50,12 +50,17 @@ impl Heap {
         fuel.start += cost;
 
         let mut source = String::new();
-        let mut chars = pattern.chars();
+        let mut chars = pattern.chars().peekable();
         let mut in_class = false;
+        let mut after_dash = false;
         while let Some(ch) = chars.next() {
+            let dash = in_class && ch == '-' && !after_dash;
             match ch {
                 '\\' => match chars.next() {
                     Some('/') => source.push('/'),
+                    Some('b') if in_class => source.push_str(r"\x08"),
+                    Some('b') => source.push_str(r"(?-u:\b)"),
+                    Some('B') => source.push_str(r"(?-u:\B)"),
                     Some('d') => source.push_str("[0-9]"),
                     Some('D') => source.push_str("[^0-9]"),
                     Some('w') => source.push_str("[a-zA-Z0-9_]"),
@@ -66,16 +71,36 @@ impl Heap {
                 '.' if !in_class && !flags.contains('s') => {
                     source.push_str(r"[^\r\n\x{2028}\x{2029}]")
                 }
-                _ => {
-                    if ch == '[' {
-                        in_class = true;
+                '(' if !in_class && chars.peek() == Some(&'?') => {
+                    chars.next();
+                    if !matches!(chars.peek(), Some(':' | '=' | '!' | '<')) {
+                        return Err(Error::Script("invalid regular expression group".into()));
                     }
-                    if ch == ']' {
+                    source.push_str("(?");
+                }
+                '[' if !in_class => {
+                    in_class = true;
+                    let negated = chars.peek() == Some(&'^');
+                    if negated {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&']') {
+                        chars.next();
                         in_class = false;
+                        source.push_str(if negated { r"[\s\S]" } else { r"[^\s\S]" });
+                    } else {
+                        source.push_str(if negated { "[^" } else { "[" });
                     }
+                }
+                ']' if in_class => {
+                    in_class = false;
                     source.push(ch);
                 }
+                '[' | '&' | '~' => source.extend(['\\', ch]),
+                '-' if in_class && after_dash => source.push_str(r"\-"),
+                _ => source.push(ch),
             }
+            after_dash = dash;
         }
         let limit = (self.remaining / 2).min(1 << 20);
         let regex = RegexBuilder::new(&source)

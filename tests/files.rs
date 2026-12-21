@@ -78,6 +78,8 @@ fn rejects_device_names_for_text_and_binary_saves() {
         "Aux",
         "NUL .zip",
         "COM1",
+        "COM0",
+        "LPT0.txt",
         "lpt9",
         "LPT¹.bin",
         "CONIN$",
@@ -126,6 +128,71 @@ fn rejects_invalid_arguments_and_overflow() {
     );
     assert_eq!(rx.try_recv().unwrap(), Request::PickText { id: 1 });
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn rejects_deceptive_names() {
+    for name in [
+        "report\u{202E}fdp.exe",
+        "x\u{200B}.txt",
+        "a\u{FEFF}b",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{2215}b.txt",
+        "a\u{2044}b.txt",
+        "a\u{FF0F}b.txt",
+        "a\u{FF3C}b.txt",
+        ".bashrc",
+        " lead.txt",
+    ] {
+        for call in [
+            format!("host.saveFile(1,{name:?},'')"),
+            format!("host.saveBytes(1,{name:?},new Uint8Array([1]))"),
+        ] {
+            let (mut vm, rx) = setup(ALL);
+            assert!(
+                matches!(vm.eval(&call), Err(Error::Host(reason)) if reason == "invalid file name"),
+                "{name:?}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    let (mut vm, rx) = setup(ALL);
+    vm.eval("host.saveFile(1,'résumé 2.txt','')").unwrap();
+    assert!(rx.try_recv().is_ok());
+}
+
+#[test]
+fn rejects_empty_filter_and_duplicate_ids() {
+    for accept in [".!!", "", "*.*, ../a"] {
+        let (mut vm, rx) = setup(ALL);
+        assert!(
+            matches!(vm.eval(&format!("host.pickFiles(7, {accept:?}, false)")), Err(Error::Host(reason)) if reason == "empty file filter"),
+            "{accept}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+    for code in [
+        "host.pickFile(5)",
+        "host.pickFiles(5, '.txt', false)",
+        "host.saveFile(5, 'a.txt', '')",
+        "host.saveBytes(5, 'a.bin', new Uint8Array([1]))",
+    ] {
+        // A host error closes the sandbox, so each probe gets a fresh one.
+        let (mut vm, rx) = setup(ALL);
+        vm.eval("host.pickFile(5)").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Request::PickText { id: 5 });
+        assert!(
+            matches!(vm.eval(code), Err(Error::Host(reason)) if reason == "duplicate file request ID"),
+            "{code}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+    let (mut vm, rx) = setup(ALL);
+    vm.eval("host.pickFile(5)").unwrap();
+    rx.try_recv().unwrap();
+    vm.eval("host.pickFile(6)").unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Request::PickText { id: 6 });
 }
 
 #[test]

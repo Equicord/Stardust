@@ -1,14 +1,72 @@
 use super::Error;
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const MAX_FRAME: usize = 8 << 20;
+const CALLS_PER_SECOND: usize = 128;
+const MAX_REPLY: usize = 1 << 20;
+const MAX_NODES: usize = 32_768;
+
+// Bound expansion before allocating a Value tree. Each container introduces
+// at most one first child; commas and colons introduce siblings and values.
+// Empty containers conservatively cost one extra node.
+fn within_node_limit(line: &[u8]) -> bool {
+    let mut nodes = 1;
+    let mut quoted = false;
+    let mut bytes = line.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'[' | b'{' | b',' | b':' if !quoted => {
+                nodes += 1;
+                if nodes > MAX_NODES {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+struct WorkingDir(PathBuf);
+
+impl WorkingDir {
+    fn create() -> std::io::Result<Self> {
+        use std::hash::{BuildHasher, RandomState};
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let path = std::env::temp_dir().join(format!("stardust-{nonce:016x}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WorkingDir {
+    fn drop(&mut self) {
+        // Never traverse or recursively delete worker-controlled contents.
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
 
 #[derive(Default)]
 struct Frame(Vec<u8>);
@@ -31,11 +89,13 @@ pub struct Worker {
     pub before_events: Vec<String>,
     pub after_events: Vec<String>,
     pub subscriptions_changed: bool,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    sequence: u64,
+    outstanding: Arc<AtomicU64>,
+    _directory: WorkingDir,
     send: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Value>,
-    io: Option<std::thread::JoinHandle<()>>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    timer_errors: Receiver<String>,
 }
 
 impl Worker {
@@ -50,6 +110,9 @@ impl Worker {
         })
     }
 
+    /// Granted callbacks must be non-blocking and must not wait on locks
+    /// held by a Worker caller. A timeout closes the worker but cannot
+    /// cancel Rust code: an in-flight callback may outlive this handle.
     pub fn start_with_host(
         executable: &Path,
         source: &str,
@@ -75,7 +138,9 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
+        let directory = WorkingDir::create().map_err(|e| Error::Host(e.to_string()))?;
         let mut child = cmd
+            .current_dir(&directory.0)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,76 +150,148 @@ impl Worker {
         let (send, requests) = mpsc::sync_channel::<Vec<u8>>(2);
         let reply = send.clone();
         let (out, replies) = mpsc::sync_channel(1);
+        let (errors, timer_errors) = mpsc::sync_channel(16);
         let mut input = child.stdin.take().expect("piped stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let child = Arc::new(Mutex::new(child));
+        let outstanding = Arc::new(AtomicU64::new(0));
         let mut worker = Self {
             before_events: Vec::new(),
             after_events: Vec::new(),
             subscriptions_changed: false,
-            child,
+            child: child.clone(),
+            sequence: 0,
+            outstanding: outstanding.clone(),
+            _directory: directory,
             send: Some(send),
             replies,
-            io: None,
-            reader: None,
+            timer_errors,
         };
-        worker.io = Some(
+        // Detach both pipe threads. The reader also owns a writer sender,
+        // so joining even just the writer could stall shutdown.
+        std::thread::Builder::new()
+            .name("stardust-io".into())
+            .spawn(move || {
+                for message in requests {
+                    if input.write_all(&message).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::Host(e.to_string()))?;
+        let allowed: Vec<_> = grants.iter().map(|s| s.to_string()).collect();
+        let (invoke, jobs) = mpsc::sync_channel::<Value>(1);
+        let (finish, results) = mpsc::sync_channel(1);
+        if !allowed.is_empty() {
             std::thread::Builder::new()
-                .name("stardust-io".into())
+                .name("stardust-host".into())
                 .spawn(move || {
-                    for message in requests {
-                        if input.write_all(&message).is_err() {
+                    for job in jobs {
+                        let (Some(method), Some(args)) =
+                            (job["call"].as_str(), job["args"].as_array())
+                        else {
+                            break;
+                        };
+                        if finish.send(call(method, args)).is_err() {
                             break;
                         }
                     }
                 })
-                .map_err(|e| Error::Host(e.to_string()))?,
-        );
-        let allowed: Vec<_> = grants.iter().map(|s| s.to_string()).collect();
-        worker.reader = Some(
-            std::thread::Builder::new()
-                .name("stardust-replies".into())
-                .spawn(move || {
-                    loop {
-                        let mut line = Vec::new();
-                        if output
-                            .by_ref()
-                            .take(MAX_FRAME as u64 + 1)
-                            .read_until(b'\n', &mut line)
-                            .is_err()
-                            || line.last() != Some(&b'\n')
-                            || line.len() > MAX_FRAME
+                .map_err(|e| Error::Host(e.to_string()))?;
+        }
+        std::thread::Builder::new()
+            .name("stardust-replies".into())
+            .spawn(move || {
+                let mut calls = VecDeque::new();
+                let mut call_id = 0u64;
+                loop {
+                    let mut line = Vec::new();
+                    if output
+                        .by_ref()
+                        .take(MAX_REPLY as u64 + 1)
+                        .read_until(b'\n', &mut line)
+                        .is_err()
+                        || line.last() != Some(&b'\n')
+                        || line.len() > MAX_REPLY
+                        || !within_node_limit(&line)
+                    {
+                        break;
+                    }
+                    let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                        break;
+                    };
+                    if let Some(reason) = message.get("timer_error").and_then(Value::as_str) {
+                        if reason.len() > 4096 || message.as_object().is_none_or(|m| m.len() != 1) {
+                            break;
+                        }
+                        let _ = errors.try_send(reason.to_owned());
+                    } else if let Some(method) = message.get("call").and_then(Value::as_str) {
+                        call_id += 1;
+                        if message.as_object().is_none_or(|m| m.len() != 3)
+                            || message["call_id"].as_u64() != Some(call_id)
+                            || !allowed.iter().any(|name| name == method)
                         {
                             break;
                         }
-                        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                        let now = Instant::now();
+                        while calls
+                            .front()
+                            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
+                        {
+                            calls.pop_front();
+                        }
+                        if calls.len() >= CALLS_PER_SECOND {
+                            break;
+                        }
+                        calls.push_back(now);
+                        let mut frame = Frame::default();
+                        if invoke.try_send(message).is_err() {
+                            break;
+                        }
+                        let Ok(result) = results.recv_timeout(crate::Limits::default().timeout)
+                        else {
                             break;
                         };
-                        if let Some(method) = message.get("call").and_then(Value::as_str) {
-                            let Some(args) = message.get("args").and_then(Value::as_array) else {
-                                break;
-                            };
-                            if !allowed.iter().any(|name| name == method) {
-                                break;
+                        let status = match result {
+                            Ok(v) => {
+                                serde_json::to_writer(&mut frame, &("reply", call_id, true, v))
                             }
-                            let mut frame = Frame::default();
-                            let status = match call(method, args) {
-                                Ok(v) => serde_json::to_writer(&mut frame, &("reply", true, v)),
-                                Err(e) => serde_json::to_writer(&mut frame, &("reply", false, e)),
-                            };
-                            if status.is_err() {
-                                break;
+                            Err(e) => {
+                                serde_json::to_writer(&mut frame, &("reply", call_id, false, e))
                             }
-                            frame.0.push(b'\n');
-                            if reply.try_send(frame.0).is_err() {
-                                break;
-                            }
-                        } else if out.try_send(message).is_err() {
+                        };
+                        if status.is_err() {
+                            break;
+                        }
+                        frame.0.push(b'\n');
+                        if reply.try_send(frame.0).is_err() {
+                            break;
+                        }
+                    } else {
+                        let Some(id) = message.get("id").and_then(Value::as_u64) else {
+                            break;
+                        };
+                        if id == 0
+                            || outstanding
+                                .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            || message.as_object().is_none_or(|m| {
+                                m.keys().any(|k| {
+                                    !matches!(k.as_str(), "id" | "value" | "hooks" | "error")
+                                })
+                            })
+                            || out.try_send(message).is_err()
+                        {
                             break;
                         }
                     }
-                })
-                .map_err(|e| Error::Host(e.to_string()))?,
-        );
+                }
+                if let Ok(mut process) = child.lock() {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                }
+            })
+            .map_err(|e| Error::Host(e.to_string()))?;
         worker.request(
             "load",
             Some((source, &serde_json::json!([settings, grants, prelude]))),
@@ -176,9 +313,12 @@ impl Worker {
         let start = Instant::now();
         let result = (|| {
             let mut frame = Frame::default();
+            self.sequence = self.sequence.checked_add(1).ok_or(Error::Closed)?;
             match args {
-                Some((name, value)) => serde_json::to_writer(&mut frame, &(command, name, value)),
-                None => serde_json::to_writer(&mut frame, &[command]),
+                Some((name, value)) => {
+                    serde_json::to_writer(&mut frame, &(self.sequence, command, name, value))
+                }
+                None => serde_json::to_writer(&mut frame, &(self.sequence, command)),
             }
             .map_err(|_| Error::HeapLimit)?;
             let mut data = frame.0;
@@ -187,6 +327,7 @@ impl Worker {
             if left.is_zero() {
                 return Err(Error::Timeout);
             }
+            self.outstanding.store(self.sequence, Ordering::Release);
             send.try_send(data).map_err(|_| Error::Closed)?;
             let response = self.replies.recv_timeout(left).map_err(|e| match e {
                 mpsc::RecvTimeoutError::Timeout => Error::Timeout,
@@ -227,6 +368,12 @@ impl Worker {
         result
     }
 
+    /// Take the oldest pending timer diagnostic without blocking. The first
+    /// 16 unread errors are retained; further errors are dropped until drained.
+    pub fn try_timer_error(&self) -> Option<String> {
+        self.timer_errors.try_recv().ok()
+    }
+
     pub fn before(
         &mut self,
         event: &str,
@@ -249,13 +396,9 @@ impl Worker {
         if self.send.take().is_none() {
             return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        if let Some(io) = self.io.take() {
-            let _ = io.join();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

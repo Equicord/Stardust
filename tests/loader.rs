@@ -97,14 +97,63 @@ fn drop_and_timeout_skip_remaining_hooks() {
             plugin("definePlugin({gatewayBefore:{READY(){throw 2}}})"),
         )
         .unwrap();
+    let mut skipped = Vec::new();
     assert_eq!(
-        loader.before("READY", &json!({}), Duration::ZERO, |_, _| panic!()),
+        loader.before("READY", &json!({}), Duration::ZERO, |name, error| {
+            assert!(matches!(error, Error::Timeout));
+            skipped.push(name.to_owned());
+        }),
         Verdict::Pass
     );
+    assert_eq!(skipped, ["drop", "later"]);
     assert_eq!(
         loader.before("READY", &json!({}), TIMEOUT, |_, _| panic!()),
         Verdict::Drop
     );
+}
+
+#[test]
+fn expired_after_and_shutdown_report_every_skipped_hook() {
+    let mut loader = Loader::default();
+    for name in ["first", "second"] {
+        loader
+            .start(
+                name,
+                plugin("definePlugin({gateway:{READY(){throw 1}},stop(){throw 2}})"),
+            )
+            .unwrap();
+    }
+    let mut skipped = Vec::new();
+    let mut report = |name: &str, error| {
+        assert!(matches!(error, Error::Timeout));
+        skipped.push(name.to_owned());
+    };
+    loader.after_with_timeout("READY", &json!({}), Duration::ZERO, &mut report);
+    assert!(loader.stop_all(Duration::ZERO, report).is_empty());
+    assert_eq!(skipped, ["first", "second", "first", "second"]);
+    assert!(loader.stop_all(TIMEOUT, |_, _| panic!()).is_empty());
+}
+
+#[test]
+fn shutdown_returns_settings_and_reports_failed_stops() {
+    let mut loader = Loader::default();
+    loader
+        .start("bad", plugin("definePlugin({stop(){throw 1}})"))
+        .unwrap();
+    loader
+        .start(
+            "good",
+            plugin("definePlugin({stop(){pluginSettings.current.done=true}})"),
+        )
+        .unwrap();
+    let mut failed = Vec::new();
+    let settings = loader.stop_all(TIMEOUT, |name, error| {
+        assert!(matches!(error, Error::Script(_)));
+        failed.push(name.to_owned());
+    });
+    assert_eq!(failed, ["bad"]);
+    assert_eq!(settings.len(), 1);
+    assert_eq!(settings["good"], json!({"done":true}));
 }
 
 #[test]

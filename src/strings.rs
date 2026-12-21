@@ -25,7 +25,7 @@ pub(super) const METHODS: &[&str] = &[
     "padEnd",
 ];
 
-fn spend(fuel: &mut Range<u64>, bytes: usize) -> Result<(), Error> {
+pub(super) fn spend(fuel: &mut Range<u64>, bytes: usize) -> Result<(), Error> {
     if bytes as u64 > fuel.end - fuel.start {
         return Err(Error::InstructionLimit);
     }

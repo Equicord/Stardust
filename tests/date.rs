@@ -49,3 +49,20 @@ fn invalid_dates_preserve_nan() {
         Err(Error::Script(_))
     ));
 }
+
+#[test]
+fn dates_beyond_four_digit_years_format() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval("new Date(8.64e15).toISOString()").unwrap(),
+        Value::String("+275760-09-13T00:00:00.000Z".into())
+    );
+    assert_eq!(
+        vm.eval("new Date(-8.64e15).toISOString()").unwrap(),
+        Value::String("-271821-04-20T00:00:00.000Z".into())
+    );
+    assert_eq!(
+        vm.eval("new Date(1e15).getUTCFullYear()").unwrap(),
+        Value::Number(33658.0)
+    );
+}

@@ -22,6 +22,16 @@ fn computed_exclusions_run_once_and_preserve_key_order() {
 }
 
 #[test]
+fn invalid_rest_sources_raise_catchable_script_errors() {
+    for pattern in ["[...tail]", "[first,...tail]"] {
+        let code = format!(
+            "let caught=false; try {{const {pattern}={{length:'bad'}}}} catch(e) {{caught=true}} caught"
+        );
+        assert_eq!(run(&code), Value::Bool(true));
+    }
+}
+
+#[test]
 fn array_rest_uses_remaining_items() {
     assert_eq!(
         run("const [a,,...rest]=[2,0,40]; a+rest[0]"),
