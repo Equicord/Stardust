@@ -21,6 +21,8 @@ pub(super) const METHODS: &[&str] = &[
     "charCodeAt",
     "at",
     "repeat",
+    "padStart",
+    "padEnd",
 ];
 
 fn spend(fuel: &mut Range<u64>, bytes: usize) -> Result<(), Error> {
@@ -152,6 +154,47 @@ impl Heap {
                         Value::Number(index.map_or(-1., |i| s[..i].encode_utf16().count() as f64))
                     }
                 });
+            }
+            "padStart" | "padEnd" => {
+                let count = (arg(0).number()? as usize).saturating_sub(len);
+                if count == 0 {
+                    return Ok(receiver.clone());
+                }
+                let fill = if matches!(arg(1), Value::Undefined) {
+                    " ".to_owned()
+                } else {
+                    arg(1).text()?
+                };
+                if fill.is_empty() {
+                    return Ok(receiver.clone());
+                }
+                let units = fill.encode_utf16().count();
+                let (tail, exact) = boundary(&fill, count % units);
+                if !exact {
+                    return Err(surrogate());
+                }
+                let bytes = fill
+                    .len()
+                    .checked_mul(count / units)
+                    .and_then(|n| n.checked_add(tail))
+                    .and_then(|n| n.checked_add(s.len()))
+                    .ok_or(Error::HeapLimit)?;
+                if bytes > self.remaining {
+                    return Err(Error::HeapLimit);
+                }
+                spend(fuel, bytes)?;
+                let mut result = String::with_capacity(bytes);
+                if method == "padEnd" {
+                    result.push_str(s)
+                }
+                for _ in 0..count / units {
+                    result.push_str(&fill)
+                }
+                result.push_str(&fill[..tail]);
+                if method == "padStart" {
+                    result.push_str(s)
+                }
+                result
             }
             "repeat" => {
                 let count = arg(0).number()?.trunc();

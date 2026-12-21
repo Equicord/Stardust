@@ -32,6 +32,8 @@ impl Heap {
                     self.put(id, "prototype", Value::Ref(proto), false)?;
                     let f = self.alloc(Kind::Builtin("numberToString"))?;
                     self.put(proto, "toString", Value::Ref(f), false)?;
+                    let fixed = self.alloc(Kind::Builtin("toFixed"))?;
+                    self.put(proto, "toFixed", Value::Ref(fixed), false)?;
                     &["isFinite", "isInteger", "isNaN", "parseInt"]
                 }
                 "Array" => &["isArray"],
@@ -202,6 +204,30 @@ impl Heap {
                 Value::Undefined => Value::String(String::new()),
                 _ => return Err(Error::Script("expected byte array".into())),
             },
+            "toFixed" => {
+                let Value::Number(n) = receiver else {
+                    return Err(Error::Script("expected a number".into()));
+                };
+                let digits = arg.number()?.trunc();
+                if !digits.is_nan() && !(0.0..=100.0).contains(&digits) {
+                    return Err(Error::Script("digits must be between 0 and 100".into()));
+                }
+                if !n.is_finite() || n.abs() >= 1e21 {
+                    return Ok(Value::String(receiver.text()?));
+                }
+                let digits = digits as usize;
+                let mut text = format!("{:.*}", digits, if *n == 0.0 { 0.0 } else { *n });
+                let bits = n.abs().to_bits();
+                let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+                let zeros = significand.trailing_zeros();
+                let exponent = (bits >> 52) as i32 - 1023 - 52 + zeros as i32;
+                let halfway = exponent == -(digits as i32) - 1;
+                if halfway && (significand >> zeros) & 3 == 1 {
+                    let digit = text.pop().ok_or(Error::InvalidBytecode)?;
+                    text.push((digit as u8 + 1) as char);
+                }
+                Value::String(text)
+            }
             "numberToString" => {
                 let Value::Number(n) = receiver else {
                     return Err(Error::Script("expected a number".into()));

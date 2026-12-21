@@ -1,0 +1,46 @@
+use stardust::{Error, Limits, Sandbox, Value};
+
+#[test]
+fn promise_all_preserves_order_and_observes_rejections() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval("Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then(xs=>xs.join())")
+            .unwrap(),
+        Value::String("1,2,3".into())
+    );
+    assert_eq!(
+        vm.eval("Promise.all([]).then(xs=>xs.length)").unwrap(),
+        Value::Number(0.)
+    );
+    assert_eq!(
+        vm.eval("Promise.all([new Promise(()=>{}),Promise.reject('failed')]).catch(e=>e)")
+            .unwrap(),
+        Value::String("failed".into())
+    );
+}
+
+#[test]
+fn splice_preserves_order_and_returns_removed_items() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(vm.eval("const a=[1,4,5];a.splice(1,0,2,3);const b=a.splice(-2,2,6);const i=a.findIndex(v=>v===3);i===2&&a.join()==='1,2,3,6'&&b.join()==='4,5'&&a.splice(0).length===4&&a.length===0").unwrap(),Value::Bool(true));
+}
+
+#[test]
+fn fixed_digits_round_ties_away_from_zero() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(vm.eval("[(2.5).toFixed(),(-1.25).toFixed(1),(1.125).toFixed(2),(1.875).toFixed(2),(1.005).toFixed(2),(-0).toFixed(2)].join()").unwrap(),Value::String("3,-1.3,1.13,1.88,1.00,0.00".into()));
+    assert!(matches!(vm.eval("(0).toFixed(101)"), Err(Error::Script(_))));
+}
+
+#[test]
+fn padding_uses_utf16_and_limits() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval("'7'.padStart(3,'0')+'🙂'.padEnd(5,'ab')").unwrap(),
+        Value::String("007🙂aba".into())
+    );
+    assert!(matches!(
+        vm.eval("'x'.padStart(1e10)"),
+        Err(Error::HeapLimit)
+    ));
+}

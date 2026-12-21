@@ -40,6 +40,22 @@ const runExecutor = function (executor, promise, fulfill, reject) {
 
 Promise.resolve = function (value) { return new Promise(resolve => resolve(value)); };
 Promise.reject = function (error) { return new Promise((resolve, reject) => reject(error)); };
+Promise.all = function (values) {
+    return new Promise((resolve, reject) => {
+        const results = [];
+        let remaining = 1;
+        for (const value of values) {
+            const index = results.length;
+            results.push(undefined);
+            remaining++;
+            Promise.resolve(value).then(item => {
+                results[index] = item;
+                if (--remaining === 0) resolve(results);
+            }, reject);
+        }
+        if (--remaining === 0) resolve(results);
+    });
+};
 Promise.prototype = Object.freeze({
     async then(success, failure) {
         let value;
@@ -86,6 +102,28 @@ function Error(message) {
 }
 
 Array.prototype = Object.freeze({
+    splice(...args) {
+        const length = this.length;
+        const start = Math.trunc(args[0]) || 0;
+        const first = start < 0 ? Math.max(length + start, 0) : Math.min(length, start);
+        const count = args.length === 1 ? length - first : Math.min(length - first, Math.max(0, Math.trunc(args[1]) || 0));
+        const insert = Math.max(0, args.length - 2);
+        const removed = [];
+        for (let i = 0; i < count; i++) removed.push(this[first + i]);
+        if (insert > count) {
+            for (let i = length - 1; i >= first + count; i--) this[i + insert - count] = this[i];
+        } else if (insert < count) {
+            for (let i = first + count; i < length; i++) this[i + insert - count] = this[i];
+        }
+        for (let i = 0; i < insert; i++) this[first + i] = args[i + 2];
+        this.length = length + insert - count;
+        return removed;
+    },
+    findIndex(fn) {
+        const end = this.length;
+        for (let i = 0; i < end; i++) if (fn(this[i], i, this)) return i;
+        return -1;
+    },
     pop() {
         if (!this.length) return undefined;
         const value = this[this.length - 1];
