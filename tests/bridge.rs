@@ -190,3 +190,67 @@ fn new_host_methods_need_no_engine_declaration() {
         Value::String("ok".into())
     );
 }
+
+#[test]
+#[ignore = "requires the Equicord-2 checkout"]
+fn surface_and_audio_callbacks_stop_after_disposal() {
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+    let mut vm = equicord_sandbox();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    for name in ["host.audio", "host.surface"] {
+        let calls = calls.clone();
+        vm.register_json(name, move |args| {
+            calls.borrow_mut().push(args.to_vec());
+            Ok(json!(null))
+        })
+        .unwrap();
+    }
+    let bundle = Program::compile(r#"
+        let clicks = 0;
+        let ended = 0;
+        const player = equicord.audio.createAudioPlayer("https://github.com/Equicord/Equibored/raw/main/sounds/test.mp3", {
+            onEnded() { ended++; }
+        });
+        const dispose = equicord.SurfaceClasses.addSurfacePropsProvider("base", () => ({
+            onMouseDownCapture(e) { clicks++; e.preventDefault(); player.play(); }
+        }));
+        definePlugin({
+            read() { return clicks * 10 + ended; },
+            stop() { dispose(); player.delete(); }
+        });
+    "#).unwrap();
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    let mouse = json!({"provider":1, "property":"onMouseDownCapture", "flags":2});
+    let audio = json!({"id":1,"kind":"ended"});
+    let timeout = Duration::from_secs(1);
+    assert_eq!(
+        plugin
+            .before("equicord:surface-pointer", &mouse, timeout)
+            .unwrap(),
+        Some(json!(3))
+    );
+    plugin.after("equicord:audio-event", &audio).unwrap();
+    assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(11.));
+    plugin.call("stop", &[]).unwrap();
+    assert_eq!(
+        plugin
+            .before("equicord:surface-pointer", &mouse, timeout)
+            .unwrap(),
+        None
+    );
+    plugin.after("equicord:audio-event", &audio).unwrap();
+    assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(11.));
+    let calls = calls.borrow();
+    assert_eq!(calls[0][3]["observeEvents"], 1);
+    assert_eq!(
+        calls[1][2]["audio"],
+        "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/test.mp3"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .map(|args| args[0].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["publish", "load", "play", "remove", "delete"]
+    );
+}

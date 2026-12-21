@@ -29,6 +29,14 @@ cargo build --locked --bin stardust-worker
 cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features
 ```
 
-The loader expects `stardust-worker.exe` in the Equicord home directory. Built-in plugins get private JSON storage, style registration, logging and soundpack names. Store queries require per-plugin grants under `stardust.grants.<plugin>.<method>`. The native UI bridge is incomplete.
+The loader expects `stardust-worker.exe` in the Equicord home directory. Built-in plugins get private JSON storage, styles, UI extensions, logging, plugin status and soundpack names. Store queries, user settings, surface events, notifications and audio require grants under `stardust.grants.<plugin>.<method>`.
+
+Run the native worker checks with a scratch profile. The lifecycle test enables all implemented grants and supplies a test user and notification sink.
+
+```powershell
+$env:STARDUST_TEST_WORKER = (Resolve-Path target/debug/stardust-worker.exe).Path
+$env:EQUICORD_HOME = (New-Item -ItemType Directory "target/test-$([guid]::NewGuid())").FullName
+cargo test --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features -- bridge::engine:: --include-ignored --test-threads=1
+```
 
 [GPL-3.0-or-later](LICENSE)

@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use stardust::{Error, Limits, Plugin, Program, Sandbox, Storage, Value};
 use std::{cell::RefCell, collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
@@ -111,6 +111,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         sandbox.register_json("equicord.stores.activeChannelId", |_| Ok(json!(null)))?;
         sandbox.register("equicord.stores.voiceState", |_| Ok(Value::Undefined))?;
+        let owner = name.to_owned();
+        let refreshes = RefCell::new(Vec::new());
+        let entries = RefCell::new(BTreeMap::<(String, String, String), Json>::new());
+        sandbox.register_json("host.extension", move |args| {
+            let [Json::String(action), payload] = args else {
+                return Err(Error::Host("invalid extension request".into()));
+            };
+            let slot = payload["slot"].as_str().unwrap_or("profile_section");
+            let target = payload["target"].as_str().unwrap_or_default();
+            let id = payload["id"].as_str().unwrap_or_default();
+            let key = (slot.to_owned(), target.to_owned(), id.to_owned());
+            let mut entries = entries.borrow_mut();
+            match action.as_str() {
+                "setHidden" => {
+                    let Some(row) = entries.get_mut(&key) else {
+                        return Ok(json!(false));
+                    };
+                    row["hidden"] = payload["hidden"].clone();
+                    Ok(json!(true))
+                }
+                "refreshMembers" => {
+                    refreshes.borrow_mut().push(payload["userId"].clone());
+                    Ok(json!(true))
+                }
+                "owner" => Ok(json!(owner)),
+                "register" | "addProfileSection" if !id.is_empty() => {
+                    let entry = json!({
+                        "owner": owner, "slot": slot, "target": target, "id": id,
+                        "meta": payload["meta"], "hidden": false
+                    });
+                    entries.insert(key, entry);
+                    Ok(json!(true))
+                }
+                "update" => {
+                    let Some(row) = entries.get_mut(&key) else {
+                        return Ok(json!(false));
+                    };
+                    if let (Some(meta), Some(patch)) =
+                        (row["meta"].as_object_mut(), payload["meta"].as_object())
+                    {
+                        meta.extend(patch.clone());
+                    }
+                    Ok(json!(true))
+                }
+                "list" => Ok(Json::Array(
+                    entries
+                        .values()
+                        .filter(|row| row["slot"] == slot && row["target"] == target)
+                        .cloned()
+                        .collect(),
+                )),
+                "unregister" | "removeProfileSection" => Ok(json!(entries.remove(&key).is_some())),
+                _ => Err(Error::Host(format!(
+                    "unsupported extension action {action}"
+                ))),
+            }
+        })?;
+        let owner = name.to_owned();
+        sandbox.register_json("host.pluginName", move |_| Ok(json!(owner)))?;
+        let settings = json!({"status":"online","theme":"dark"});
+        sandbox.register_json("host.userSettings", move |args| match args {
+            [Json::String(op)] if op == "getAll" => Ok(settings.clone()),
+            [Json::String(op), Json::String(key)] if op == "get" => Ok(settings[key].clone()),
+            [Json::String(op), Json::String(group), Json::String(key)] if op == "getSetting" => {
+                Ok(settings[group][key].clone())
+            }
+            _ => Err(Error::Host("invalid settings request".into())),
+        })?;
+        sandbox.register_json("equicord.styles.listThemes", |_| Ok(json!([])))?;
+        let surfaces = RefCell::new(BTreeMap::new());
+        sandbox.register_json("host.surface", move |args| {
+            let [Json::String(action), Json::String(surface), id, props] = args else {
+                return Err(Error::Host("invalid surface".into()));
+            };
+            let key = (surface.clone(), id.to_string());
+            match action.as_str() {
+                "publish" => {
+                    surfaces.borrow_mut().insert(key, props.clone());
+                }
+                "remove" => {
+                    surfaces.borrow_mut().remove(&key);
+                }
+                _ => return Err(Error::Host("unknown surface operation".into())),
+            }
+            Ok(json!(null))
+        })?;
+        let players = RefCell::new(BTreeMap::new());
+        sandbox.register_json("host.audio", move |args| {
+            let [Json::String(action), id, body] = args else {
+                return Err(Error::Host("invalid audio request".into()));
+            };
+            let id = id.to_string();
+            match action.as_str() {
+                "load" => {
+                    players.borrow_mut().insert(id, body.clone());
+                }
+                "delete" if players.borrow_mut().remove(&id).is_some() => {}
+                _ => return Err(Error::Host("invalid offline audio action".into())),
+            }
+            Ok(json!(null))
+        })?;
+        let enabled = [name.to_owned()];
+        sandbox.register_json("equicord.PluginManager.isPluginEnabled", move |args| {
+            Ok(json!(
+                enabled.iter().any(|n| args.first() == Some(&json!(n)))
+            ))
+        })?;
+        let notifications = RefCell::new(Vec::new());
+        sandbox.register_json("equicord.notifications.show", move |args| {
+            let [msg] = args else {
+                return Err(Error::Host("expected notification".into()));
+            };
+            let mut saved = notifications.borrow_mut();
+            saved.push(msg.clone());
+            Ok(json!(saved.len()))
+        })?;
         let plugin_name = name.to_owned();
         sandbox.register("host.log", move |args| {
             let [Value::String(level), Value::String(message)] = args else {
@@ -127,7 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let [Value::String(action), Value::String(body)] = args else {
                 return Err(Error::Host("expected style action and payload".into()));
             };
-            let payload: serde_json::Value =
+            let payload: Json =
                 serde_json::from_str(body).map_err(|err| Error::Host(err.to_string()))?;
             let id = payload["id"]
                 .as_str()
@@ -174,12 +290,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let failed: usize = lifecycle.values().map(Vec::len).sum();
     println!(
-        "{}/{total} completed start and stop with registration grants, {}/{total} with offline stores and styles",
+        "{}/{total} completed start and stop with registration grants, {}/{total} with offline host grants",
         total - retried,
         total - failed
     );
     for (reason, names) in lifecycle {
         println!("{reason} ({})", names.join(", "));
+    }
+    if failed != 0 {
+        return Err(format!("{failed} plugins failed offline startup or shutdown").into());
     }
     if !checks.is_empty() {
         return Err(format!("missing hook checks for {:?}", checks.keys()).into());
