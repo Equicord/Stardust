@@ -5,7 +5,9 @@ pub fn equicord_sandbox() -> Sandbox {
     let path = std::path::PathBuf::from(root).join("crates/equicord-loader/src/bridge/stardust");
     let source = std::fs::read_to_string(path.join("fetch.js")).unwrap()
         + "\n"
-        + &std::fs::read_to_string(path.join("prelude.js")).unwrap();
+        + &std::fs::read_to_string(path.join("prelude.js")).unwrap()
+        + "\n"
+        + &std::fs::read_to_string(path.join("optional.js")).unwrap();
     let prelude = Program::compile(&source).unwrap();
     Sandbox::new(Limits::default())
         .unwrap()

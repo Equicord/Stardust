@@ -254,3 +254,30 @@ fn surface_and_audio_callbacks_stop_after_disposal() {
         ["publish", "load", "play", "remove", "delete"]
     );
 }
+
+#[test]
+#[ignore = "requires the Equicord-2 checkout"]
+fn missing_read_grants_return_no_private_data() {
+    let bundle = Program::compile(
+        r#"
+        definePlugin({read() {
+            const { stores, userSettings, styles } = equicord;
+            const guilds = stores.guilds();
+            guilds.push("fake");
+            return [stores.me(), stores.guilds(), stores.channel("1"), userSettings.getAll(),
+                userSettings.get("key", 42), typeof userSettings.getSetting("a", "b"),
+                typeof userSettings.onChange(() => {}), styles.listThemes()];
+        }});
+    "#,
+    )
+    .unwrap();
+    let mut sandbox = equicord_sandbox();
+    sandbox
+        .register_json("host.pluginName", |_| Ok(json!("Local")))
+        .unwrap();
+    let mut plugin = Plugin::load(sandbox, &bundle).unwrap();
+    assert_eq!(
+        plugin.call_json("read", &[]).unwrap(),
+        json!([null, [], null, {}, 42, "undefined", "function", []])
+    );
+}

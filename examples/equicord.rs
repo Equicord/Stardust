@@ -12,7 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prelude = Program::compile(
         &(fs::read_to_string(bridge.join("fetch.js"))?
             + "\n"
-            + &fs::read_to_string(bridge.join("prelude.js"))?),
+            + &fs::read_to_string(bridge.join("prelude.js"))?
+            + "\n"
+            + &fs::read_to_string(bridge.join("optional.js"))?),
     )?;
     let mut lifecycle = BTreeMap::<String, Vec<String>>::new();
     let mut registered = 0;
@@ -180,7 +182,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))),
             }
         })?;
-        let owner = name.to_owned();
+        let owner = bundle
+            .lines()
+            .find_map(|line| line.strip_prefix("// @name "))
+            .unwrap_or(name)
+            .to_owned();
         sandbox.register_json("host.pluginName", move |_| Ok(json!(owner)))?;
         let settings = json!({"status":"online","theme":"dark"});
         sandbox.register_json("host.userSettings", move |args| match args {
@@ -191,7 +197,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => Err(Error::Host("invalid settings request".into())),
         })?;
-        sandbox.register_json("equicord.styles.listThemes", |_| Ok(json!([])))?;
+        sandbox.register_json("equicord.styles.listThemes", |_| {
+            Ok(json!(["nord.theme.css", "dracula.theme.css"]))
+        })?;
         let surfaces = RefCell::new(BTreeMap::new());
         sandbox.register_json("host.surface", move |args| {
             let [Json::String(action), Json::String(surface), id, props] = args else {
