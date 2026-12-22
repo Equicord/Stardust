@@ -5,6 +5,22 @@ fn eval(code: &str) -> Value {
 }
 
 #[test]
+fn stack_locals_survive_recursion_and_restore_the_caller() {
+    assert_eq!(
+        eval("function sum(n){var saved=n;return n ? sum(n-1)+saved : 0} 6+sum(8,99)"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("const o={n:40,f(x,y){var z=x;return this.n+z+(y??0)}}; o.f(2)"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function fail(x){throw x} function f(n){try {fail(n)} catch(x){return x+n}} f(21)"),
+        Value::Number(42.)
+    );
+}
+
+#[test]
 fn parameter_slots_follow_shadowing_and_captured_writes() {
     assert_eq!(
         eval(

@@ -1294,7 +1294,11 @@ impl Sandbox {
                         }
                         Op::BigInt(n) => Value::BigInt(**n),
                         Op::LoadLocal(slot) | Op::TypeofLocal(slot) => {
-                            let value = &self.heap.node(frame.locals)?.fields[*slot].0;
+                            let value = if frame.locals == 0 {
+                                &stack[frame.base + slot]
+                            } else {
+                                &self.heap.node(frame.locals)?.fields[*slot].0
+                            };
                             if matches!(op, Op::TypeofLocal(_)) {
                                 self.heap.type_of(value)?
                             } else {
@@ -1304,10 +1308,14 @@ impl Sandbox {
                         Op::StoreLocal(slot) => {
                             let value = stack.last().ok_or(Error::InvalidBytecode)?;
                             self.heap.charge(payload(value))?;
-                            let node = self.heap.nodes[frame.locals]
-                                .as_mut()
-                                .ok_or(Error::InvalidBytecode)?;
-                            node.fields[*slot].0 = value.clone();
+                            if frame.locals == 0 {
+                                stack[frame.base + slot] = value.clone();
+                            } else {
+                                let node = self.heap.nodes[frame.locals]
+                                    .as_mut()
+                                    .ok_or(Error::InvalidBytecode)?;
+                                node.fields[*slot].0 = value.clone();
+                            }
                             continue;
                         }
                         Op::Load(key) => {
@@ -1717,6 +1725,40 @@ impl Sandbox {
                             continue;
                         }
                         Op::Call(_) | Op::Invoke(_) | Op::CallSpread(_) => {
+                            if let Op::Call(count) | Op::Invoke(count) = *op
+                                && let Some(target) = stack.len().checked_sub(count + 1)
+                                && let Value::Ref(id) = stack[target]
+                                && let Kind::Closure(callee, index, parent) =
+                                    &self.heap.node(id)?.kind
+                                && let function = &callee.0.functions[*index]
+                                && function.stack_locals
+                            {
+                                let base = target
+                                    .checked_sub(usize::from(matches!(op, Op::Invoke(_))))
+                                    .ok_or(Error::InvalidBytecode)?;
+                                let first = base + usize::from(function.bind_this);
+                                let end = first + function.params.len() + function.vars.len();
+                                if end > self.limits.stack_bytes / size_of::<Value>() {
+                                    return Err(Error::StackLimit);
+                                }
+                                if function.bind_this && base == target {
+                                    stack[base] = Value::Undefined;
+                                }
+                                stack.truncate(target + 1 + function.params.len());
+                                stack.drain(first..target + 1);
+                                stack.resize(end, Value::Undefined);
+                                let next = Frame {
+                                    promise: None,
+                                    program: callee.clone(),
+                                    function: *index,
+                                    pc: 0,
+                                    scope: *parent,
+                                    locals: 0,
+                                    base,
+                                };
+                                callers.push(std::mem::replace(&mut frame, next));
+                                continue;
+                            }
                             self.heap.arguments(op, &mut stack, &mut args, fuel)?;
                             if args.len() > self.limits.stack_bytes / size_of::<Value>() {
                                 return Err(Error::StackLimit);

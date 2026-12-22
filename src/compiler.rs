@@ -29,6 +29,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
         params: vec![],
         arrow: false,
         bind_this: false,
+        stack_locals: false,
         rest: None,
         is_async: false,
         code: vec![],
@@ -893,6 +894,7 @@ impl Compiler {
         let vars: Vec<_> = std::mem::replace(&mut self.vars, vars)
             .into_iter()
             .collect();
+        let mut stack_locals = !is_async && rest.is_none();
         let mut slots = HashMap::new();
         for name in bind_this
             .then_some("this")
@@ -900,11 +902,18 @@ impl Compiler {
             .chain(params.iter().chain(&rest).chain(&vars).map(String::as_str))
         {
             let index = slots.len();
-            slots.entry(name).or_insert(index);
+            if *slots.entry(name).or_insert(index) != index {
+                stack_locals = false;
+            }
         }
         for op in &code {
-            if let Op::Declare(name, _) = op {
-                slots.remove(self.strings.0[*name].as_ref());
+            match op {
+                Op::Declare(name, _) => {
+                    slots.remove(self.strings.0[*name].as_ref());
+                    stack_locals = false;
+                }
+                Op::Closure(_) | Op::Enter | Op::Await => stack_locals = false,
+                _ => {}
             }
         }
         for op in &mut code {
@@ -927,6 +936,7 @@ impl Compiler {
             params,
             arrow,
             bind_this,
+            stack_locals,
             is_async,
             rest,
             code,
