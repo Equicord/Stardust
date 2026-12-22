@@ -281,3 +281,17 @@ fn missing_read_grants_return_no_private_data() {
         json!([null, [], null, {}, 42, "undefined", "function", []])
     );
 }
+
+#[test]
+#[ignore = "requires the Equicord-2 checkout"]
+fn extension_owner_reuses_the_granted_plugin_name() {
+    let mut sandbox = equicord_sandbox();
+    sandbox
+        .register_json("host.pluginName", |_| Ok(json!("Local")))
+        .unwrap();
+    sandbox
+        .register_json("host.extension", |_| panic!("redundant host call"))
+        .unwrap();
+    let bundle = Program::compile("definePlugin({})").unwrap();
+    Plugin::load(sandbox, &bundle).unwrap();
+}
