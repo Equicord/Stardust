@@ -1,3 +1,6 @@
+globalThis.isNaN = function (value) { return Number.isNaN(Number(value)); };
+globalThis.isFinite = function (value) { return Number.isFinite(Number(value)); };
+
 const fireTimer = (fn, args) => { fn(...args); };
 
 const runExecutor = function (executor, promise, fulfill, reject) {

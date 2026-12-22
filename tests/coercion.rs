@@ -6,6 +6,7 @@ mod support;
 fn coercion() {
     let mut vm = Sandbox::new(Limits::default()).unwrap();
     for js in [
+        r#"isNaN("unknown") && !isNaN("1234") && isFinite("3") && !isFinite(undefined)"#,
         r#"const p=new URLSearchParams({method:"list",user:"a b"}); `/?${p}` === "/?method=list&user=a+b" && String(p) === p.toString()"#,
         r#"const a=[1,null,[2,3],{}]; a.push(a); String(a)==="1,,2,3,[object Object],""#,
         r#"const t="{custom, friend, nick} [{display}] (@{user})"; t.split(/(?<!,\s*)\s+/).join("|")==="{custom, friend, nick}|[{display}]|(@{user})""#,
@@ -45,11 +46,15 @@ fn messages_with_nicknames_and_emoji_links() {
         .unwrap();
         let mut plugin = Plugin::load(sandbox, &program).unwrap();
         plugin.call_optional("start", &[]).unwrap();
-        for content in [
-            "hello there",
-            "https://cdn.discordapp.com/emojis/12345678901234567.png",
+        for (content, bot) in [
+            ("hello there", false),
+            ("bot message", true),
+            (
+                "https://cdn.discordapp.com/emojis/12345678901234567.png",
+                false,
+            ),
         ] {
-            let data = json!({"content":content,"channel_id":"4","guild_id":"5","author":{"id":"3","username":"name","global_name":"display"},"member":{"nick":"nick"},"attachments":[]});
+            let data = json!({"content":content,"channel_id":"4","guild_id":"5","author":{"id":"3","bot":bot,"discriminator":"1234","username":"name","global_name":"display"},"member":{"nick":"nick"},"attachments":[]});
             let result = plugin.before("MESSAGE_CREATE", &data, Limits::default().timeout);
             assert!(result.is_ok(), "{name}: {result:?}");
         }
