@@ -553,8 +553,9 @@ impl Heap {
                 }
             }
             if let Kind::Closure(program, ..) = &node.kind
-                && last_program.replace(program.0.as_ptr()) != Some(program.0.as_ptr())
-                && programs.insert(program.0.as_ptr())
+                && last_program.replace(program.0.functions.as_ptr())
+                    != Some(program.0.functions.as_ptr())
+                && programs.insert(program.0.functions.as_ptr())
             {
                 used += program.1;
             }
@@ -593,7 +594,7 @@ impl Heap {
                     todo.extend(job.handlers.iter().map(|h| h.1));
                     used += job.handlers.capacity() * size_of::<Handler>()
                         + job.stack.capacity() * size_of::<Value>();
-                    if programs.insert(job.frame.program.0.as_ptr()) {
+                    if programs.insert(job.frame.program.0.functions.as_ptr()) {
                         used += job.frame.program.1;
                     }
                     for value in &job.stack {
@@ -849,7 +850,7 @@ impl Sandbox {
             return Err(Error::Closed);
         }
         self.heap.charge(program.1)?;
-        for name in &program.0[0].vars {
+        for name in &program.0.functions[0].vars {
             if !self.heap.node(0)?.fields.contains_key(name) {
                 self.heap.put(0, name, Value::Undefined, true)?;
             }
@@ -1058,7 +1059,7 @@ impl Sandbox {
             return Err(Error::Script("not a function".into()));
         };
         let (program, function, parent) = (program.clone(), *index, *parent);
-        let f = &program.0[function];
+        let f = &program.0.functions[function];
         let scope = self.heap.alloc(Kind::Scope(Some(parent)))?;
         if !f.arrow {
             self.heap.put(scope, "this", receiver, false)?;
@@ -1242,7 +1243,7 @@ impl Sandbox {
                         return Err(Error::StackLimit);
                     }
                     let program = frame.program.clone();
-                    let op = program.0[frame.function]
+                    let op = program.0.functions[frame.function]
                         .code
                         .get(frame.pc)
                         .ok_or(Error::InvalidBytecode)?;
@@ -1252,7 +1253,7 @@ impl Sandbox {
                         Op::Undefined => Value::Undefined,
                         Op::Null => Value::Null,
                         Op::Number(n) => Value::Number(*n),
-                        Op::String(s) => Value::String(s.to_string()),
+                        Op::String(s) => Value::String(program.0.strings[*s].to_string()),
                         Op::Bool(b) => Value::Bool(*b),
                         Op::Pop => {
                             pop(&mut stack)?;
@@ -1281,13 +1282,16 @@ impl Sandbox {
                             continue;
                         }
                         Op::BigInt(n) => Value::BigInt(**n),
-                        Op::Load(key) => self
-                            .heap
-                            .lookup(frame.scope, key)?
-                            .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
-                            .1
-                            .clone(),
+                        Op::Load(key) => {
+                            let key = &program.0.strings[*key];
+                            self.heap
+                                .lookup(frame.scope, key)?
+                                .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
+                                .1
+                                .clone()
+                        }
                         Op::TypeofName(key) => {
+                            let key = &program.0.strings[*key];
                             let v = self
                                 .heap
                                 .lookup(frame.scope, key)?
@@ -1295,11 +1299,13 @@ impl Sandbox {
                             self.heap.type_of(v)?
                         }
                         Op::Declare(key, mutable) => {
+                            let key = &program.0.strings[*key];
                             let v = pop(&mut stack)?;
                             self.heap.put(frame.scope, key, v, *mutable)?;
                             continue;
                         }
                         Op::Store(key) => {
+                            let key = &program.0.strings[*key];
                             let (scope, _) = self
                                 .heap
                                 .lookup(frame.scope, key)?
@@ -1476,8 +1482,8 @@ impl Sandbox {
                                 Value::Ref(ctor)
                             } else if !*builtin
                                 && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                && !p.0[*index].arrow
-                                && !p.0[*index].is_async
+                                && !p.0.functions[*index].arrow
+                                && !p.0.functions[*index].is_async
                             {
                                 let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
                                 stack.extend([instance.clone(), instance]);
@@ -1507,13 +1513,14 @@ impl Sandbox {
                             frame.scope,
                         ))?),
                         Op::Object(keys) => {
+                            let keys = &program.0.objects[*keys];
                             let id = self.heap.alloc(Kind::Object)?;
                             let start = stack
                                 .len()
                                 .checked_sub(keys.len())
                                 .ok_or(Error::InvalidBytecode)?;
                             for (k, v) in keys.iter().zip(stack.drain(start..)) {
-                                self.heap.put(id, k, v, true)?;
+                                self.heap.put(id, &program.0.strings[*k], v, true)?;
                             }
                             Value::Ref(id)
                         }
@@ -1542,8 +1549,8 @@ impl Sandbox {
                             if key == "prototype"
                                 && let Value::Ref(id) = receiver
                                 && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                && !p.0[*index].arrow
-                                && !p.0[*index].is_async
+                                && !p.0.functions[*index].arrow
+                                && !p.0.functions[*index].is_async
                                 && !self.heap.node(id)?.fields.contains_key(&key)
                             {
                                 let proto = self.heap.alloc(Kind::Object)?;

@@ -67,16 +67,28 @@ pub enum Error {
 }
 
 #[derive(Clone, Debug)]
-pub struct Program(Rc<[Function]>, usize);
+pub struct Program(Rc<bytecode::Bytecode>, usize);
 
 impl Program {
     pub fn compile(source: &str) -> Result<Self, Error> {
         if source.len() > 1024 * 1024 {
             return Err(Error::HeapLimit);
         }
-        let functions = compiler::compile(source)?;
+        let code = compiler::compile(source)?;
+        let functions = &code.functions;
         let mut bytes = functions.len() * size_of::<Function>();
-        for function in &functions {
+        bytes += size_of::<bytecode::Bytecode>();
+        bytes += code
+            .strings
+            .iter()
+            .map(|s| size_of::<Box<str>>() + s.len())
+            .sum::<usize>();
+        bytes += code
+            .objects
+            .iter()
+            .map(|keys| size_of::<Box<[usize]>>() + size_of_val(&**keys))
+            .sum::<usize>();
+        for function in functions {
             bytes += function.code.capacity() * size_of::<Op>()
                 + (function.params.capacity() + function.vars.capacity()) * size_of::<String>();
             bytes += function
@@ -87,22 +99,12 @@ impl Program {
                 .map(String::capacity)
                 .sum::<usize>();
             for op in &function.code {
-                bytes += match op {
-                    Op::String(s)
-                    | Op::Load(s)
-                    | Op::TypeofName(s)
-                    | Op::Declare(s, _)
-                    | Op::Store(s) => s.len(),
-                    Op::BigInt(_) => size_of::<i128>(),
-                    Op::Object(keys) => {
-                        keys.len() * size_of::<String>()
-                            + keys.iter().map(String::capacity).sum::<usize>()
-                    }
-                    _ => 0,
-                };
+                if matches!(op, Op::BigInt(_)) {
+                    bytes += size_of::<i128>();
+                }
             }
         }
-        Ok(Self(functions.into(), bytes))
+        Ok(Self(code.into(), bytes))
     }
 }
 

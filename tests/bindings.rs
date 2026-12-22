@@ -8,6 +8,18 @@ fn run(source: &str) -> Value {
 }
 
 #[test]
+fn closures_keep_their_original_string_table() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.eval("function make(value) { return { outer: { value }, label: 'first' }; }")
+        .unwrap();
+    assert_eq!(
+        vm.eval("const other = { label: 'second' }; const result = make(42); result.label + result.outer.value + other.label")
+            .unwrap(),
+        Value::String("first42second".into())
+    );
+}
+
+#[test]
 fn nested_bindings_and_computed_keys() {
     assert_eq!(
         run("const key='x'; const {[key]:[a,,{n:b}], other=2} = {x:[10,0,{n:30}]}; a+b+other"),

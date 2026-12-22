@@ -1,6 +1,13 @@
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 
 #[derive(Debug)]
+pub(crate) struct Bytecode {
+    pub functions: Box<[Function]>,
+    pub strings: Box<[Box<str>]>,
+    pub objects: Box<[Box<[usize]>]>,
+}
+
+#[derive(Debug)]
 pub(crate) struct Function {
     pub vars: Vec<String>,
     pub arrow: bool,
@@ -16,7 +23,7 @@ pub(crate) enum Op {
     Null,
     Bool(bool),
     Number(f64),
-    String(Box<str>),
+    String(usize),
     Pop,
     Dup(usize),
     Dup2,
@@ -34,10 +41,10 @@ pub(crate) enum Op {
     Append,
     ArrayHole,
     BigInt(Box<i128>),
-    Load(Box<str>),
-    TypeofName(Box<str>),
-    Declare(Box<str>, bool),
-    Store(Box<str>),
+    Load(usize),
+    TypeofName(usize),
+    Declare(usize, bool),
+    Store(usize),
     Enter,
     Leave,
     Binary(BinaryOperator),
@@ -54,7 +61,7 @@ pub(crate) enum Op {
     Construct(bool),
     FinishNew,
     Call(usize),
-    Object(Box<[String]>),
+    Object(usize),
     Array(usize),
     Get,
     Set,
