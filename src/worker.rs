@@ -62,6 +62,7 @@ pub struct Worker {
     pub before_events: Vec<String>,
     pub after_events: Vec<String>,
     pub subscriptions_changed: bool,
+    pub startup_result: Option<Value>,
     cancellation: CancellationHandle,
     send: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Value>,
@@ -69,37 +70,23 @@ pub struct Worker {
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Worker {
-    pub fn cancellation_handle(&self) -> CancellationHandle {
-        self.cancellation.clone()
-    }
+pub struct PendingWorker {
+    child: Option<Child>,
+    elapsed: Duration,
+    pub initial_before: Option<(String, Value)>,
+}
 
-    pub fn start(
-        executable: &Path,
-        source: &str,
-        settings: &Value,
-        timeout: Duration,
-    ) -> Result<Self, Error> {
-        Self::start_with_host(executable, source, settings, timeout, "", &[], |_, _| {
-            Err("host access denied".into())
-        })
+impl Drop for PendingWorker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
 
-    pub fn start_with_host(
-        executable: &Path,
-        source: &str,
-        settings: &Value,
-        timeout: Duration,
-        prelude: &str,
-        grants: &[&str],
-        call: impl Fn(&str, &[Value]) -> Result<Value, String> + Send + 'static,
-    ) -> Result<Self, Error> {
-        if source.len() > 1024 * 1024 {
-            return Err(Error::HeapLimit);
-        }
-        if timeout.is_zero() {
-            return Err(Error::Timeout);
-        }
+impl PendingWorker {
+    pub fn spawn(executable: &Path) -> Result<Self, Error> {
         let start = Instant::now();
         let executable = executable
             .canonicalize()
@@ -110,13 +97,35 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = cmd
+        let child = cmd
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Host(e.to_string()))?;
+        Ok(Self {
+            child: Some(child),
+            initial_before: None,
+            elapsed: start.elapsed(),
+        })
+    }
+
+    pub fn start_with_host(
+        mut self,
+        source: &str,
+        settings: &Value,
+        timeout: Duration,
+        prelude: &str,
+        grants: &[&str],
+        call: impl Fn(&str, &[Value]) -> Result<Value, String> + Send + 'static,
+    ) -> Result<Worker, Error> {
+        if source.len() > 1024 * 1024 {
+            return Err(Error::HeapLimit);
+        }
+        let timeout = timeout.checked_sub(self.elapsed).ok_or(Error::Timeout)?;
+        let start = Instant::now();
+        let mut child = self.child.take().ok_or(Error::Closed)?;
         let (send, requests) = mpsc::sync_channel::<Vec<u8>>(2);
         let reply = send.clone();
         let (out, replies) = mpsc::sync_channel(1);
@@ -124,10 +133,11 @@ impl Worker {
         let mut input = child.stdin.take().expect("piped stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut worker = Self {
+        let mut worker = Worker {
             before_events: Vec::new(),
             after_events: Vec::new(),
             subscriptions_changed: false,
+            startup_result: None,
             cancellation: CancellationHandle {
                 cancelled: cancelled.clone(),
                 child: Arc::new(Mutex::new(Some(child))),
@@ -199,18 +209,55 @@ impl Worker {
                 })
                 .map_err(|e| Error::Host(e.to_string()))?,
         );
-        worker.request(
+        let config = match self.initial_before.take() {
+            Some((event, data)) => serde_json::json!([settings, grants, prelude, event, data]),
+            None => serde_json::json!([settings, grants, prelude]),
+        };
+        worker.startup_result = worker.request(
             "load",
-            Some((
-                source,
-                Payload::Value(&serde_json::json!([settings, grants, prelude])),
-            )),
+            Some((source, Payload::Value(&config))),
             timeout.saturating_sub(start.elapsed()),
         )?;
         if !worker.subscriptions_changed {
             return Err(Error::Closed);
         }
         Ok(worker)
+    }
+}
+
+impl Worker {
+    pub fn cancellation_handle(&self) -> CancellationHandle {
+        self.cancellation.clone()
+    }
+
+    pub fn start(
+        executable: &Path,
+        source: &str,
+        settings: &Value,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        Self::start_with_host(executable, source, settings, timeout, "", &[], |_, _| {
+            Err("host access denied".into())
+        })
+    }
+
+    pub fn start_with_host(
+        executable: &Path,
+        source: &str,
+        settings: &Value,
+        timeout: Duration,
+        prelude: &str,
+        grants: &[&str],
+        call: impl Fn(&str, &[Value]) -> Result<Value, String> + Send + 'static,
+    ) -> Result<Self, Error> {
+        if source.len() > 1024 * 1024 {
+            return Err(Error::HeapLimit);
+        }
+        if timeout.is_zero() {
+            return Err(Error::Timeout);
+        }
+        PendingWorker::spawn(executable)?
+            .start_with_host(source, settings, timeout, prelude, grants, call)
     }
 
     fn request(

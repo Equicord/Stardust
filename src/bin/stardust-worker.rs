@@ -69,8 +69,12 @@ fn main() -> io::Result<()> {
                     ],
                     None,
                 ) if cmd == "load" => {
-                    let [settings, Value::Array(grants), Value::String(prelude)] =
-                        config.as_slice()
+                    let [
+                        settings,
+                        Value::Array(grants),
+                        Value::String(prelude),
+                        initial @ ..,
+                    ] = config.as_slice()
                     else {
                         return Err(Error::Closed);
                     };
@@ -129,8 +133,15 @@ fn main() -> io::Result<()> {
                         &json!({}),
                     )?;
                     loaded.call_optional("start", &[])?;
+                    let result = match initial {
+                        [] => None,
+                        [Value::String(event), data] => {
+                            loaded.before(event, data, Limits::default().timeout)?
+                        }
+                        _ => return Err(Error::Closed),
+                    };
                     plugin = Some(loaded);
-                    Ok(None)
+                    Ok(result)
                 }
                 (
                     [

@@ -120,3 +120,20 @@ fn vm_timeout_reaches_the_caller() {
         Err(Error::Timeout)
     ));
 }
+
+#[test]
+fn startup_event_runs_once_after_start() {
+    let mut pending = stardust::worker::PendingWorker::spawn(Path::new(WORKER)).unwrap();
+    pending.initial_before = Some(("definitions".into(), json!({"n": 2})));
+    let mut worker = pending.start_with_host(
+        r#"let n; definePlugin({start(){n = 3}, gatewayBefore:{definitions(data){ n += data.n; return {n}; }}})"#,
+        &json!({}), LIMIT, "", &[], |_, _| panic!("unexpected host call"),
+    ).unwrap();
+    assert_eq!(worker.startup_result.take(), Some(json!({"n":5})));
+    assert_eq!(
+        worker
+            .before("definitions", &json!({"n":1}), LIMIT)
+            .unwrap(),
+        Some(json!({"n":6}))
+    );
+}
