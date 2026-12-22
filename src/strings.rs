@@ -16,6 +16,7 @@ pub(super) const METHODS: &[&str] = &[
     "slice",
     "substring",
     "split",
+    "match",
     "replace",
     "replaceAll",
     "charAt",
@@ -222,6 +223,47 @@ impl Heap {
                     s.repeat(count as usize)
                 }
             }
+            "match" => {
+                let pattern = if matches!(arg(0), Value::Ref(_)) {
+                    arg(0).clone()
+                } else {
+                    self.regexp(args.get(..1).unwrap_or_default())?
+                };
+                if !matches!(self.get(&pattern,"flags")?, Value::String(flags) if flags.contains('g'))
+                {
+                    return self.regex_match(&pattern, std::slice::from_ref(receiver), fuel, true);
+                }
+                let search = self.string_search(&pattern, s, fuel)?;
+                let Value::Ref(re) = pattern else {
+                    return Err(Error::InvalidBytecode);
+                };
+                self.put(re, "lastIndex", Value::Number(0.), true)?;
+                let id = self.alloc(Kind::Array)?;
+                self.put(id, "length", Value::Number(0.), true)?;
+                let array = Value::Ref(id);
+                let mut start = 0;
+                let mut any = false;
+                while let Some(groups) = search.captures(s, start, fuel)? {
+                    let m = groups.get(0).unwrap();
+                    if search.flags.contains('y') && m.start() != start {
+                        break;
+                    }
+                    self.append(&array, &Value::String(m.as_str().into()))?;
+                    any = true;
+                    start = m.end();
+                    if m.is_empty() {
+                        let Some(ch) = s[start..].chars().next() else {
+                            break;
+                        };
+                        if ch.len_utf16() > 1 && !search.flags.contains('u') {
+                            return Err(surrogate());
+                        }
+                        start += ch.len_utf8();
+                    }
+                    spend(fuel, search.weight.saturating_mul(s.len() - start + 1))?;
+                }
+                return Ok(if any { array } else { Value::Null });
+            }
             "split" => {
                 let limit = if arg(1) == &Value::Undefined {
                     u32::MAX
@@ -234,7 +276,56 @@ impl Heap {
                 if limit == 0 {
                     return Ok(array);
                 }
-                if arg(0) == &Value::Undefined {
+                if let Value::Ref(_) = arg(0)
+                    && let Value::Ref(test) = self.get(arg(0), "test")?
+                    && matches!(self.node(test)?.kind, Kind::RegexTest)
+                {
+                    let search = self.string_search(arg(0), s, fuel)?;
+                    let mut from = 0;
+                    let mut start = 0;
+                    let mut count = 0;
+                    while let Some(groups) = search.captures(s, start, fuel)? {
+                        let m = groups.get(0).unwrap();
+                        if s.is_empty() {
+                            return Ok(array);
+                        }
+                        if m.is_empty() && m.start() == s.len() {
+                            break;
+                        }
+                        if m.end() != from {
+                            self.append(&array, &Value::String(s[from..m.start()].to_owned()))?;
+                            count += 1;
+                            if count == limit {
+                                return Ok(array);
+                            }
+                            for capture in groups.iter().skip(1) {
+                                self.append(
+                                    &array,
+                                    &capture.map_or(Value::Undefined, |v| {
+                                        Value::String(v.as_str().into())
+                                    }),
+                                )?;
+                                count += 1;
+                                if count == limit {
+                                    return Ok(array);
+                                }
+                            }
+                            from = m.end();
+                        }
+                        start = m.end();
+                        if m.is_empty() {
+                            let Some(ch) = s[start..].chars().next() else {
+                                break;
+                            };
+                            if ch.len_utf16() > 1 && !search.flags.contains('u') {
+                                return Err(surrogate());
+                            }
+                            start += ch.len_utf8();
+                        }
+                        spend(fuel, search.weight.saturating_mul(s.len() - start + 1))?;
+                    }
+                    self.append(&array, &Value::String(s[from..].into()))?;
+                } else if arg(0) == &Value::Undefined {
                     self.append(&array, receiver)?;
                 } else {
                     let sep = arg(0).text()?;
@@ -370,7 +461,8 @@ impl Heap {
                     && let Value::Ref(test) = self.get(arg(0), "test")?
                     && matches!(self.node(test)?.kind, Kind::RegexTest)
                 {
-                    let (regex, flags, weight) = self.compile_regex(arg(0), s, fuel)?;
+                    let search = self.string_search(arg(0), s, fuel)?;
+                    let (regex, flags, weight) = (&search.regex, &search.flags, search.weight);
                     let global = flags.contains('g');
                     let sticky = flags.contains('y');
                     if !global && method == "replaceAll" {
@@ -391,7 +483,7 @@ impl Heap {
                     }
                     let mut next = 0;
                     while start <= s.len() {
-                        let Some(groups) = regex.captures_at(s, start) else {
+                        let Some(groups) = search.captures(s, start, fuel)? else {
                             break;
                         };
                         let matched = groups.get(0).unwrap();
@@ -402,7 +494,7 @@ impl Heap {
                             matched.start(),
                             matched.as_str(),
                             Some(&groups),
-                            named.then_some(&regex),
+                            named.then_some(regex),
                             self,
                             fuel,
                         )?;

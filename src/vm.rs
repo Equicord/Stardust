@@ -91,6 +91,74 @@ fn payload(value: &Value) -> usize {
 }
 
 impl Heap {
+    fn string_value(
+        &self,
+        value: &Value,
+        fuel: &mut std::ops::Range<u64>,
+    ) -> Result<String, Error> {
+        let mut out = String::new();
+        let mut parents = Vec::new();
+        self.append_string(value, &mut out, &mut parents, fuel)?;
+        Ok(out)
+    }
+
+    fn append_string(
+        &self,
+        value: &Value,
+        out: &mut String,
+        parents: &mut Vec<usize>,
+        fuel: &mut std::ops::Range<u64>,
+    ) -> Result<(), Error> {
+        fuel.next().ok_or(Error::InstructionLimit)?;
+        let text = if let Value::Ref(id) = value {
+            match self.node(*id)?.kind {
+                Kind::UrlValue => self.get(value, "href")?.text()?,
+                Kind::ParamsValue(_) => self.get(value, "#query")?.text()?,
+                Kind::Array => {
+                    if parents.contains(id) {
+                        return Ok(());
+                    }
+                    if parents.len() >= 32 {
+                        return Err(Error::StackLimit);
+                    }
+                    parents.push(*id);
+                    let Value::Number(len) = self.get(value, "length")? else {
+                        return Err(Error::InvalidBytecode);
+                    };
+                    if len as usize > self.remaining {
+                        return Err(Error::HeapLimit);
+                    }
+                    for i in 0..len as usize {
+                        fuel.next().ok_or(Error::InstructionLimit)?;
+                        if i > 0 {
+                            if out.len() >= self.remaining {
+                                return Err(Error::HeapLimit);
+                            }
+                            out.push(',');
+                        }
+                        let item = self.get(value, &i.to_string())?;
+                        if !matches!(item, Value::Undefined | Value::Null) {
+                            self.append_string(&item, out, parents, fuel)?
+                        }
+                    }
+                    parents.pop();
+                    return Ok(());
+                }
+                Kind::Object if !self.node(*id)?.fields.contains_key("toString") => {
+                    "[object Object]".into()
+                }
+                _ => value.text()?,
+            }
+        } else {
+            value.text()?
+        };
+        if out.len().saturating_add(text.len()) > self.remaining {
+            return Err(Error::HeapLimit);
+        }
+        out.push_str(&text);
+        Ok(())
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(Error::HeapLimit)?;
         Ok(())
@@ -1282,7 +1350,21 @@ impl Sandbox {
                                 }
                                 Value::Bool(result)
                             } else {
-                                left.binary(*op, right)?
+                                if *op == oxc_syntax::operator::BinaryOperator::Addition
+                                    && (matches!(left, Value::Ref(_))
+                                        || matches!(right, Value::Ref(_)))
+                                {
+                                    let mut text = self.heap.string_value(&left, fuel)?;
+                                    self.heap.append_string(
+                                        &right,
+                                        &mut text,
+                                        &mut Vec::new(),
+                                        fuel,
+                                    )?;
+                                    Value::String(text)
+                                } else {
+                                    left.binary(*op, right)?
+                                }
                             }
                         }
                         Op::Unary(op) => {

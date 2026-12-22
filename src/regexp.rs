@@ -2,7 +2,74 @@ use super::{Error, Heap, Kind, Value};
 use regex::RegexBuilder;
 use std::ops::Range;
 
+pub(super) struct Search {
+    pub regex: regex::Regex,
+    pub flags: String,
+    pub weight: usize,
+    exclude: Option<regex::Regex>,
+}
+
+impl Search {
+    pub fn captures<'a>(
+        &self,
+        input: &'a str,
+        mut start: usize,
+        fuel: &mut Range<u64>,
+    ) -> Result<Option<regex::Captures<'a>>, Error> {
+        loop {
+            let Some(groups) = self.regex.captures_at(input, start) else {
+                return Ok(None);
+            };
+            let Some(exclude) = &self.exclude else {
+                return Ok(Some(groups));
+            };
+            let index = groups.get(0).unwrap().start();
+            let cost = (self.weight as u64).saturating_mul(input.len() as u64 + 1);
+            if cost > fuel.end - fuel.start {
+                return Err(Error::InstructionLimit);
+            }
+            fuel.start += cost;
+            if !exclude.is_match(&input[..index]) {
+                return Ok(Some(groups));
+            }
+            let Some(next) = input[index..].chars().next() else {
+                return Ok(None);
+            };
+            start = index + next.len_utf8();
+        }
+    }
+}
+
 impl Heap {
+    pub(super) fn string_search(
+        &self,
+        receiver: &Value,
+        input: &str,
+        fuel: &mut Range<u64>,
+    ) -> Result<Search, Error> {
+        let (Value::String(pattern), Value::String(flags)) =
+            (self.get(receiver, "source")?, self.get(receiver, "flags")?)
+        else {
+            return Err(Error::Script("expected regular expression".into()));
+        };
+        let weight = pattern.len() + 1;
+        let (source, exclude) = if let Some((prefix, tail)) =
+            pattern.strip_prefix("(?<!").and_then(|s| s.split_once(')'))
+        {
+            let exclude = self.compile_pattern(&format!(r"(?:{prefix})\z"), &flags, input, fuel)?;
+            (tail, Some(exclude))
+        } else {
+            (pattern.as_str(), None)
+        };
+        let regex = self.compile_pattern(source, &flags, input, fuel)?;
+        Ok(Search {
+            regex,
+            flags,
+            weight,
+            exclude,
+        })
+    }
+
     pub(super) fn regexp(&mut self, args: &[Value]) -> Result<Value, Error> {
         let pattern = match args.first() {
             Some(Value::String(s)) if s.len() > 4096 => return Err(Error::HeapLimit),
@@ -42,6 +109,17 @@ impl Heap {
         else {
             return Err(Error::Script("expected regular expression".into()));
         };
+        let regex = self.compile_pattern(&pattern, &flags, input, fuel)?;
+        Ok((regex, flags, pattern.len() + 1))
+    }
+
+    fn compile_pattern(
+        &self,
+        pattern: &str,
+        flags: &str,
+        input: &str,
+        fuel: &mut Range<u64>,
+    ) -> Result<regex::Regex, Error> {
         if pattern.len() > 4096 {
             return Err(Error::HeapLimit);
         }
@@ -93,7 +171,7 @@ impl Heap {
                 _ => Error::Unsupported("regular expression syntax".into()),
             })?;
 
-        Ok((regex, flags, pattern.len() + 1))
+        Ok(regex)
     }
 
     pub(super) fn regex_match(

@@ -341,7 +341,7 @@ impl Heap {
             "String" => Value::String(if args.is_empty() {
                 String::new()
             } else {
-                arg.text()?
+                self.string_value(arg, fuel)?
             }),
             "Boolean" => Value::Bool(arg.truthy()),
             "BigInt" => Value::BigInt(match arg {
