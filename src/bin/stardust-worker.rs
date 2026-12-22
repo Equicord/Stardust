@@ -187,7 +187,7 @@ fn main() -> io::Result<()> {
                 reply["hooks"] = subscriptions.clone();
             }
         }
-        let mut output = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+        let mut output = io::BufWriter::new(io::stdout().lock());
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;
