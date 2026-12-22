@@ -1,47 +1,71 @@
 # Stardust
 
-Experimental JavaScript engine for sandboxed plugins. Oxc parses JavaScript. Stardust compiles it to bytecode and runs it in a Rust VM.
+Stardust is an experimental JavaScript engine written in Rust for Equicord-2 plugins. It uses Oxc to parse JavaScript and runs its own bytecode.
 
-Each plugin has its own heap, instruction budget and deadline. The loader example runs each plugin in a separate worker process. File access requires explicit host permissions. JavaScript support is partial. Do not use this build for untrusted plugins.
+**JavaScript support is incomplete. Do not run untrusted plugins.**
+
+## Getting started
 
 ```sh
-cargo test
-cargo build --bin stardust-worker
+cargo build --locked --bin stardust-worker
+cargo test --locked
 ```
 
-Use `Worker::call` for JSON and `Worker::call_bytes` for binary data. Both wait for promises within the call deadline. Cancelling through `Worker::cancellation_handle()` closes the worker. Start a new worker for later calls.
+The [loader example](examples/loader.rs) starts one worker process per plugin. Each plugin has its own heap, instruction budget and deadline. File access requires explicit permission from the host.
+
+From Rust, use `Worker::call` for JSON or `Worker::call_bytes` for binary data. Both wait for promises within the call deadline. Cancelling a call through `Worker::cancellation_handle()` closes the worker.
 
 ## Equicord-2
 
-Equicord-2 supplies its plugin API and grants when it starts each worker. The ignored integration tests read its prelude from `../Equicord-2` or `EQUICORD_DIR`.
+Run these PowerShell commands from Stardust with Equicord-2 in `../Equicord-2` and its plugins bundled.
 
-With both checkouts side by side and the plugins bundled, run the integration checks and build the loader without QuickJS.
+### Try a plugin
 
-```sh
-cargo test -- --ignored
-cargo run --example equicord -- ../Equicord-2
-cargo run --example loader -- target/debug/stardust-worker.exe ../Equicord-2/crates/equicord-loader/src/bridge/stardust/prelude.js ../Equicord-2/dist/plugins/alwaysAnimate.js
+```powershell
+$plugins = "../Equicord-2/dist/plugins"
+$prelude = "../Equicord-2/crates/equicord-loader/src/bridge/stardust/prelude.js"
+'{"t":"USER_SETTINGS_UPDATE","d":{"animate_emoji":false}}' |
+    cargo run --locked --example loader -- target/debug/stardust-worker.exe $prelude "$plugins/alwaysAnimate.js"
 ```
 
-The loader example reads one JSON packet per line from stdin and writes the result or `null` for a dropped packet. Omit `.exe` outside Windows.
+AlwaysAnimate changes `animate_emoji` to `true`. The loader reads one JSON packet per line and prints the resulting packet or `null` if a plugin drops it.
+
+### Build the loader without QuickJS
 
 ```powershell
 $env:STARDUST_DIR = (Get-Location).Path
-cargo build --locked --bin stardust-worker
 cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features
 ```
 
-The loader expects `stardust-worker.exe` in the Equicord home directory. Built-in plugins get private JSON storage, styles, UI extensions, logging, plugin status and soundpack names. Store queries, user settings, surface events, notifications and audio require grants under `stardust.grants.<plugin>.<method>`.
+The loader looks for `stardust-worker.exe` in the Equicord home directory.
 
-JSON settings written by a plugin persist across restarts. Local message reads and edits require separate `equicord.stores.message`, `equicord.stores.messages` and `equicord.messages.updateMessage` grants. Image operations require `host.image` and accept up to 5 MiB of binary data each way.
+### Plugin permissions
 
-Plugin fetch requires `stardust.grants.<plugin>.host.fetch` set to `true` and exact origins in `stardust.fetchOrigins.<plugin>`, such as `["https://example.org"]`. Redirects are returned to the plugin. Requests have a 1.5 second timeout and a 2 MiB response limit.
+Equicord-2 supplies the JavaScript API and saves plugin settings. Built-in plugins get storage, styles, UI extensions, logging, plugin status and soundpack names by default.
 
-Local text WebSockets require `stardust.grants.<plugin>.host.webSocket` set to `true` and ports in `stardust.wsPorts.<plugin>`, such as `[6888]`. Each plugin can open up to eight loopback connections.
+Set `stardust.grants.<plugin>.<method>` to `true` for each required method. Common grants include the following.
 
-Run the native worker checks with a scratch profile. The lifecycle test enables all implemented grants and supplies a test user and notification sink.
+| Method | Access |
+| --- | --- |
+| `equicord.stores.message`, `equicord.stores.messages` | Read cached messages. |
+| `equicord.messages.updateMessage` | Edit a message locally. |
+| `host.image` | Process up to 5 MiB of binary data in each direction. |
+| `host.fetch` | List exact origins in `stardust.fetchOrigins.<plugin>`, e.g. `["https://example.org"]`. The plugin handles redirects. Requests time out after 1.5 seconds. Responses are capped at 2 MiB. |
+| `host.webSocket` | List ports in `stardust.wsPorts.<plugin>`, e.g. `[6888]`. Up to eight loopback text connections per plugin. |
+
+### Integration tests
 
 ```powershell
+cargo test --locked -- --ignored
+cargo run --locked --example equicord -- ../Equicord-2
+```
+
+The ignored tests also accept `EQUICORD_DIR` for a different checkout.
+
+Run the native loader tests in a scratch profile. The lifecycle test enables all implemented grants.
+
+```powershell
+$env:STARDUST_DIR = (Get-Location).Path
 $env:STARDUST_TEST_WORKER = (Resolve-Path target/debug/stardust-worker.exe).Path
 $env:EQUICORD_HOME = (New-Item -ItemType Directory "target/test-$([guid]::NewGuid())").FullName
 cargo test --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features -- bridge::engine:: --include-ignored --test-threads=1
