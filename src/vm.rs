@@ -1410,6 +1410,43 @@ impl Sandbox {
                                 .0
                                 .clone()
                         }
+                        Op::RegisterBinary(left, right, dest) => {
+                            if frame.locals != 0 {
+                                self.heap.node(frame.locals)?.fields[*left as usize]
+                                    .0
+                                    .clone()
+                            } else {
+                                let a = &stack[frame.base + *left as usize];
+                                let b = &stack[frame.base + *right as usize];
+                                if let (Value::Number(x), Value::Number(y)) = (a, b) {
+                                    let Op::Binary(operator) =
+                                        program.0.functions[frame.function].code[frame.pc + 1]
+                                    else {
+                                        return Err(Error::InvalidBytecode);
+                                    };
+                                    for n in 1..=2 {
+                                        fuel.next().ok_or(Error::InstructionLimit)?;
+                                        if stack_bytes + n * size_of::<Value>()
+                                            > self.limits.stack_bytes
+                                        {
+                                            return Err(Error::StackLimit);
+                                        }
+                                    }
+                                    frame.pc += 2;
+                                    let result =
+                                        Value::Number(*x).binary(operator, Value::Number(*y))?;
+                                    if let Some(slot) = dest {
+                                        fuel.nth(1).ok_or(Error::InstructionLimit)?;
+                                        stack[frame.base + *slot as usize] = result;
+                                        frame.pc += 2;
+                                        continue;
+                                    }
+                                    result
+                                } else {
+                                    a.clone()
+                                }
+                            }
+                        }
                         Op::LoadLocal(slot) | Op::TypeofLocal(slot) => {
                             let value = if frame.locals == 0 {
                                 &stack[frame.base + slot]

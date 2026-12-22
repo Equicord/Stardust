@@ -172,3 +172,27 @@ fn lexical_slots_after_branches_and_defaults() {
         Value::Number(42.)
     );
 }
+
+#[test]
+fn register_binary_preserves_aliasing_fallback_and_branch_targets() {
+    assert_eq!(
+        eval("function f(x,y){x=x+y;y=x*y;return y} f(4,2)"),
+        Value::Number(12.)
+    );
+    assert_eq!(
+        eval("function f(x,y){x=x+y;return x} f('a','b')"),
+        Value::String("ab".into())
+    );
+    assert_eq!(
+        eval("function f(x,y){x=x+y;return x} f(...[40,2])"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function f(x,y){return (x || 0) + y} f(0,42)"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function f(x,y){return x<y ? x+y : x-y} f(40,2)"),
+        Value::Number(38.)
+    );
+}

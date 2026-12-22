@@ -967,6 +967,24 @@ impl Compiler {
                 }
             };
         }
+        if stack_locals && slots.len() <= u16::MAX as usize {
+            for pc in 0..code.len().saturating_sub(2) {
+                if let [
+                    Op::LoadLocal(left),
+                    Op::LoadLocal(right),
+                    Op::Binary(operator),
+                    rest @ ..,
+                ] = &code[pc..]
+                    && !matches!(operator, B::In | B::Instanceof)
+                {
+                    let dest = match rest {
+                        [Op::StoreLocal(slot), Op::Pop, ..] => Some(*slot as u16),
+                        _ => None,
+                    };
+                    code[pc] = Op::RegisterBinary(*left as u16, *right as u16, dest);
+                }
+            }
+        }
         self.code.push(Op::Closure(self.functions.len()));
         self.functions.push(Function {
             vars,

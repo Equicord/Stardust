@@ -46,6 +46,7 @@ pub(crate) enum Op {
     BigInt(Box<i128>),
     Load(usize),
     LoadLocal(usize),
+    RegisterBinary(u16, u16, Option<u16>),
     LoadOuter(usize),
     StoreLocal(usize),
     TypeofLocal(usize),
