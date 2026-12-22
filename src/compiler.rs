@@ -968,21 +968,30 @@ impl Compiler {
             };
         }
         if stack_locals && slots.len() <= u16::MAX as usize {
-            for pc in 0..code.len().saturating_sub(2) {
-                if let [
-                    Op::LoadLocal(left),
-                    Op::LoadLocal(right),
-                    Op::Binary(operator),
-                    rest @ ..,
-                ] = &code[pc..]
-                    && !matches!(operator, B::In | B::Instanceof)
-                {
-                    let dest = match rest {
-                        [Op::StoreLocal(slot), Op::Pop, ..] => Some(*slot as u16),
-                        _ => None,
-                    };
-                    code[pc] = Op::RegisterBinary(*left as u16, *right as u16, dest);
-                }
+            for pc in 0..code.len() {
+                let Op::LoadLocal(left) = code[pc] else {
+                    continue;
+                };
+                code[pc] = match &code[pc + 1..] {
+                    [Op::JumpFalse(_) | Op::JumpTrue(_), ..]
+                    | [Op::StoreLocal(_), Op::Pop, ..]
+                    | [Op::LoadLocal(_), Op::Call(_) | Op::Invoke(_), ..] => Op::RegisterLoad(left),
+                    [right, Op::Binary(operator), rest @ ..]
+                        if !matches!(operator, B::In | B::Instanceof) =>
+                    {
+                        let right = match right {
+                            Op::LoadLocal(slot) => Some(*slot as u16),
+                            Op::Number(_) => None,
+                            _ => continue,
+                        };
+                        let dest = match rest {
+                            [Op::StoreLocal(slot), Op::Pop, ..] => Some(*slot as u16),
+                            _ => None,
+                        };
+                        Op::RegisterBinary(left as u16, right, dest)
+                    }
+                    _ => continue,
+                };
             }
         }
         self.code.push(Op::Closure(self.functions.len()));

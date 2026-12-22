@@ -1313,7 +1313,7 @@ impl Sandbox {
                     thrown = Some(value);
                     return Err(Error::Script("promise rejected".into()));
                 }
-                let mut until_check = 0;
+                let mut until_check = 0u8;
                 while fuel.next().is_some() {
                     let stack_bytes = handlers.len() * size_of::<[usize; 4]>()
                         + (callers.len() + 1) * size_of::<Frame>()
@@ -1410,6 +1410,43 @@ impl Sandbox {
                                 .0
                                 .clone()
                         }
+                        Op::RegisterLoad(slot) if frame.locals == 0 => {
+                            let value = &stack[frame.base + slot];
+                            let bytes = payload(value);
+                            self.heap.charge(bytes)?;
+                            fuel.next().ok_or(Error::InstructionLimit)?;
+                            if stack_bytes + size_of::<Value>() > self.limits.stack_bytes {
+                                return Err(Error::StackLimit);
+                            }
+                            let next = &program.0.functions[frame.function].code[frame.pc];
+                            frame.pc += 1;
+                            until_check = until_check.saturating_sub(1);
+                            match next {
+                                Op::JumpFalse(pc) | Op::JumpTrue(pc) => {
+                                    if Instant::now() >= end {
+                                        return Err(Error::Timeout);
+                                    }
+                                    until_check = 0;
+                                    if value.truthy() == matches!(next, Op::JumpTrue(_)) {
+                                        frame.pc = *pc;
+                                    }
+                                    continue;
+                                }
+                                Op::StoreLocal(dest) => {
+                                    self.heap.charge(bytes)?;
+                                    stack[frame.base + dest] = value.clone();
+                                    fuel.next().ok_or(Error::InstructionLimit)?;
+                                    until_check = until_check.saturating_sub(1);
+                                    frame.pc += 1;
+                                    continue;
+                                }
+                                Op::LoadLocal(second) => {
+                                    stack.push(value.clone());
+                                    stack[frame.base + second].clone()
+                                }
+                                _ => return Err(Error::InvalidBytecode),
+                            }
+                        }
                         Op::RegisterBinary(left, right, dest) => {
                             if frame.locals != 0 {
                                 self.heap.node(frame.locals)?.fields[*left as usize]
@@ -1417,8 +1454,18 @@ impl Sandbox {
                                     .clone()
                             } else {
                                 let a = &stack[frame.base + *left as usize];
-                                let b = &stack[frame.base + *right as usize];
-                                if let (Value::Number(x), Value::Number(y)) = (a, b) {
+                                let code = &program.0.functions[frame.function].code;
+                                let b = match right {
+                                    Some(slot) => match stack[frame.base + *slot as usize] {
+                                        Value::Number(y) => Some(y),
+                                        _ => None,
+                                    },
+                                    None => match code[frame.pc] {
+                                        Op::Number(y) => Some(y),
+                                        _ => return Err(Error::InvalidBytecode),
+                                    },
+                                };
+                                if let (Value::Number(x), Some(y)) = (a, b) {
                                     let Op::Binary(operator) =
                                         program.0.functions[frame.function].code[frame.pc + 1]
                                     else {
@@ -1434,11 +1481,27 @@ impl Sandbox {
                                     }
                                     frame.pc += 2;
                                     let result =
-                                        Value::Number(*x).binary(operator, Value::Number(*y))?;
+                                        Value::Number(*x).binary(operator, Value::Number(y))?;
                                     if let Some(slot) = dest {
                                         fuel.nth(1).ok_or(Error::InstructionLimit)?;
                                         stack[frame.base + *slot as usize] = result;
                                         frame.pc += 2;
+                                        continue;
+                                    }
+                                    if let Some(next @ (Op::JumpFalse(pc) | Op::JumpTrue(pc))) =
+                                        code.get(frame.pc)
+                                    {
+                                        fuel.next().ok_or(Error::InstructionLimit)?;
+                                        if Instant::now() >= end {
+                                            return Err(Error::Timeout);
+                                        }
+                                        until_check = 0;
+                                        frame.pc =
+                                            if result.truthy() == matches!(next, Op::JumpTrue(_)) {
+                                                *pc
+                                            } else {
+                                                frame.pc + 1
+                                            };
                                         continue;
                                     }
                                     result
@@ -1447,7 +1510,7 @@ impl Sandbox {
                                 }
                             }
                         }
-                        Op::LoadLocal(slot) | Op::TypeofLocal(slot) => {
+                        Op::LoadLocal(slot) | Op::RegisterLoad(slot) | Op::TypeofLocal(slot) => {
                             let value = if frame.locals == 0 {
                                 &stack[frame.base + slot]
                             } else {

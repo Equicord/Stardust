@@ -196,3 +196,45 @@ fn register_binary_preserves_aliasing_fallback_and_branch_targets() {
         Value::Number(38.)
     );
 }
+
+#[test]
+fn register_moves_branches_and_arguments_keep_their_instruction_cost() {
+    for (source, cost) in [
+        ("function f(x,y){x=y;return x?x+2:1} f(1,40)", 17),
+        ("function f(x){return x>1?x-1:0} f(43)", 15),
+        (
+            "function g(x,y){return x+y} function f(x,y){return g(x,y)} f(40,2)",
+            18,
+        ),
+    ] {
+        for instructions in [cost - 1, cost] {
+            let result = Sandbox::new(Limits {
+                instructions,
+                ..Limits::default()
+            })
+            .unwrap()
+            .eval(source);
+            if instructions == cost {
+                assert_eq!(result.unwrap(), Value::Number(42.));
+            } else {
+                assert!(matches!(result, Err(Error::InstructionLimit)));
+            }
+        }
+    }
+}
+
+#[test]
+fn register_loads_keep_fallbacks_and_jump_targets() {
+    assert_eq!(
+        eval("function f(x,y){x=y;return x?x+2:0} f(1,'4')"),
+        Value::String("42".into())
+    );
+    assert_eq!(
+        eval("function f(x,y){return x<2?x:y} f(...[2,42])"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function g(a,b){return a+b} function f(x,y){return g(x||40,y)} f(0,2)"),
+        Value::Number(42.)
+    );
+}
