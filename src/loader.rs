@@ -1,6 +1,10 @@
-use crate::{Error, Plugin, worker::Worker};
+use crate::{
+    Error, Plugin,
+    worker::{EventFrame, Worker},
+};
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
@@ -98,25 +102,25 @@ impl Loader {
         mut on_error: impl FnMut(&str, Error),
     ) -> Verdict {
         let start = Instant::now();
-        let mut verdict = Verdict::Pass;
+        let mut frame = EventFrame::new(event, Cow::Borrowed(data), true);
+        let mut changed = false;
+        let mut dropped = false;
         self.running.retain(|name, plugin| {
             let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
+            if dropped || remaining.is_zero() {
                 return true;
             }
-            let current = match &verdict {
-                Verdict::Pass => data,
-                Verdict::Replace(value) => value,
-                Verdict::Drop => return true,
-            };
             let result = match plugin {
-                Backend::Local(plugin) => plugin.before(event, current, remaining),
-                Backend::Worker(worker) => worker.before(event, current, remaining),
+                Backend::Local(plugin) => plugin.before(event, frame.data(), remaining),
+                Backend::Worker(worker) => worker.dispatch(&mut frame, remaining),
             };
             match result {
                 Ok(None) => {}
-                Ok(Some(Value::Bool(false))) => verdict = Verdict::Drop,
-                Ok(Some(value)) => verdict = Verdict::Replace(value),
+                Ok(Some(Value::Bool(false))) => dropped = true,
+                Ok(Some(value)) => {
+                    frame.replace(value);
+                    changed = true;
+                }
                 Err(error) => {
                     on_error(name, error);
                     return false;
@@ -124,16 +128,23 @@ impl Loader {
             }
             true
         });
-        verdict
+        if dropped {
+            Verdict::Drop
+        } else if changed {
+            Verdict::Replace(frame.into_data())
+        } else {
+            Verdict::Pass
+        }
     }
 
     pub fn after(&mut self, event: &str, data: &Value, mut on_error: impl FnMut(&str, Error)) {
+        let mut frame = EventFrame::new(event, Cow::Borrowed(data), false);
         self.running.retain(|name, plugin| {
             let result = match plugin {
                 Backend::Local(plugin) => plugin.after(event, data),
-                Backend::Worker(worker) => {
-                    worker.after(event, data, crate::Limits::default().timeout)
-                }
+                Backend::Worker(worker) => worker
+                    .dispatch(&mut frame, crate::Limits::default().timeout)
+                    .map(|_| ()),
             };
             if let Err(error) = result {
                 on_error(name, error);

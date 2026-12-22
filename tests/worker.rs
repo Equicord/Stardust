@@ -160,3 +160,23 @@ fn subscriptions_refresh_after_gateway_changes() {
         None
     );
 }
+
+#[test]
+fn event_frames_share_only_explicit_replacements() {
+    let mut loader = Loader::default();
+    for (name, handler) in [
+        ("mutate", "d.n = 99"),
+        ("replace", "d.n++; return d"),
+        ("inspect", "if (d.n !== 2) throw 'stale input'; return d"),
+    ] {
+        let source = format!("definePlugin({{gatewayBefore:{{READY(d){{{handler}}}}}}})");
+        let worker = Worker::start(Path::new(WORKER), &source, &json!({}), TIMEOUT).unwrap();
+        loader.attach(name, worker).unwrap();
+    }
+    let input = json!({"n":1, "text":"a\nb"});
+    assert_eq!(
+        loader.before("READY", &input, TIMEOUT, |name, e| panic!("{name}: {e}")),
+        Verdict::Replace(json!({"n":2, "text":"a\nb"}))
+    );
+    assert_eq!(input["n"], 1);
+}

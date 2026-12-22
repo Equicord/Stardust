@@ -1,6 +1,7 @@
 use super::Error;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
@@ -37,6 +38,37 @@ impl Write for Frame {
     }
 }
 
+pub struct EventFrame<'a> {
+    name: &'a str,
+    command: &'static str,
+    data: Cow<'a, Value>,
+    encoded: Option<Arc<Vec<u8>>>,
+}
+
+impl<'a> EventFrame<'a> {
+    pub fn new(name: &'a str, data: Cow<'a, Value>, before: bool) -> Self {
+        Self {
+            name,
+            command: if before { "before" } else { "after" },
+            data,
+            encoded: None,
+        }
+    }
+
+    pub fn replace(&mut self, data: Value) {
+        self.data = Cow::Owned(data);
+        self.encoded = None;
+    }
+
+    pub fn data(&self) -> &Value {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Value {
+        self.data.into_owned()
+    }
+}
+
 #[derive(Clone)]
 pub struct CancellationHandle {
     cancelled: Arc<AtomicBool>,
@@ -64,7 +96,7 @@ pub struct Worker {
     pub subscriptions_changed: bool,
     pub startup_result: Option<Value>,
     cancellation: CancellationHandle,
-    send: Option<SyncSender<Vec<u8>>>,
+    send: Option<SyncSender<Arc<Vec<u8>>>>,
     replies: Receiver<Value>,
     io: Option<std::thread::JoinHandle<()>>,
     reader: Option<std::thread::JoinHandle<()>>,
@@ -126,7 +158,7 @@ impl PendingWorker {
         let timeout = timeout.checked_sub(self.elapsed).ok_or(Error::Timeout)?;
         let start = Instant::now();
         let mut child = self.child.take().ok_or(Error::Closed)?;
-        let (send, requests) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (send, requests) = mpsc::sync_channel::<Arc<Vec<u8>>>(2);
         let reply = send.clone();
         let (out, replies) = mpsc::sync_channel(1);
         let out = Arc::new(out);
@@ -198,7 +230,8 @@ impl PendingWorker {
                                 break;
                             }
                             frame.0.push(b'\n');
-                            if cancelled.load(Ordering::Acquire) || reply.try_send(frame.0).is_err()
+                            if cancelled.load(Ordering::Acquire)
+                                || reply.try_send(Arc::new(frame.0)).is_err()
                             {
                                 break;
                             }
@@ -266,12 +299,7 @@ impl Worker {
         args: Option<(&str, Payload<'_>)>,
         timeout: Duration,
     ) -> Result<Option<Value>, Error> {
-        let send = self.send.as_ref().ok_or(Error::Closed)?;
-        if self.cancellation.cancelled.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        let start = Instant::now();
-        let result = (|| {
+        self.exchange(timeout, || {
             let mut frame = Frame::default();
             match args {
                 Some((name, Payload::Value(value))) => {
@@ -292,6 +320,48 @@ impl Worker {
             .map_err(|_| Error::HeapLimit)?;
             let mut data = frame.0;
             data.push(b'\n');
+            Ok(Arc::new(data))
+        })
+    }
+
+    pub fn dispatch(
+        &mut self,
+        event: &mut EventFrame<'_>,
+        timeout: Duration,
+    ) -> Result<Option<Value>, Error> {
+        self.exchange(timeout, || {
+            if let Some(data) = &event.encoded {
+                return Ok(Arc::clone(data));
+            }
+            let mut frame = Frame::default();
+            serde_json::to_writer(&mut frame, &(event.command, event.name, event.data()))
+                .map_err(|_| Error::HeapLimit)?;
+            frame.0.push(b'\n');
+            let data = Arc::new(frame.0);
+            event.encoded = Some(Arc::clone(&data));
+            Ok(data)
+        })
+        .map(|result| {
+            if event.command == "before" {
+                result
+            } else {
+                None
+            }
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        timeout: Duration,
+        encode: impl FnOnce() -> Result<Arc<Vec<u8>>, Error>,
+    ) -> Result<Option<Value>, Error> {
+        let send = self.send.as_ref().ok_or(Error::Closed)?;
+        if self.cancellation.cancelled.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let start = Instant::now();
+        let result = (|| {
+            let data = encode()?;
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(Error::Timeout);
