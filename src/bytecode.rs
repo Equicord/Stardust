@@ -11,6 +11,7 @@ pub(crate) struct Bytecode {
 pub(crate) struct Function {
     pub vars: Vec<String>,
     pub arrow: bool,
+    pub bind_this: bool,
     pub is_async: bool,
     pub rest: Option<String>,
     pub params: Vec<String>,

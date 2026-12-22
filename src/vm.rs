@@ -1061,7 +1061,7 @@ impl Sandbox {
         let (program, function, parent) = (program.clone(), *index, *parent);
         let f = &program.0.functions[function];
         let scope = self.heap.alloc(Kind::Scope(Some(parent)))?;
-        if !f.arrow {
+        if f.bind_this {
             self.heap.put(scope, "this", receiver, false)?;
         }
         for (i, name) in f.params.iter().enumerate() {

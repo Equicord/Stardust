@@ -40,6 +40,28 @@ fn loop_closures_capture_their_own_iteration() {
 }
 
 #[test]
+fn nested_arrows_capture_the_nearest_receiver() {
+    assert_eq!(
+        eval("const a={n:42,read(){return ()=>()=>this.n}}; const b={n:0,f:a.read()}; b.f()()"),
+        Value::Number(42.0)
+    );
+    assert_eq!(
+        eval("class A { n=42; read(f=()=>this.n){return f()} } new A().read()"),
+        Value::Number(42.0)
+    );
+}
+
+#[test]
+fn nested_blocks_keep_declarations_local_across_continue() {
+    assert_eq!(
+        eval(
+            "let x=2; let n=0; for(let i=0;i<3;i++){{if(i===1){continue}} {function x(){return 20} n+=x()}} n+x"
+        ),
+        Value::Number(42.0)
+    );
+}
+
+#[test]
 fn duplicate_lexical_declarations_fail_before_execution() {
     for code in [
         "let n; let n;",

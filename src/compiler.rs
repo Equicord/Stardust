@@ -28,6 +28,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
         vars: vec![],
         params: vec![],
         arrow: false,
+        bind_this: false,
         rest: None,
         is_async: false,
         code: vec![],
@@ -84,6 +85,7 @@ struct Compiler {
     objects: Vec<Box<[usize]>>,
     vars: BTreeSet<String>,
     var_binding: bool,
+    uses_this: bool,
     functions: Vec<Function>,
     code: Vec<Op>,
     depth: usize,
@@ -391,6 +393,15 @@ impl Compiler {
                     .push(Op::Declare(self.strings.intern(id.name.as_str()), true));
             }
             S::EmptyStatement(_) => {}
+            S::BlockStatement(s)
+                if !s.body.iter().any(|stmt| match stmt {
+                    S::VariableDeclaration(d) => d.kind.is_lexical(),
+                    S::ClassDeclaration(_) | S::FunctionDeclaration(_) => true,
+                    _ => false,
+                }) =>
+            {
+                self.statements(&s.body)?
+            }
             S::BlockStatement(s) => {
                 self.code.push(Op::Enter);
                 if let Some(l) = self.loops.last_mut() {
@@ -779,6 +790,7 @@ impl Compiler {
         self.depth += 1;
         let outer = std::mem::take(&mut self.code);
         let vars = std::mem::take(&mut self.vars);
+        let outer_this = std::mem::replace(&mut self.uses_this, class.is_some());
         let var_binding = std::mem::take(&mut self.var_binding);
         let loops = std::mem::take(&mut self.loops);
         let catches = std::mem::take(&mut self.catches);
@@ -875,6 +887,8 @@ impl Compiler {
         self.catches = catches;
         self.cleanups = cleanups;
         self.var_binding = var_binding;
+        let bind_this = !arrow && self.uses_this;
+        self.uses_this = outer_this || (arrow && self.uses_this);
         let code = std::mem::replace(&mut self.code, outer);
         self.code.push(Op::Closure(self.functions.len()));
         self.functions.push(Function {
@@ -883,6 +897,7 @@ impl Compiler {
                 .collect(),
             params,
             arrow,
+            bind_this,
             is_async,
             rest,
             code,
@@ -1019,7 +1034,10 @@ impl Compiler {
                 ),
             ),
             E::Identifier(id) => Op::Load(self.strings.intern(id.name.as_str())),
-            E::ThisExpression(_) => Op::Load(self.strings.intern("this")),
+            E::ThisExpression(_) => {
+                self.uses_this = true;
+                Op::Load(self.strings.intern("this"))
+            }
             E::UnaryExpression(v) => {
                 if v.operator == U::Typeof
                     && let E::Identifier(id) = &v.argument
