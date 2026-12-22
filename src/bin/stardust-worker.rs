@@ -3,7 +3,10 @@ use stardust::{Error, Limits, Plugin, Program, Sandbox, worker::MAX_FRAME};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[cfg(windows)]
 mod limits;
@@ -34,33 +37,35 @@ fn publish_settings(plugin: &Plugin, previous: &mut Option<Value>) -> io::Result
     Ok(())
 }
 
+fn read_frame() -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_FRAME as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    (line.last() == Some(&b'\n') && line.len() <= MAX_FRAME).then_some(line)
+}
+
+#[derive(Default)]
+struct Requests(RefCell<Option<mpsc::Receiver<Vec<u8>>>>);
+
+impl Requests {
+    fn recv(&self) -> Option<Vec<u8>> {
+        match self.0.borrow().as_ref() {
+            Some(rx) => rx.recv().ok(),
+            None => read_frame(),
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     #[cfg(windows)]
     limits::install()?;
-    let (tx, requests) = mpsc::sync_channel(0);
-    std::thread::Builder::new()
-        .name("stardust-input".into())
-        .spawn(move || {
-            let mut input = io::stdin().lock();
-            loop {
-                let mut line = Vec::new();
-                if input
-                    .by_ref()
-                    .take(MAX_FRAME as u64 + 1)
-                    .read_until(b'\n', &mut line)
-                    .is_err()
-                    || line.last() != Some(&b'\n')
-                    || line.len() > MAX_FRAME
-                    || tx.send(line).is_err()
-                {
-                    return;
-                }
-            }
-        })?;
-    let requests = Rc::new(requests);
+    let requests = Rc::new(Requests::default());
     let pending = Rc::new(Cell::new(None));
     let mut plugin: Option<Plugin> = None;
-    let mut subscriptions = Value::Null;
+    let mut subscriptions = None;
     let mut previous = None;
     loop {
         if let Some(p) = plugin.as_mut()
@@ -75,13 +80,29 @@ fn main() -> io::Result<()> {
         } else if let Some(p) = plugin.as_mut()
             && let Some(due) = p.next_timer()
         {
-            match requests.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            let mut input = requests.0.borrow_mut();
+            let rx = if let Some(rx) = input.as_ref() {
+                rx
+            } else {
+                let (tx, rx) = mpsc::sync_channel(0);
+                std::thread::Builder::new()
+                    .name("stardust-input".into())
+                    .spawn(move || {
+                        while let Some(line) = read_frame() {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                input.insert(rx)
+            };
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => continue,
             }
         } else {
-            let Ok(line) = requests.recv() else {
+            let Some(line) = requests.recv() else {
                 return Ok(());
             };
             line
@@ -128,7 +149,7 @@ fn main() -> io::Result<()> {
                                     .map_err(|_| Error::Closed)?;
                             }
                             loop {
-                                let line = requests.recv().map_err(|_| Error::Closed)?;
+                                let line = requests.recv().ok_or(Error::Closed)?;
                                 let reply: Vec<Value> =
                                     serde_json::from_slice(&line).map_err(|_| Error::Closed)?;
                                 match reply.as_slice() {
@@ -236,10 +257,13 @@ fn main() -> io::Result<()> {
             Err(e) => reply["error"] = Value::String(e.to_string()),
         }
         if !done && let Some(p) = &plugin {
-            let hooks = json!({"before":p.event_names("gatewayBefore").map_err(io::Error::other)?,"after":p.event_names("gateway").map_err(io::Error::other)?});
-            if hooks != subscriptions {
-                subscriptions = hooks;
-                reply["hooks"] = subscriptions.clone();
+            let hooks = (
+                p.event_names("gatewayBefore").map_err(io::Error::other)?,
+                p.event_names("gateway").map_err(io::Error::other)?,
+            );
+            if subscriptions.as_ref() != Some(&hooks) {
+                reply["hooks"] = json!({"before":hooks.0,"after":hooks.1});
+                subscriptions = Some(hooks);
             }
         }
         let mut output = io::BufWriter::new(io::stdout().lock());
