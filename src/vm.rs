@@ -750,7 +750,16 @@ struct Frame {
     base: usize,
 }
 
+#[derive(Default)]
+struct Scratch {
+    stack: Vec<Value>,
+    handlers: Vec<Handler>,
+    callers: Vec<Frame>,
+    args: Vec<Value>,
+}
+
 pub struct Sandbox {
+    scratch: Scratch,
     pub(crate) limits: Limits,
     heap: Heap,
     plugin: Option<usize>,
@@ -942,6 +951,7 @@ impl Sandbox {
             prelude: None,
             registration_instructions: limits.instructions,
             wildcards: Vec::new(),
+            scratch: Scratch::default(),
             closed: false,
         }
     }
@@ -1342,8 +1352,8 @@ impl Sandbox {
         let mut queue = Queue::default();
         let first = Job {
             frame,
-            stack: Vec::new(),
-            handlers: Vec::new(),
+            stack: std::mem::take(&mut self.scratch.stack),
+            handlers: std::mem::take(&mut self.scratch.handlers),
             awaited: Value::Undefined,
         };
         let result = self.run_job(first, &mut queue, fuel, end)?;
@@ -1424,8 +1434,8 @@ impl Sandbox {
             mut handlers,
             awaited,
         } = job;
-        let mut callers: Vec<Frame> = Vec::new();
-        let mut args = Vec::new();
+        let mut callers = std::mem::take(&mut self.scratch.callers);
+        let mut args = std::mem::take(&mut self.scratch.args);
         let mut rejection = None;
         if frame.pc != 0 {
             let value = if let Value::Ref(id) = awaited
@@ -2431,6 +2441,19 @@ impl Sandbox {
                 Err(Error::InstructionLimit)
             })();
             let Err(Error::Script(message)) = outcome else {
+                let cap = (self.limits.stack_bytes / 4).min(8192);
+                fn recycle<T>(slot: &mut Vec<T>, mut buffer: Vec<T>, cap: usize) {
+                    if buffer.capacity() > slot.capacity()
+                        && buffer.capacity() <= cap / size_of::<T>()
+                    {
+                        buffer.clear();
+                        *slot = buffer;
+                    }
+                }
+                recycle(&mut self.scratch.stack, stack, cap);
+                recycle(&mut self.scratch.handlers, handlers, cap);
+                recycle(&mut self.scratch.callers, callers, cap);
+                recycle(&mut self.scratch.args, args, cap);
                 return outcome;
             };
             while handlers.last().is_none_or(|h| h.0 < callers.len()) {

@@ -15,7 +15,7 @@ pub enum Verdict {
 }
 
 enum Backend {
-    Local(Plugin),
+    Local(Box<Plugin>),
     Worker(Worker),
 }
 
@@ -30,7 +30,8 @@ impl Loader {
             return Err(Error::Host(format!("{name} is already running")));
         }
         plugin.call_optional("start", &[])?;
-        self.running.insert(name.to_owned(), Backend::Local(plugin));
+        self.running
+            .insert(name.to_owned(), Backend::Local(Box::new(plugin)));
         Ok(())
     }
 
