@@ -2,6 +2,7 @@ use super::{Error, Heap, Kind, Value, payload};
 use std::ops::Range;
 
 pub(super) const METHODS: &[&str] = &[
+    "localeCompare",
     "toLowerCase",
     "toUpperCase",
     "trim",
@@ -80,6 +81,12 @@ impl Heap {
             "trim" => s.trim_matches(whitespace).to_owned(),
             "trimStart" => s.trim_start_matches(whitespace).to_owned(),
             "trimEnd" => s.trim_end_matches(whitespace).to_owned(),
+            "localeCompare" => {
+                if args.iter().skip(1).any(|v| !matches!(v, Value::Undefined)) {
+                    return Err(Error::Unsupported("locale-specific collation".into()));
+                }
+                return Ok(Value::Number(s.cmp(&arg(0).text()?) as i8 as f64));
+            }
             "toLowerCase" => s.to_lowercase(),
             "toUpperCase" => s.to_uppercase(),
             "charCodeAt" | "charAt" | "at" => {

@@ -6,6 +6,18 @@ fn check(source: &str) {
 }
 
 #[test]
+fn compare_theme_names() {
+    check(
+        r#""nord".localeCompare("dracula") > 0 && "a".localeCompare("b") < 0 && "a".localeCompare("a") === 0"#,
+    );
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert!(matches!(
+        vm.eval("'a'.localeCompare('b', 'de')"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
 fn utf16_positions() {
     check(
         r#"
