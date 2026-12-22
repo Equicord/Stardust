@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -37,19 +37,43 @@ impl Write for Frame {
     }
 }
 
+#[derive(Clone)]
+pub struct CancellationHandle {
+    cancelled: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    wake: Weak<SyncSender<Value>>,
+}
+
+impl CancellationHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.upgrade() {
+            let _ = wake.try_send(Value::Null);
+        }
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub struct Worker {
     pub before_events: Vec<String>,
     pub after_events: Vec<String>,
     pub subscriptions_changed: bool,
-    child: Child,
+    cancellation: CancellationHandle,
     send: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Value>,
     io: Option<std::thread::JoinHandle<()>>,
     reader: Option<std::thread::JoinHandle<()>>,
-    cancelled: Arc<AtomicBool>,
 }
 
 impl Worker {
+    pub fn cancellation_handle(&self) -> CancellationHandle {
+        self.cancellation.clone()
+    }
+
     pub fn start(
         executable: &Path,
         source: &str,
@@ -96,6 +120,7 @@ impl Worker {
         let (send, requests) = mpsc::sync_channel::<Vec<u8>>(2);
         let reply = send.clone();
         let (out, replies) = mpsc::sync_channel(1);
+        let out = Arc::new(out);
         let mut input = child.stdin.take().expect("piped stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -103,12 +128,15 @@ impl Worker {
             before_events: Vec::new(),
             after_events: Vec::new(),
             subscriptions_changed: false,
-            child,
+            cancellation: CancellationHandle {
+                cancelled: cancelled.clone(),
+                child: Arc::new(Mutex::new(Some(child))),
+                wake: Arc::downgrade(&out),
+            },
             send: Some(send),
             replies,
             io: None,
             reader: None,
-            cancelled: cancelled.clone(),
         };
         worker.io = Some(
             std::thread::Builder::new()
@@ -192,6 +220,9 @@ impl Worker {
         timeout: Duration,
     ) -> Result<Option<Value>, Error> {
         let send = self.send.as_ref().ok_or(Error::Closed)?;
+        if self.cancellation.cancelled.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         let start = Instant::now();
         let result = (|| {
             let mut frame = Frame::default();
@@ -223,6 +254,9 @@ impl Worker {
                 mpsc::RecvTimeoutError::Timeout => Error::Timeout,
                 mpsc::RecvTimeoutError::Disconnected => Error::Closed,
             })?;
+            if self.cancellation.cancelled.load(Ordering::Acquire) {
+                return Err(Error::Closed);
+            }
             if start.elapsed() >= timeout {
                 return Err(Error::Timeout);
             }
@@ -304,10 +338,8 @@ impl Worker {
     }
 
     fn terminate(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
         if self.send.take().is_some() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.cancellation.cancel();
         }
     }
 }
