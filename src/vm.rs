@@ -73,6 +73,7 @@ struct Heap {
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     tenured: Vec<bool>,
+    young: Vec<usize>,
     tenured_bytes: usize,
     remaining: usize,
     bind: usize,
@@ -176,12 +177,17 @@ impl Heap {
             kind,
             fields: IndexMap::new(),
         });
-        if let Some(index) = self.free.pop() {
+        let index = if let Some(index) = self.free.pop() {
             self.nodes[index] = node;
-            return Ok(index);
+            index
+        } else {
+            self.nodes.push(node);
+            self.nodes.len() - 1
+        };
+        if !self.tenured.is_empty() {
+            self.young.push(index);
         }
-        self.nodes.push(node);
-        Ok(self.nodes.len() - 1)
+        Ok(index)
     }
 
     fn node(&self, id: usize) -> Result<&Node, Error> {
@@ -531,17 +537,26 @@ impl Heap {
         result: &Value,
         limit: usize,
     ) -> Result<(), Error> {
-        let mut seen = std::mem::take(&mut self.tenured);
         let mut promote = self.timers.next().is_none()
             && !matches!(result, Value::Ref(id) if Some(*id) != plugin && *id != 0 && *id != self.bind);
-        if !promote || plugin.is_some_and(|id| seen.get(id) != Some(&true)) {
-            seen.clear();
+        if promote
+            && !self.tenured.is_empty()
+            && plugin.is_none_or(|id| self.tenured.get(id) == Some(&true))
+        {
+            for id in self.young.drain(..) {
+                if self.nodes[id].take().is_some() {
+                    self.free.push(id);
+                }
+            }
+            self.remaining = limit
+                .checked_sub(self.tenured_bytes)
+                .ok_or(Error::HeapLimit)?;
+            self.regexes.truncate(self.remaining / regexp::RESERVE);
+            return Ok(());
         }
-        let retained = if seen.is_empty() {
-            0
-        } else {
-            self.tenured_bytes
-        };
+        self.young.clear();
+        let mut seen = std::mem::take(&mut self.tenured);
+        seen.clear();
         seen.resize(self.nodes.len(), false);
         let mut todo = vec![0, self.bind];
         todo.extend(plugin);
@@ -551,7 +566,7 @@ impl Heap {
         let mut programs = std::collections::HashSet::new();
         let mut last_program = None;
         let mut weak = std::collections::HashMap::<usize, Vec<usize>>::new();
-        let mut used = retained + self.timers.trace(&mut todo);
+        let mut used = self.timers.trace(&mut todo);
         while let Some(id) = todo.pop() {
             let node = self.node(id)?;
             if std::mem::replace(&mut seen[id], true) {

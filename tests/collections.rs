@@ -96,3 +96,13 @@ fn old_objects_retain_new_references_across_collections() {
     }
     assert_eq!(vm.eval("read()").unwrap(), Value::Number(42.));
 }
+
+#[test]
+fn repeated_spread_calls_release_each_temporary_once() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.eval("function sum(x,y){return x.n+y.n} function f(n){let a={n};let b={n:42-n};sum(...[a,b]);return sum(...[b,a])} 0").unwrap();
+    let program = stardust::Program::compile("f(17)").unwrap();
+    for _ in 0..100 {
+        assert_eq!(vm.execute(&program).unwrap(), Value::Number(42.));
+    }
+}
