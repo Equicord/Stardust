@@ -67,6 +67,7 @@ fn main() -> io::Result<()> {
     let mut plugin: Option<Plugin> = None;
     let mut subscriptions = None;
     let mut previous = None;
+    let mut output = io::BufWriter::new(io::stdout());
     loop {
         if let Some(p) = plugin.as_mut()
             && p.next_timer().is_some_and(|due| due <= Instant::now())
@@ -133,31 +134,30 @@ fn main() -> io::Result<()> {
                         sandbox = sandbox.with_prelude(&Program::compile(prelude)?);
                     }
                     for grant in grants {
-                        let method = grant.as_str().ok_or(Error::Closed)?.to_owned();
+                        let method = grant.as_str().ok_or(Error::Closed)?;
+                        let prefix = format!(r#"{{"call":{grant},"args":"#);
                         let requests = requests.clone();
                         let pending = pending.clone();
-                        sandbox.register_json(&method.clone(), move |args| {
+                        sandbox.register_json(method, move |args| {
                             {
-                                let mut out = io::stdout().lock();
-                                serde_json::to_writer(
-                                    &mut out,
-                                    &json!({"call":method,"args":args}),
-                                )
-                                .map_err(|_| Error::Closed)?;
-                                writeln!(out)
+                                let mut out = io::BufWriter::new(io::stdout().lock());
+                                out.write_all(prefix.as_bytes())
+                                    .map_err(|_| Error::Closed)?;
+                                serde_json::to_writer(&mut out, args).map_err(|_| Error::Closed)?;
+                                writeln!(out, "}}")
                                     .and_then(|_| out.flush())
                                     .map_err(|_| Error::Closed)?;
                             }
                             loop {
                                 let line = requests.recv().ok_or(Error::Closed)?;
-                                let reply: Vec<Value> =
+                                let mut reply: Vec<Value> =
                                     serde_json::from_slice(&line).map_err(|_| Error::Closed)?;
-                                match reply.as_slice() {
+                                match reply.as_mut_slice() {
                                     [Value::String(tag), Value::Bool(ok), value]
                                         if tag == "reply" =>
                                     {
                                         return if *ok {
-                                            Ok(value.clone())
+                                            Ok(value.take())
                                         } else {
                                             Err(Error::Host(
                                                 value
@@ -266,7 +266,6 @@ fn main() -> io::Result<()> {
                 subscriptions = Some(hooks);
             }
         }
-        let mut output = io::BufWriter::new(io::stdout().lock());
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;

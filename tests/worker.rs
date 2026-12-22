@@ -92,6 +92,27 @@ fn startup_errors_propagate() {
 }
 
 #[test]
+fn startup_host_calls_preserve_escaped_names_and_nested_data() {
+    let mut pending = stardust::worker::PendingWorker::spawn(Path::new(WORKER)).unwrap();
+    let data = json!({"text":"line\n\"two\"", "values":[1, null, {"flag":true}]});
+    pending.initial_before = Some(("READY".into(), data.clone()));
+    let worker = pending
+        .start_with_host(
+            r#"definePlugin({gatewayBefore:{READY(d){return host['echo"\n'](d)}}})"#,
+            &json!({}),
+            TIMEOUT,
+            "",
+            &["host.echo\"\n"],
+            |method, args| {
+                assert_eq!(method, "host.echo\"\n");
+                Ok(args[0].clone())
+            },
+        )
+        .unwrap();
+    assert_eq!(worker.startup_result, Some(data));
+}
+
+#[test]
 fn worker_calls_only_granted_methods_and_delivers_idle_timers() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let mut worker = Worker::start_with_host(
