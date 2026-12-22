@@ -1544,7 +1544,10 @@ impl Sandbox {
                             value
                         }
                         Op::Get | Op::PrepareMethod => {
-                            let key = pop(&mut stack)?.text()?;
+                            let key = match pop(&mut stack)? {
+                                Value::String(key) => key,
+                                other => other.text()?,
+                            };
                             let receiver = pop(&mut stack)?;
                             if key == "prototype"
                                 && let Value::Ref(id) = receiver
