@@ -5,6 +5,14 @@ fn eval(code: &str) -> Value {
 }
 
 #[test]
+fn lookup_keeps_shadowing_as_a_scope_grows() {
+    assert_eq!(
+        eval("let x=1, y=2; { let x=3, a=0, b=0, c=0; y+=x; let d=0; x+=y; y+=x; } x+y"),
+        Value::Number(14.0)
+    );
+}
+
+#[test]
 fn var_uses_function_scope_and_hoists_without_overwriting() {
     assert_eq!(eval("var a=1; { var a=2; } var a; a"), Value::Number(2.0));
     assert_eq!(

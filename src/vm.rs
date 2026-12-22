@@ -216,7 +216,13 @@ impl Heap {
     fn lookup(&self, mut id: usize, key: &str) -> Result<Option<(usize, &Value)>, Error> {
         loop {
             let node = self.node(id)?;
-            if let Some((value, _)) = node.fields.get(key) {
+            if node.fields.len() <= 4 {
+                for (name, (value, _)) in &node.fields {
+                    if name == key {
+                        return Ok(Some((id, value)));
+                    }
+                }
+            } else if let Some((value, _)) = node.fields.get(key) {
                 return Ok(Some((id, value)));
             }
             let Kind::Scope(Some(parent)) = node.kind else {
