@@ -5,6 +5,30 @@ fn eval(source: &str) -> Result<Value, Error> {
 }
 
 #[test]
+fn short_circuit_paths_retain_instruction_costs() {
+    for (source, cost) in [
+        ("true || 7", 4),
+        ("false && 7", 4),
+        ("null ?? 7", 6),
+        ("null?.x", 7),
+    ] {
+        for instructions in [cost - 1, cost] {
+            let mut vm = Sandbox::new(stardust::Limits {
+                instructions,
+                ..Default::default()
+            })
+            .unwrap();
+            let result = vm.eval(source);
+            if instructions == cost {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::InstructionLimit)), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
 fn short_circuits_keys_arguments_and_remaining_chain() {
     for expression in [
         "null?.[n++].missing(n++)",

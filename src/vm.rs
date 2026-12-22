@@ -1246,11 +1246,10 @@ impl Sandbox {
                     if Instant::now() >= end {
                         return Err(Error::Timeout);
                     }
-                    if handlers.len() * size_of::<[usize; 4]>()
+                    let stack_bytes = handlers.len() * size_of::<[usize; 4]>()
                         + (callers.len() + 1) * size_of::<Frame>()
-                        + stack.len() * size_of::<Value>()
-                        > self.limits.stack_bytes
-                    {
+                        + stack.len() * size_of::<Value>();
+                    if stack_bytes > self.limits.stack_bytes {
                         return Err(Error::StackLimit);
                     }
                     let program = frame.program.clone();
@@ -1477,15 +1476,33 @@ impl Sandbox {
                             frame.pc = *pc;
                             continue;
                         }
-                        Op::JumpFalse(pc) | Op::JumpTrue(pc) | Op::JumpNotNullish(pc) => {
+                        Op::JumpFalse(pc) | Op::JumpTrue(pc) => {
                             let v = pop(&mut stack)?;
-                            let jump = match op {
-                                Op::JumpFalse(_) => !v.truthy(),
-                                Op::JumpTrue(_) => v.truthy(),
-                                _ => !matches!(v, Value::Null | Value::Undefined),
+                            if v.truthy() == matches!(op, Op::JumpTrue(_)) {
+                                frame.pc = *pc;
+                            }
+                            continue;
+                        }
+                        Op::ShortCircuit(operator, pc) => {
+                            use oxc_syntax::operator::LogicalOperator;
+                            let v = stack.last().ok_or(Error::InvalidBytecode)?;
+                            self.heap.charge(payload(v))?;
+                            fuel.next().ok_or(Error::InstructionLimit)?;
+                            if stack_bytes + size_of::<Value>() > self.limits.stack_bytes {
+                                return Err(Error::StackLimit);
+                            }
+                            let jump = match operator {
+                                LogicalOperator::And => !v.truthy(),
+                                LogicalOperator::Or => v.truthy(),
+                                LogicalOperator::Coalesce => {
+                                    !matches!(v, Value::Null | Value::Undefined)
+                                }
                             };
                             if jump {
                                 frame.pc = *pc;
+                            } else {
+                                fuel.next().ok_or(Error::InstructionLimit)?;
+                                stack.pop();
                             }
                             continue;
                         }

@@ -1,4 +1,4 @@
-use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
+use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 #[derive(Debug)]
 pub(crate) struct Bytecode {
@@ -61,7 +61,7 @@ pub(crate) enum Op {
     Jump(usize),
     JumpFalse(usize),
     JumpTrue(usize),
-    JumpNotNullish(usize),
+    ShortCircuit(LogicalOperator, usize),
     Closure(usize),
     Class(bool),
     Construct(bool),

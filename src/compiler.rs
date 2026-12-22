@@ -133,19 +133,13 @@ impl Compiler {
             | Op::Jump(x)
             | Op::JumpFalse(x)
             | Op::JumpTrue(x)
-            | Op::JumpNotNullish(x) => *x = end,
+            | Op::ShortCircuit(_, x) => *x = end,
             _ => unreachable!(),
         }
     }
 
     fn logical_rhs(&mut self, op: L, rhs: &E<'_>) -> Result<usize> {
-        self.code.push(Op::Dup(0));
-        let skip = self.jump(match op {
-            L::And => Op::JumpFalse(0),
-            L::Or => Op::JumpTrue(0),
-            L::Coalesce => Op::JumpNotNullish(0),
-        });
-        self.code.push(Op::Pop);
+        let skip = self.jump(Op::ShortCircuit(op, 0));
         self.expr(rhs)?;
         Ok(skip)
     }
@@ -946,9 +940,7 @@ impl Compiler {
     }
 
     fn optional_guard(&mut self, exits: &mut Vec<usize>, method: bool) {
-        self.code.push(Op::Dup(0));
-        let read = self.jump(Op::JumpNotNullish(0));
-        self.code.push(Op::Pop);
+        let read = self.jump(Op::ShortCircuit(L::Coalesce, 0));
         if method {
             self.code.push(Op::Pop);
         }
