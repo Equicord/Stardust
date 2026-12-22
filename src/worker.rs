@@ -14,6 +14,12 @@ use std::{
 
 pub const MAX_FRAME: usize = 8 << 20;
 
+enum Payload<'a> {
+    Value(&'a Value),
+    Args(&'a [Value]),
+    Bytes(&'a [u8]),
+}
+
 #[derive(Default)]
 struct Frame(Vec<u8>);
 
@@ -167,7 +173,10 @@ impl Worker {
         );
         worker.request(
             "load",
-            Some((source, &serde_json::json!([settings, grants, prelude]))),
+            Some((
+                source,
+                Payload::Value(&serde_json::json!([settings, grants, prelude])),
+            )),
             timeout.saturating_sub(start.elapsed()),
         )?;
         if !worker.subscriptions_changed {
@@ -179,7 +188,7 @@ impl Worker {
     fn request(
         &mut self,
         command: &str,
-        args: Option<(&str, &Value)>,
+        args: Option<(&str, Payload<'_>)>,
         timeout: Duration,
     ) -> Result<Option<Value>, Error> {
         let send = self.send.as_ref().ok_or(Error::Closed)?;
@@ -187,7 +196,19 @@ impl Worker {
         let result = (|| {
             let mut frame = Frame::default();
             match args {
-                Some((name, value)) => serde_json::to_writer(&mut frame, &(command, name, value)),
+                Some((name, Payload::Value(value))) => {
+                    serde_json::to_writer(&mut frame, &(command, name, value))
+                }
+                Some((name, Payload::Args(args))) => {
+                    serde_json::to_writer(&mut frame, &(command, name, args))
+                }
+                Some((name, Payload::Bytes(bytes))) => {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    if bytes.len() > MAX_FRAME / 4 * 3 {
+                        return Err(Error::HeapLimit);
+                    }
+                    serde_json::to_writer(&mut frame, &(command, name, STANDARD.encode(bytes)))
+                }
                 None => serde_json::to_writer(&mut frame, &[command]),
             }
             .map_err(|_| Error::HeapLimit)?;
@@ -209,6 +230,9 @@ impl Worker {
                 return Err(Error::Closed);
             };
             if let Some(Value::String(reason)) = result.remove("error") {
+                if result.get("timeout") == Some(&Value::Bool(true)) {
+                    return Err(Error::Timeout);
+                }
                 return Err(Error::Script(reason));
             }
             self.subscriptions_changed = false;
@@ -237,17 +261,41 @@ impl Worker {
         result
     }
 
+    pub fn call(
+        &mut self,
+        method: &str,
+        args: &[Value],
+        timeout: Duration,
+    ) -> Result<Value, Error> {
+        self.request("call", Some((method, Payload::Args(args))), timeout)?
+            .ok_or(Error::Closed)
+    }
+
+    pub fn call_bytes(
+        &mut self,
+        method: &str,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let value = self.request("callBytes", Some((method, Payload::Bytes(input))), timeout)?;
+        let Some(Value::String(encoded)) = value else {
+            return Err(Error::Closed);
+        };
+        STANDARD.decode(encoded).map_err(|_| Error::Closed)
+    }
+
     pub fn before(
         &mut self,
         event: &str,
         data: &Value,
         timeout: Duration,
     ) -> Result<Option<Value>, Error> {
-        self.request("before", Some((event, data)), timeout)
+        self.request("before", Some((event, Payload::Value(data))), timeout)
     }
 
     pub fn after(&mut self, event: &str, data: &Value, timeout: Duration) -> Result<(), Error> {
-        self.request("after", Some((event, data)), timeout)?;
+        self.request("after", Some((event, Payload::Value(data))), timeout)?;
         Ok(())
     }
 

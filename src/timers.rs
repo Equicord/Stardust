@@ -22,6 +22,26 @@ pub(super) struct Timers {
 }
 
 impl Timers {
+    pub(super) fn next(&self) -> Option<(Instant, u32)> {
+        self.entries
+            .iter()
+            .map(|(&id, timer)| (timer.due, id))
+            .min()
+    }
+
+    pub(super) fn take(&mut self, id: u32, now: Instant) -> Result<Option<[Value; 2]>, Error> {
+        let Some(timer) = self.entries.get_mut(&id) else {
+            return Ok(None);
+        };
+        let args = [Value::Ref(timer.callback), Value::Ref(timer.args)];
+        if let Some(period) = timer.period {
+            timer.due = now.checked_add(period).ok_or(Error::InvalidLimits)?;
+        } else {
+            self.entries.remove(&id);
+        }
+        Ok(Some(args))
+    }
+
     pub(super) fn trace(&self, roots: &mut Vec<usize>) -> usize {
         for timer in self.entries.values() {
             roots.extend([timer.callback, timer.args]);
@@ -95,7 +115,7 @@ impl Sandbox {
         if self.closed {
             return None;
         }
-        self.heap.timers.entries.values().map(|t| t.due).min()
+        self.heap.timers.next().map(|(due, _)| due)
     }
 
     pub fn poll_timers(&mut self, now: Instant, timeout: Duration) -> Result<usize, Error> {
@@ -125,21 +145,19 @@ impl Sandbox {
             if start.elapsed() >= timeout {
                 return Err(Error::Timeout);
             }
-            let Some(timer) = self.heap.timers.entries.get_mut(&id) else {
+            let Some(args) = self.heap.timers.take(id, now)? else {
                 continue;
             };
-            let args = [Value::Ref(timer.callback), Value::Ref(timer.args)];
-            if let Some(period) = timer.period {
-                timer.due = now.checked_add(period).ok_or(Error::InvalidLimits)?;
-            } else {
-                self.heap.timers.entries.remove(&id);
-            }
             self.closed = true;
             let frame = self.frame(run, Value::Undefined, &args, 0)?;
             self.closed = false;
             self.heap.timers.now = Some(now);
-            let result =
-                self.run_with_fuel(frame, timeout.saturating_sub(start.elapsed()), &mut fuel);
+            let result = self.run_with_fuel(
+                frame,
+                timeout.saturating_sub(start.elapsed()),
+                &mut fuel,
+                false,
+            );
             self.heap.timers.now = None;
             result?;
             count += 1;

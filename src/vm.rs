@@ -586,6 +586,46 @@ pub struct Sandbox {
     closed: bool,
 }
 
+impl super::Plugin {
+    pub fn call_json(&mut self, method: &str, args: &[Json]) -> Result<Json, Error> {
+        let vm = &mut self.sandbox;
+        if vm.closed {
+            return Err(Error::Closed);
+        }
+        if args.len() > vm.limits.stack_bytes / size_of::<Value>() {
+            return Err(Error::StackLimit);
+        }
+        let start = Instant::now();
+        vm.closed = true;
+        let args = args
+            .iter()
+            .map(|arg| vm.heap.import(arg, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = vm.invoke(self.receiver.clone(), method, &args, start)?;
+        let mut budget = vm.heap.remaining;
+        vm.heap.export(&value, 0, &mut budget)
+    }
+
+    pub fn call_bytes(&mut self, method: &str, input: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let vm = &mut self.sandbox;
+        if vm.closed {
+            return Err(Error::Closed);
+        }
+        let start = Instant::now();
+        vm.closed = true;
+        let bytes = vm.heap.bytes(input)?;
+        let value = vm.invoke(self.receiver.clone(), method, &[bytes], start)?;
+        let Value::Ref(id) = value else {
+            return Err(Error::Script("expected binary result".into()));
+        };
+        let result = vm.heap.byte_slice(id)?;
+        if result.len() > vm.heap.remaining {
+            return Err(Error::HeapLimit);
+        }
+        Ok(result.to_vec())
+    }
+}
+
 impl Sandbox {
     pub fn new(limits: Limits) -> Result<Self, Error> {
         if limits.timeout.is_zero()
@@ -910,6 +950,26 @@ impl Sandbox {
         self.run(frame, timeout.min(self.limits.timeout)).map(Some)
     }
 
+    fn invoke(
+        &mut self,
+        receiver: Value,
+        method: &str,
+        args: &[Value],
+        start: Instant,
+    ) -> Result<Value, Error> {
+        let Value::Ref(id) = self.heap.property(&receiver, method)? else {
+            return Err(Error::Script(format!("missing method {method}")));
+        };
+        let frame = self.frame(id, receiver, args, 0)?;
+        self.closed = false;
+        self.run_with_fuel(
+            frame,
+            self.limits.timeout.saturating_sub(start.elapsed()),
+            &mut (0..self.limits.instructions),
+            true,
+        )
+    }
+
     fn frame(
         &mut self,
         id: usize,
@@ -966,7 +1026,7 @@ impl Sandbox {
     }
 
     fn run(&mut self, frame: Frame, timeout: Duration) -> Result<Value, Error> {
-        self.run_with_fuel(frame, timeout, &mut (0..self.limits.instructions))
+        self.run_with_fuel(frame, timeout, &mut (0..self.limits.instructions), false)
     }
 
     fn run_with_fuel(
@@ -974,6 +1034,7 @@ impl Sandbox {
         frame: Frame,
         timeout: Duration,
         fuel: &mut std::ops::Range<u64>,
+        await_timers: bool,
     ) -> Result<Value, Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -990,8 +1051,43 @@ impl Sandbox {
             awaited: Value::Undefined,
         };
         let result = self.run_job(first, &mut queue, fuel, end)?;
-        while let Some(job) = queue.ready.pop_front() {
-            self.run_job(job, &mut queue, fuel, end)?;
+        loop {
+            while let Some(job) = queue.ready.pop_front() {
+                self.run_job(job, &mut queue, fuel, end)?;
+            }
+            if !await_timers
+                || !queue.rejected.is_empty()
+                || !matches!(result, Value::Ref(id) if matches!(self.heap.node(id)?.kind, Kind::Pending(_)))
+            {
+                break;
+            }
+            let Some((due, id)) = self.heap.timers.next() else {
+                break;
+            };
+            if due >= end || Instant::now() >= end {
+                return Err(Error::Timeout);
+            }
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let Value::Ref(run) = self.heap.get(&Value::Ref(0), "fireTimer")? else {
+                return Err(Error::InvalidBytecode);
+            };
+            let args = self
+                .heap
+                .timers
+                .take(id, Instant::now())?
+                .ok_or(Error::InvalidBytecode)?;
+            let frame = self.frame(run, Value::Undefined, &args, 0)?;
+            self.run_job(
+                Job {
+                    frame,
+                    stack: Vec::new(),
+                    handlers: Vec::new(),
+                    awaited: Value::Undefined,
+                },
+                &mut queue,
+                fuel,
+                end,
+            )?;
         }
         let value = if let Value::Ref(id) = result {
             match &self.heap.node(id)?.kind {

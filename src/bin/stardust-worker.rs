@@ -132,6 +132,30 @@ fn main() -> io::Result<()> {
                     plugin = Some(loaded);
                     Ok(None)
                 }
+                (
+                    [
+                        Value::String(cmd),
+                        Value::String(method),
+                        Value::Array(args),
+                    ],
+                    Some(p),
+                ) if cmd == "call" => p.call_json(method, args).map(Some),
+                (
+                    [
+                        Value::String(cmd),
+                        Value::String(method),
+                        Value::String(data),
+                    ],
+                    Some(p),
+                ) if cmd == "callBytes" => {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    let input = STANDARD.decode(data).map_err(|_| Error::Closed)?;
+                    let bytes = p.call_bytes(method, input)?;
+                    if bytes.len() > MAX_FRAME / 4 * 3 {
+                        return Err(Error::HeapLimit);
+                    }
+                    Ok(Some(Value::String(STANDARD.encode(bytes))))
+                }
                 ([Value::String(cmd), Value::String(event), data], Some(p)) if cmd == "before" => {
                     p.before(event, data, Limits::default().timeout)
                 }
@@ -151,6 +175,9 @@ fn main() -> io::Result<()> {
         match result {
             Ok(Some(value)) => reply["value"] = value,
             Ok(None) => {}
+            Err(Error::Timeout) => {
+                reply = json!({"error":Error::Timeout.to_string(), "timeout": true})
+            }
             Err(e) => reply["error"] = Value::String(e.to_string()),
         }
         if !done && let Some(p) = &plugin {
