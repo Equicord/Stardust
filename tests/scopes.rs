@@ -120,3 +120,55 @@ fn duplicate_lexical_declarations_fail_before_execution() {
     }
     assert_eq!(eval("let x=1;{let x=2} x"), Value::Number(1.0));
 }
+
+#[test]
+fn lexical_slots_respect_mutability_and_nested_scopes() {
+    assert_eq!(
+        eval("function f(x){const k=x+1;let y=k*2;y+=x;return y}f(5)+f(6)"),
+        Value::Number(37.)
+    );
+    assert_eq!(
+        eval("function f(x){const k=x; k=3}let n=0;try{f(1)}catch(e){n=42}n"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function f(x){let y=x;{let y=0;y++}return y}f(42)"),
+        Value::Number(42.)
+    );
+}
+
+#[test]
+fn captured_slots_read_current_values_and_respect_shadowing() {
+    assert_eq!(
+        eval("function f(x){let y=1;const read=()=>x+y;x++;y=20;return read}f(21)()"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function f(x){const read=()=>{let x=42;return x};return read}f(1)()"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("function f(){const read=()=>x;let x=42;return read}f()()"),
+        Value::Number(42.)
+    );
+}
+
+#[test]
+fn lexical_slots_after_branches_and_defaults() {
+    assert_eq!(
+        eval(
+            "function f(n){if(n<0)return 0;while(n>2)n--;const x=n?20:1;let y=x+1;return y*2}f(-1)+f(5)"
+        ),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("let x=20;function f(y=x){const x=22;return y+x}f()"),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval(
+            "function f(n){const read=()=>x;if(n)return 0;const x=42;return read()}f(true)+f(false)"
+        ),
+        Value::Number(42.)
+    );
+}

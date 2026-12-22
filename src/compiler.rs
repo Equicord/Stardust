@@ -257,6 +257,15 @@ impl Compiler {
             } else {
                 self.code.push(Op::Undefined);
             }
+            if decl.kind.is_lexical()
+                && let ast::BindingPattern::BindingIdentifier(id) = &d.id
+            {
+                self.code.push(Op::Lexical(
+                    self.strings.intern(id.name.as_str()),
+                    !decl.kind.is_const(),
+                ));
+                continue;
+            }
             self.var_binding = decl.kind.is_var();
             self.binding(&d.id, !decl.kind.is_const())?;
             self.var_binding = false;
@@ -896,32 +905,66 @@ impl Compiler {
             .chain(params.iter().chain(&rest).chain(&vars).map(String::as_str))
         {
             let index = slots.len();
-            if *slots.entry(name).or_insert(index) != index {
+            if slots.entry(name).or_insert((index, name != "this")).0 != index {
                 stack_locals = false;
             }
         }
+        let mut direct = true;
         for op in &code {
             match op {
-                Op::Declare(name, _) => {
-                    slots.remove(self.strings.0[*name].as_ref());
+                Op::Lexical(name, _) if slots.contains_key(self.strings.0[*name].as_ref()) => {
+                    direct = false;
                     stack_locals = false;
                 }
-                Op::Closure(_) | Op::Enter | Op::Await => stack_locals = false,
+                Op::Declare(..) | Op::Enter => {
+                    direct = false;
+                    stack_locals = false;
+                }
+                Op::Closure(_) | Op::Await => stack_locals = false,
                 _ => {}
             }
         }
+        if !direct {
+            for op in &code {
+                if let Op::Declare(name, _) | Op::Lexical(name, _) = op {
+                    slots.remove(self.strings.0[*name].as_ref());
+                }
+            }
+        }
         for op in &mut code {
+            if direct && let Op::Lexical(name, mutable) = *op {
+                let index = slots.len();
+                slots.insert(self.strings.0[name].as_ref(), (index, mutable));
+            }
+            if direct && let Op::Closure(child) = *op {
+                let inner = &mut self.functions[child].code;
+                if !inner
+                    .iter()
+                    .any(|op| matches!(op, Op::Enter | Op::Declare(..) | Op::Lexical(..)))
+                {
+                    for read in inner {
+                        if let Op::Load(name) = *read
+                            && let Some(&(slot, _)) = slots.get(self.strings.0[name].as_ref())
+                        {
+                            *read = Op::LoadOuter(slot);
+                        }
+                    }
+                }
+            }
             let (Op::Load(name) | Op::TypeofName(name) | Op::Store(name)) = *op else {
                 continue;
             };
-            let Some(&slot) = slots.get(self.strings.0[name].as_ref()) else {
+            let Some(&(slot, mutable)) = slots.get(self.strings.0[name].as_ref()) else {
                 continue;
             };
             *op = match op {
                 Op::Load(_) => Op::LoadLocal(slot),
                 Op::TypeofName(_) => Op::TypeofLocal(slot),
-                Op::Store(_) if !bind_this || slot != 0 => Op::StoreLocal(slot),
-                _ => continue,
+                Op::Store(_) if mutable => Op::StoreLocal(slot),
+                _ => {
+                    stack_locals = false;
+                    continue;
+                }
             };
         }
         self.code.push(Op::Closure(self.functions.len()));

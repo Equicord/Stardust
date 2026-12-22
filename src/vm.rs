@@ -1292,6 +1292,25 @@ impl Sandbox {
                             continue;
                         }
                         Op::BigInt(n) => Value::BigInt(**n),
+                        Op::LoadOuter(slot) => {
+                            let parent = if frame.locals == 0 {
+                                frame.scope
+                            } else if let Kind::Scope(Some(parent)) =
+                                self.heap.node(frame.locals)?.kind
+                            {
+                                parent
+                            } else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            self.heap
+                                .node(parent)?
+                                .fields
+                                .get_index(*slot)
+                                .ok_or(Error::InvalidBytecode)?
+                                .1
+                                .0
+                                .clone()
+                        }
                         Op::LoadLocal(slot) | Op::TypeofLocal(slot) => {
                             let value = if frame.locals == 0 {
                                 &stack[frame.base + slot]
@@ -1333,7 +1352,8 @@ impl Sandbox {
                                 .map_or(&Value::Undefined, |(_, v)| v);
                             self.heap.type_of(v)?
                         }
-                        Op::Declare(key, mutable) => {
+                        Op::Lexical(..) if frame.locals == 0 && frame.function != 0 => continue,
+                        Op::Lexical(key, mutable) | Op::Declare(key, mutable) => {
                             let key = &program.0.strings[*key];
                             let v = pop(&mut stack)?;
                             self.heap.put(frame.scope, key, v, *mutable)?;
