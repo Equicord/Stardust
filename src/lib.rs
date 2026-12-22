@@ -92,9 +92,10 @@ impl Program {
                     | Op::Load(s)
                     | Op::TypeofName(s)
                     | Op::Declare(s, _)
-                    | Op::Store(s) => s.capacity(),
+                    | Op::Store(s) => s.len(),
+                    Op::BigInt(_) => size_of::<i128>(),
                     Op::Object(keys) => {
-                        keys.capacity() * size_of::<String>()
+                        keys.len() * size_of::<String>()
                             + keys.iter().map(String::capacity).sum::<usize>()
                     }
                     _ => 0,

@@ -50,7 +50,7 @@ pub(crate) fn compile(source: &str) -> Result<Vec<Function>> {
                 .value
                 .as_str()
                 .ok_or_else(|| unsupported("unpaired surrogate"))?
-                .to_string(),
+                .into(),
         ));
     } else {
         c.code.push(Op::Undefined);
@@ -148,9 +148,11 @@ impl Compiler {
             BindingIdentifier(id) if self.var_binding => {
                 let name = id.name.to_string();
                 self.vars.insert(name.clone());
-                self.code.extend([Op::Store(name), Op::Pop]);
+                self.code.extend([Op::Store(name.into()), Op::Pop]);
             }
-            BindingIdentifier(id) => self.code.push(Op::Declare(id.name.to_string(), mutable)),
+            BindingIdentifier(id) => self
+                .code
+                .push(Op::Declare(id.name.as_str().into(), mutable)),
             AssignmentPattern(p) => {
                 self.default_value(&p.right)?;
                 self.binding(&p.left, mutable)?;
@@ -158,7 +160,7 @@ impl Compiler {
             ObjectPattern(pattern) => {
                 if pattern.properties.is_empty() && pattern.rest.is_none() {
                     self.code
-                        .extend([Op::Dup(0), Op::String(String::new()), Op::Get, Op::Pop]);
+                        .extend([Op::Dup(0), Op::String("".into()), Op::Get, Op::Pop]);
                 }
                 for property in &pattern.properties {
                     self.code.push(Op::Dup(0));
@@ -177,7 +179,7 @@ impl Compiler {
                         self.code.push(Op::String(
                             key.as_str()
                                 .ok_or_else(|| unsupported("unpaired surrogate"))?
-                                .to_owned(),
+                                .into(),
                         ));
                     }
                     if pattern.rest.is_some() {
@@ -260,7 +262,7 @@ impl Compiler {
                     f.id.as_ref()
                         .ok_or_else(|| unsupported("unnamed declaration"))?;
                 self.function(f)?;
-                self.code.push(Op::Declare(id.name.to_string(), true));
+                self.code.push(Op::Declare(id.name.as_str().into(), true));
             }
         }
         for s in stmts {
@@ -285,13 +287,14 @@ impl Compiler {
         if names.is_empty() {
             return;
         }
-        self.code.extend(names.iter().cloned().map(Op::Load));
+        self.code
+            .extend(names.iter().map(|name| Op::Load(name.as_str().into())));
         self.code.extend([Op::Leave, Op::Enter]);
         self.code.extend(
             names
                 .iter()
                 .rev()
-                .map(|name| Op::Declare(name.clone(), true)),
+                .map(|name| Op::Declare(name.as_str().into(), true)),
         );
     }
 
@@ -318,7 +321,7 @@ impl Compiler {
             }
             self.code.extend([
                 Op::Number(exit as u8 as f64),
-                Op::Store(cleanup.tag.clone()),
+                Op::Store(cleanup.tag.as_str().into()),
                 Op::Pop,
                 Op::Throw,
             ]);
@@ -355,7 +358,7 @@ impl Compiler {
                     .as_ref()
                     .ok_or_else(|| unsupported("anonymous class declaration"))?;
                 self.class(class)?;
-                self.code.push(Op::Declare(id.name.to_string(), true));
+                self.code.push(Op::Declare(id.name.as_str().into(), true));
             }
             S::EmptyStatement(_) => {}
             S::BlockStatement(s) => {
@@ -487,7 +490,7 @@ impl Compiler {
                         l.scopes += 1;
                     }
                     self.code
-                        .extend([Op::Enter, Op::Undefined, Op::Declare(tag, true)]);
+                        .extend([Op::Enter, Op::Undefined, Op::Declare(tag.into(), true)]);
                     self.jump(Op::Try(0))
                 });
                 let catch = s.handler.as_ref().map(|_| self.jump(Op::Try(0)));
@@ -527,8 +530,11 @@ impl Compiler {
                 }
                 if let (Some(finalizer), Some(entry)) = (&s.finalizer, cleanup) {
                     let cleanup = self.cleanups.pop().ok_or(Error::InvalidBytecode)?;
-                    self.code
-                        .extend([Op::EndTry, Op::Null, Op::Store(cleanup.tag.clone())]);
+                    self.code.extend([
+                        Op::EndTry,
+                        Op::Null,
+                        Op::Store(cleanup.tag.as_str().into()),
+                    ]);
                     self.patch(entry);
                     self.code
                         .extend([Op::Declare("@completion".into(), false), Op::Enter]);
@@ -542,7 +548,7 @@ impl Compiler {
                     self.code.push(Op::Leave);
                     for exit in cleanup.exits {
                         self.code.extend([
-                            Op::Load(cleanup.tag.clone()),
+                            Op::Load(cleanup.tag.as_str().into()),
                             Op::Number(exit as u8 as f64),
                             Op::Binary(B::StrictEquality),
                         ]);
@@ -554,7 +560,7 @@ impl Compiler {
                         self.patch(skip);
                     }
                     self.code.extend([
-                        Op::Load(cleanup.tag),
+                        Op::Load(cleanup.tag.into()),
                         Op::Undefined,
                         Op::Binary(B::StrictEquality),
                     ]);
@@ -704,7 +710,7 @@ impl Compiler {
                 _ => return Err(unsupported("class member")),
             }
         }
-        self.code.push(Op::Object(keys));
+        self.code.push(Op::Object(keys.into()));
         let body = constructor
             .and_then(|f| f.body.as_ref())
             .map_or(&[][..], |b| b.statements.as_slice());
@@ -752,7 +758,7 @@ impl Compiler {
                 continue;
             }
             let arg = format!("@arg{index}");
-            self.code.push(Op::Load(arg.clone()));
+            self.code.push(Op::Load(arg.as_str().into()));
             params.push(arg);
             if let Some(expr) = &p.initializer {
                 self.default_value(expr)?;
@@ -761,7 +767,7 @@ impl Compiler {
         }
         let rest = if let Some(param) = parameters.and_then(|p| p.rest.as_ref()) {
             let name = "@rest".to_owned();
-            self.code.push(Op::Load(name.clone()));
+            self.code.push(Op::Load(name.as_str().into()));
             self.binding(&param.rest.argument, true)?;
             Some(name)
         } else {
@@ -793,7 +799,7 @@ impl Compiler {
                             .ok_or_else(|| unsupported("super argument"))?,
                     )?
                 } else {
-                    self.code.push(Op::String(String::new()))
+                    self.code.push(Op::String("".into()))
                 }
                 self.code.extend([Op::Set, Op::Pop]);
                 body = tail;
@@ -807,7 +813,8 @@ impl Compiler {
                     .static_name()
                     .and_then(|s| s.as_str().map(str::to_owned))
                     .ok_or_else(|| unsupported("field name"))?;
-                self.code.extend([Op::Load("this".into()), Op::String(key)]);
+                self.code
+                    .extend([Op::Load("this".into()), Op::String(key.into())]);
                 if let Some(value) = &field.value {
                     self.expr(value)?
                 } else {
@@ -877,7 +884,7 @@ impl Compiler {
             }
             match member {
                 ast::MemberExpression::StaticMemberExpression(m) => {
-                    self.code.push(Op::String(m.property.name.to_string()));
+                    self.code.push(Op::String(m.property.name.as_str().into()));
                 }
                 ast::MemberExpression::ComputedMemberExpression(m) => self.expr(&m.expression)?,
                 _ => return Err(unsupported("private field")),
@@ -957,25 +964,25 @@ impl Compiler {
             }
             E::NullLiteral(_) => Op::Null,
             E::BooleanLiteral(v) => Op::Bool(v.value),
-            E::BigIntLiteral(v) => Op::BigInt(
+            E::BigIntLiteral(v) => Op::BigInt(Box::new(
                 v.value
                     .parse()
                     .map_err(|_| unsupported("BigInt outside i128"))?,
-            ),
+            )),
             E::NumericLiteral(v) => Op::Number(v.value),
             E::StringLiteral(v) => Op::String(
                 v.value
                     .as_str()
                     .ok_or_else(|| unsupported("unpaired surrogate"))?
-                    .to_string(),
+                    .into(),
             ),
-            E::Identifier(id) => Op::Load(id.name.to_string()),
+            E::Identifier(id) => Op::Load(id.name.as_str().into()),
             E::ThisExpression(_) => Op::Load("this".into()),
             E::UnaryExpression(v) => {
                 if v.operator == U::Typeof
                     && let E::Identifier(id) = &v.argument
                 {
-                    Op::TypeofName(id.name.to_string())
+                    Op::TypeofName(id.name.as_str().into())
                 } else {
                     self.expr(&v.argument)?;
                     Op::Unary(v.operator)
@@ -1030,7 +1037,7 @@ impl Compiler {
                     }
                 });
                 if dynamic {
-                    self.code.push(Op::Object(vec![]));
+                    self.code.push(Op::Object(Box::default()));
                 }
                 for item in &v.properties {
                     let p = match item {
@@ -1062,7 +1069,7 @@ impl Compiler {
                             .ok_or_else(|| unsupported("unpaired surrogate"))?
                             .to_string();
                         if dynamic {
-                            self.code.push(Op::String(key));
+                            self.code.push(Op::String(key.into()));
                         } else {
                             keys.push(key);
                         }
@@ -1083,7 +1090,7 @@ impl Compiler {
                     self.depth -= 1;
                     return Ok(());
                 }
-                Op::Object(keys)
+                Op::Object(keys.into())
             }
             E::NewExpression(c) => {
                 let supported = match &c.callee {
@@ -1142,7 +1149,7 @@ impl Compiler {
                         let Some(item) = item else { continue };
                         let store = match item {
                             Target::AssignmentTargetIdentifier(id) => {
-                                Op::Store(id.name.to_string())
+                                Op::Store(id.name.as_str().into())
                             }
                             Target::ComputedMemberExpression(m) => {
                                 self.expr(&m.object)?;
@@ -1151,7 +1158,7 @@ impl Compiler {
                             }
                             Target::StaticMemberExpression(m) => {
                                 self.expr(&m.object)?;
-                                self.code.push(Op::String(m.property.name.to_string()));
+                                self.code.push(Op::String(m.property.name.as_str().into()));
                                 Op::Set
                             }
                             _ => return Err(unsupported("array assignment target")),
@@ -1172,7 +1179,7 @@ impl Compiler {
                     A::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
                     A::StaticMemberExpression(m) => {
                         self.expr(&m.object)?;
-                        self.code.push(Op::String(m.property.name.to_string()));
+                        self.code.push(Op::String(m.property.name.as_str().into()));
                         None
                     }
                     A::ComputedMemberExpression(m) => {
@@ -1184,12 +1191,12 @@ impl Compiler {
                 };
                 if !v.operator.is_assign() {
                     if let Some(n) = &name {
-                        self.code.push(Op::Load(n.clone()));
+                        self.code.push(Op::Load(n.as_str().into()));
                     } else {
                         self.code.extend([Op::Dup2, Op::Get]);
                     }
                 }
-                let store = name.map_or(Op::Set, Op::Store);
+                let store = name.map_or(Op::Set, |s| Op::Store(s.into()));
                 if let Some(logical) = v.operator.to_logical_operator() {
                     let skip = self.logical_rhs(logical, &v.right)?;
                     let member = matches!(store, Op::Set);
@@ -1215,12 +1222,12 @@ impl Compiler {
                 use ast::SimpleAssignmentTarget as Target;
                 let store = match &v.argument {
                     Target::AssignmentTargetIdentifier(id) => {
-                        self.code.push(Op::Load(id.name.to_string()));
-                        Op::Store(id.name.to_string())
+                        self.code.push(Op::Load(id.name.as_str().into()));
+                        Op::Store(id.name.as_str().into())
                     }
                     Target::StaticMemberExpression(m) => {
                         self.expr(&m.object)?;
-                        self.code.push(Op::String(m.property.name.to_string()));
+                        self.code.push(Op::String(m.property.name.as_str().into()));
                         Op::Set
                     }
                     Target::ComputedMemberExpression(m) => {
@@ -1264,7 +1271,7 @@ impl Compiler {
                         for part in &template.quasis {
                             self.code.push(
                                 match part.value.cooked.and_then(|text| text.as_str()) {
-                                    Some(text) => Op::String(text.to_owned()),
+                                    Some(text) => Op::String(text.into()),
                                     None => Op::Undefined,
                                 },
                             );
@@ -1275,7 +1282,7 @@ impl Compiler {
                             Op::String("raw".into()),
                         ]);
                         for part in &template.quasis {
-                            self.code.push(Op::String(part.value.raw.to_string()));
+                            self.code.push(Op::String(part.value.raw.as_str().into()));
                         }
                         self.code
                             .extend([Op::Array(template.quasis.len()), Op::Set, Op::Pop]);
@@ -1303,7 +1310,7 @@ impl Compiler {
                                     continue;
                                 }
                             }
-                            self.code.push(Op::String(text.to_owned()));
+                            self.code.push(Op::String(text.into()));
                             if i > 0 {
                                 self.code.push(Op::Binary(B::Addition));
                             }

@@ -1252,7 +1252,7 @@ impl Sandbox {
                         Op::Undefined => Value::Undefined,
                         Op::Null => Value::Null,
                         Op::Number(n) => Value::Number(*n),
-                        Op::String(s) => Value::String(s.clone()),
+                        Op::String(s) => Value::String(s.to_string()),
                         Op::Bool(b) => Value::Bool(*b),
                         Op::Pop => {
                             pop(&mut stack)?;
@@ -1280,7 +1280,7 @@ impl Sandbox {
                             stack.extend_from_within(i..);
                             continue;
                         }
-                        Op::BigInt(n) => Value::BigInt(*n),
+                        Op::BigInt(n) => Value::BigInt(**n),
                         Op::Load(key) => self
                             .heap
                             .lookup(frame.scope, key)?
