@@ -1313,21 +1313,49 @@ impl Sandbox {
                     thrown = Some(value);
                     return Err(Error::Script("promise rejected".into()));
                 }
+                let mut until_check = 0;
                 while fuel.next().is_some() {
-                    if Instant::now() >= end {
-                        return Err(Error::Timeout);
-                    }
                     let stack_bytes = handlers.len() * size_of::<[usize; 4]>()
                         + (callers.len() + 1) * size_of::<Frame>()
                         + stack.len() * size_of::<Value>();
                     if stack_bytes > self.limits.stack_bytes {
                         return Err(Error::StackLimit);
                     }
-                    let program = frame.program.clone();
+                    let program = &frame.program;
                     let op = program.0.functions[frame.function]
                         .code
                         .get(frame.pc)
                         .ok_or(Error::InvalidBytecode)?;
+                    let boundary = matches!(
+                        op,
+                        Op::Call(_)
+                            | Op::Invoke(_)
+                            | Op::CallSpread(_)
+                            | Op::Jump(_)
+                            | Op::JumpTrue(_)
+                            | Op::JumpFalse(_)
+                            | Op::Next(_)
+                            | Op::Return
+                            | Op::Await
+                            | Op::Throw
+                            | Op::Iterate
+                            | Op::Keys
+                            | Op::SpreadArray
+                            | Op::SpreadObject
+                            | Op::ObjectRest(_)
+                            | Op::ArrayRest
+                            | Op::Object(_)
+                            | Op::Array(_)
+                            | Op::Binary(_)
+                    );
+                    if until_check == 0 || boundary {
+                        if Instant::now() >= end {
+                            return Err(Error::Timeout);
+                        }
+                        until_check = if boundary { 0 } else { 15 };
+                    } else {
+                        until_check -= 1;
+                    }
                     frame.pc += 1;
                     let pop = |stack: &mut Vec<Value>| stack.pop().ok_or(Error::InvalidBytecode);
                     let result = match op {
@@ -1949,7 +1977,11 @@ impl Sandbox {
                                     if Instant::now() >= end {
                                         return Err(Error::Timeout);
                                     }
-                                    let output = callback(&input)?;
+                                    let output = callback(&input);
+                                    if Instant::now() >= end {
+                                        return Err(Error::Timeout);
+                                    }
+                                    let output = output?;
                                     self.heap.import(&output, 0)?
                                 }
                                 Kind::StringMethod(method) => {
@@ -1998,7 +2030,11 @@ impl Sandbox {
                                     if Instant::now() >= end {
                                         return Err(Error::Timeout);
                                     }
-                                    let value = callback(&args)?;
+                                    let value = callback(&args);
+                                    if Instant::now() >= end {
+                                        return Err(Error::Timeout);
+                                    }
+                                    let value = value?;
                                     args.clear();
                                     if matches!(value, Value::Ref(_)) {
                                         return Err(Error::Host(

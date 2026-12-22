@@ -257,3 +257,21 @@ fn bytecode_held_by_closures_counts_toward_the_heap() {
     }
     assert!(limit_hit);
 }
+
+#[test]
+fn callbacks_cannot_resume_after_the_deadline() {
+    let mut vm = sandbox();
+    vm.register("slow", |_| {
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(Value::Undefined)
+    })
+    .unwrap();
+    vm.register("after", |_| panic!("late host call")).unwrap();
+    let program = Program::compile("definePlugin({run(){ slow(); after() }})").unwrap();
+    let mut plugin = Plugin::load(vm, &program).unwrap();
+    assert!(matches!(
+        plugin.call_with_timeout(Duration::from_millis(10), "run", &[]),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(plugin.call("run", &[]), Err(Error::Closed)));
+}
