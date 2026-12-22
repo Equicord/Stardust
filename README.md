@@ -9,6 +9,8 @@ cargo test
 cargo build --bin stardust-worker
 ```
 
+Use `Worker::call` for JSON and `Worker::call_bytes` for binary data. Both wait for promises within the call deadline. Cancelling through `Worker::cancellation_handle()` closes the worker. Start a new worker for later calls.
+
 ## Equicord-2
 
 Equicord-2 supplies its plugin API and grants when it starts each worker. The ignored integration tests read its prelude from `../Equicord-2` or `EQUICORD_DIR`.
@@ -32,6 +34,8 @@ cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader
 The loader expects `stardust-worker.exe` in the Equicord home directory. Built-in plugins get private JSON storage, styles, UI extensions, logging, plugin status and soundpack names. Store queries, user settings, surface events, notifications and audio require grants under `stardust.grants.<plugin>.<method>`.
 
 Plugin fetch requires `stardust.grants.<plugin>.host.fetch` set to `true` and exact origins in `stardust.fetchOrigins.<plugin>`, such as `["https://example.org"]`. Redirects are returned to the plugin. Requests have a 1.5 second timeout and a 2 MiB response limit.
+
+Local text WebSockets require `stardust.grants.<plugin>.host.webSocket` set to `true` and ports in `stardust.wsPorts.<plugin>`, such as `[6888]`. Each plugin can open up to eight loopback connections.
 
 Run the native worker checks with a scratch profile. The lifecycle test enables all implemented grants and supplies a test user and notification sink.
 
