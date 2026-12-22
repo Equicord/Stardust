@@ -29,6 +29,20 @@ impl Value {
         }
     }
 
+    pub(crate) fn into_text(self) -> Result<String, Error> {
+        match self {
+            Self::String(s) => Ok(s),
+            other => other.text(),
+        }
+    }
+
+    pub(crate) fn borrowed_text(&self) -> Result<std::borrow::Cow<'_, str>, Error> {
+        match self {
+            Self::String(s) => Ok(std::borrow::Cow::Borrowed(s)),
+            other => Ok(std::borrow::Cow::Owned(other.text()?)),
+        }
+    }
+
     pub(crate) fn text(&self) -> Result<String, Error> {
         Ok(match self {
             Self::Undefined => "undefined".into(),
@@ -177,8 +191,8 @@ impl Value {
         }
         Ok(Number(match op {
             Addition if matches!(self, String(_)) || matches!(rhs, String(_)) => {
-                let mut out = self.text()?;
-                out.push_str(&rhs.text()?);
+                let mut out = self.into_text()?;
+                out.push_str(&rhs.borrowed_text()?);
                 return Ok(String(out));
             }
             Addition => self.number()? + rhs.number()?,

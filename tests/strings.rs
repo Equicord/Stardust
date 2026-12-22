@@ -70,3 +70,12 @@ fn bounds_string_work() {
         Err(Error::HeapLimit)
     ));
 }
+
+#[test]
+fn string_operations_keep_receiver_and_arguments_intact() {
+    check(
+        r#"const s = "a42b"; const key = "includes"; const re = /(42)/;
+        s[key](42) && s.replace(42, "x") === "axb" && s.split(42)[1] === "b" &&
+        re.test(s) && re.exec(s).input === s && s + s === "a42ba42b" && s === "a42b""#,
+    );
+}

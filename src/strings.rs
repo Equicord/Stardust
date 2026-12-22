@@ -132,7 +132,7 @@ impl Heap {
                 s[a..b].to_owned()
             }
             "includes" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf" => {
-                let needle = arg(0).text()?;
+                let needle = arg(0).borrowed_text()?;
                 let pos = if method == "lastIndexOf" && arg(1).number()?.is_nan() {
                     len
                 } else {
@@ -147,18 +147,18 @@ impl Heap {
                 }
                 let (byte, exact) = boundary(s, pos);
                 return Ok(match method {
-                    "startsWith" => Value::Bool(exact && s[byte..].starts_with(&needle)),
-                    "endsWith" => Value::Bool(exact && s[..byte].ends_with(&needle)),
-                    "includes" => Value::Bool(s[byte..].contains(&needle)),
+                    "startsWith" => Value::Bool(exact && s[byte..].starts_with(needle.as_ref())),
+                    "endsWith" => Value::Bool(exact && s[..byte].ends_with(needle.as_ref())),
+                    "includes" => Value::Bool(s[byte..].contains(needle.as_ref())),
                     "indexOf" => Value::Number(
                         s[byte..]
-                            .find(&needle)
+                            .find(needle.as_ref())
                             .map_or(-1., |n| s[..byte + n].encode_utf16().count() as f64),
                     ),
                     _ => {
                         let upper = if exact { byte } else { byte - 1 };
                         let end = s.floor_char_boundary(upper + needle.len());
-                        let index = s[..end].rfind(&needle);
+                        let index = s[..end].rfind(needle.as_ref());
                         Value::Number(index.map_or(-1., |i| s[..i].encode_utf16().count() as f64))
                     }
                 });
@@ -328,14 +328,14 @@ impl Heap {
                 } else if arg(0) == &Value::Undefined {
                     self.append(&array, receiver)?;
                 } else {
-                    let sep = arg(0).text()?;
+                    let sep = arg(0).borrowed_text()?;
                     if sep.is_empty() {
                         for unit in s.encode_utf16().take(limit) {
                             let ch = char::from_u32(unit.into()).ok_or_else(surrogate)?;
                             self.append(&array, &Value::String(ch.to_string()))?;
                         }
                     } else {
-                        for part in s.split(&sep).take(limit) {
+                        for part in s.split(sep.as_ref()).take(limit) {
                             self.append(&array, &Value::String(part.to_owned()))?;
                         }
                     }
@@ -523,11 +523,11 @@ impl Heap {
                         )?;
                     }
                 } else {
-                    let needle = arg(0).text()?;
+                    let needle = arg(0).borrowed_text()?;
                     if method == "replaceAll" && needle.is_empty() && len != s.chars().count() {
                         return Err(surrogate());
                     }
-                    for (i, matched) in s.match_indices(&needle) {
+                    for (i, matched) in s.match_indices(needle.as_ref()) {
                         expand(i, matched, None, None, self, fuel)?;
                         if method == "replace" {
                             break;

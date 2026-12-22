@@ -1463,7 +1463,7 @@ impl Sandbox {
                                         "expected an object after in".into(),
                                     ));
                                 };
-                                let key = left.text()?;
+                                let key = left.into_text()?;
                                 Value::Bool(
                                     self.heap.node(id)?.fields.contains_key(&key)
                                         || !matches!(
@@ -1693,14 +1693,18 @@ impl Sandbox {
                                     fuel.next().ok_or(Error::InstructionLimit)?;
                                     Cow::Borrowed(name)
                                 }
-                                _ => Cow::Owned(match pop(&mut stack)? {
-                                    Value::String(key) => key,
-                                    other => other.text()?,
-                                }),
+                                _ => Cow::Owned(pop(&mut stack)?.into_text()?),
                             };
-                            let receiver = pop(&mut stack)?;
+                            let owned;
+                            let receiver = if matches!(op, Op::PrepareMethod | Op::PrepareNamed(_))
+                            {
+                                stack.last().ok_or(Error::InvalidBytecode)?
+                            } else {
+                                owned = pop(&mut stack)?;
+                                &owned
+                            };
                             if key == "prototype"
-                                && let Value::Ref(id) = receiver
+                                && let Value::Ref(id) = *receiver
                                 && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
                                 && !p.0.functions[*index].arrow
                                 && !p.0.functions[*index].is_async
@@ -1709,10 +1713,8 @@ impl Sandbox {
                                 let proto = self.heap.alloc(Kind::Object)?;
                                 self.heap.put(id, &key, Value::Ref(proto), true)?;
                             }
-                            if matches!(op, Op::PrepareMethod | Op::PrepareNamed(_)) {
-                                stack.push(receiver.clone());
-                            }
-                            let value = if let Value::Ref(id) = receiver
+
+                            let value = if let Value::Ref(id) = *receiver
                                 && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
                             {
                                 let handler = Value::Ref(traps);
@@ -1723,7 +1725,7 @@ impl Sandbox {
                                         &[
                                             Value::Ref(target),
                                             Value::String(key.into_owned()),
-                                            receiver,
+                                            receiver.clone(),
                                         ],
                                         stack.len(),
                                     )?;
@@ -1732,12 +1734,13 @@ impl Sandbox {
                                 }
                                 self.heap.get(&Value::Ref(target), &key)?
                             } else {
-                                self.heap.get(&receiver, &key)?
+                                self.heap.get(receiver, &key)?
                             };
                             if let Value::Ref(id) = value
                                 && let Kind::Getter(getter) = self.heap.node(id)?.kind
                             {
-                                let next = self.frame(getter, receiver, &[], stack.len())?;
+                                let next =
+                                    self.frame(getter, receiver.clone(), &[], stack.len())?;
                                 callers.push(std::mem::replace(&mut frame, next));
                                 continue;
                             }
@@ -1745,7 +1748,7 @@ impl Sandbox {
                         }
                         Op::Getter | Op::Set => {
                             let value = pop(&mut stack)?;
-                            let key = pop(&mut stack)?.text()?;
+                            let key = pop(&mut stack)?.into_text()?;
                             let Value::Ref(id) = pop(&mut stack)? else {
                                 return Err(Error::Script("expected object".into()));
                             };

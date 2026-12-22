@@ -211,7 +211,7 @@ impl Heap {
         let Value::Ref(id) = receiver else {
             return Err(Error::Script("expected regular expression".into()));
         };
-        let input = args.first().unwrap_or(&Value::Undefined).text()?;
+        let input = args.first().unwrap_or(&Value::Undefined).borrowed_text()?;
         let (regex, flags, _) = self.compile_regex(receiver, &input, fuel)?;
         let sticky = flags.contains('y');
         let stateful = sticky || flags.contains('g');
@@ -277,7 +277,7 @@ impl Heap {
             self.put(result, &i.to_string(), value, true)?;
         }
         self.put(result, "groups", groups, true)?;
-        self.put(result, "input", Value::String(input), true)?;
+        self.put(result, "input", Value::String(input.into_owned()), true)?;
         Ok(Value::Ref(result))
     }
 }
