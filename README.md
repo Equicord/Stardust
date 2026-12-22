@@ -31,6 +31,8 @@ cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader
 
 The loader expects `stardust-worker.exe` in the Equicord home directory. Built-in plugins get private JSON storage, styles, UI extensions, logging, plugin status and soundpack names. Store queries, user settings, surface events, notifications and audio require grants under `stardust.grants.<plugin>.<method>`.
 
+Plugin fetch requires `stardust.grants.<plugin>.host.fetch` set to `true` and exact origins in `stardust.fetchOrigins.<plugin>`, such as `["https://example.org"]`. Redirects are returned to the plugin. Requests have a 1.5 second timeout and a 2 MiB response limit.
+
 Run the native worker checks with a scratch profile. The lifecycle test enables all implemented grants and supplies a test user and notification sink.
 
 ```powershell

@@ -8,9 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("pass the Equicord directory")?,
     );
-    let prelude = Program::compile(&fs::read_to_string(
-        root.join("crates/equicord-loader/src/bridge/stardust/prelude.js"),
-    )?)?;
+    let bridge = root.join("crates/equicord-loader/src/bridge/stardust");
+    let prelude = Program::compile(
+        &(fs::read_to_string(bridge.join("fetch.js"))?
+            + "\n"
+            + &fs::read_to_string(bridge.join("prelude.js"))?),
+    )?;
     let mut lifecycle = BTreeMap::<String, Vec<String>>::new();
     let mut registered = 0;
     let mut granted = 0;
@@ -35,7 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total += 1;
         let program = Program::compile(&bundle).map_err(|e| format!("{name}: {e}"))?;
         let mut plugin = match Plugin::load(
-            Sandbox::new(Limits::default())?.with_prelude(&prelude),
+            Sandbox::new(Limits::default())?
+                .with_registration_budget(4_000_000)
+                .with_prelude(&prelude),
             &program,
         ) {
             Ok(plugin) => {
@@ -46,14 +51,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if matches!(
                     (name, reason.as_str()),
                     ("customSounds", "equicord.audio.soundpacks is not granted")
+                        | (_, "equicord.storage.get is not granted")
                         | (
                             "betterImageEditor",
                             "equicord.dataStore.createStore is not granted"
                         )
                 ) =>
             {
-                let mut sandbox = Sandbox::new(Limits::default())?.with_prelude(&prelude);
-                if name == "customSounds" {
+                let mut sandbox = Sandbox::new(Limits::default())?
+                    .with_registration_budget(4_000_000)
+                    .with_prelude(&prelude);
+                if reason == "equicord.storage.get is not granted" {
+                    Storage::install(&mut sandbox, "{}".into(), 1024 * 1024)?;
+                } else if name == "customSounds" {
                     sandbox
                         .register_json("equicord.audio.soundpacks", |_| Ok(json!(["test_pack"])))?;
                 } else {
@@ -88,7 +98,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         retried += 1;
-        let mut sandbox = Sandbox::new(Limits::default())?.with_prelude(&prelude);
+        let mut sandbox = Sandbox::new(Limits::default())?
+            .with_registration_budget(4_000_000)
+            .with_prelude(&prelude);
         Storage::install(&mut sandbox, "{}".into(), 1024 * 1024)?;
         Storage::install_data_store(&mut sandbox, "{}".into(), 1024 * 1024)?;
         sandbox.register_json("equicord.audio.soundpacks", |_| Ok(json!(["test_pack"])))?;
