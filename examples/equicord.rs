@@ -202,6 +202,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let surfaces = RefCell::new(BTreeMap::new());
         sandbox.register_json("host.surface", move |args| {
+            match args {
+                [Json::String(action), _] if action == "available" => return Ok(json!(true)),
+                [Json::String(action), Json::String(_)] if action == "data" => {
+                    return Ok(json!({}));
+                }
+                [Json::String(action), Json::String(_)] if action == "refresh" => {
+                    return Ok(Json::Null);
+                }
+                _ => {}
+            }
             let [Json::String(action), Json::String(surface), id, props] = args else {
                 return Err(Error::Host("invalid surface".into()));
             };
