@@ -658,6 +658,7 @@ struct Frame {
     function: usize,
     pc: usize,
     scope: usize,
+    locals: usize,
     base: usize,
 }
 
@@ -869,6 +870,7 @@ impl Sandbox {
                 function: 0,
                 pc: 0,
                 scope: 0,
+                locals: 0,
                 base: 0,
             },
             self.limits.timeout,
@@ -1106,6 +1108,7 @@ impl Sandbox {
             function,
             pc: 0,
             scope,
+            locals: scope,
             base,
         })
     }
@@ -1290,6 +1293,23 @@ impl Sandbox {
                             continue;
                         }
                         Op::BigInt(n) => Value::BigInt(**n),
+                        Op::LoadLocal(slot) | Op::TypeofLocal(slot) => {
+                            let value = &self.heap.node(frame.locals)?.fields[*slot].0;
+                            if matches!(op, Op::TypeofLocal(_)) {
+                                self.heap.type_of(value)?
+                            } else {
+                                value.clone()
+                            }
+                        }
+                        Op::StoreLocal(slot) => {
+                            let value = stack.last().ok_or(Error::InvalidBytecode)?;
+                            self.heap.charge(payload(value))?;
+                            let node = self.heap.nodes[frame.locals]
+                                .as_mut()
+                                .ok_or(Error::InvalidBytecode)?;
+                            node.fields[*slot].0 = value.clone();
+                            continue;
+                        }
                         Op::Load(key) => {
                             let key = &program.0.strings[*key];
                             self.heap

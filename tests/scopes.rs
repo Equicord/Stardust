@@ -5,6 +5,26 @@ fn eval(code: &str) -> Value {
 }
 
 #[test]
+fn parameter_slots_follow_shadowing_and_captured_writes() {
+    assert_eq!(
+        eval(
+            "function f(x,y){var n=1;const add=()=>{n+=y;x++};{let y=50;add();n+=y}return n+x+y} f(1,2)"
+        ),
+        Value::Number(57.)
+    );
+    assert_eq!(
+        eval("function f(x){var x; var y; y=x++;return typeof y+':'+y+':'+x} f(3)"),
+        Value::String("number:3:4".into())
+    );
+    assert_eq!(
+        eval(
+            "const o={n:3,f(x,y=2,...args){var z=args[0];return this.n+x+y+z}}; o.f(5,undefined,7)"
+        ),
+        Value::Number(17.)
+    );
+}
+
+#[test]
 fn lookup_keeps_shadowing_as_a_scope_grows() {
     assert_eq!(
         eval("let x=1, y=2; { let x=3, a=0, b=0, c=0; y+=x; let d=0; x+=y; y+=x; } x+y"),

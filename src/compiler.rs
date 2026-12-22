@@ -889,12 +889,41 @@ impl Compiler {
         self.var_binding = var_binding;
         let bind_this = !arrow && self.uses_this;
         self.uses_this = outer_this || (arrow && self.uses_this);
-        let code = std::mem::replace(&mut self.code, outer);
+        let mut code = std::mem::replace(&mut self.code, outer);
+        let vars: Vec<_> = std::mem::replace(&mut self.vars, vars)
+            .into_iter()
+            .collect();
+        let mut slots = HashMap::new();
+        for name in bind_this
+            .then_some("this")
+            .into_iter()
+            .chain(params.iter().chain(&rest).chain(&vars).map(String::as_str))
+        {
+            let index = slots.len();
+            slots.entry(name).or_insert(index);
+        }
+        for op in &code {
+            if let Op::Declare(name, _) = op {
+                slots.remove(self.strings.0[*name].as_ref());
+            }
+        }
+        for op in &mut code {
+            let (Op::Load(name) | Op::TypeofName(name) | Op::Store(name)) = *op else {
+                continue;
+            };
+            let Some(&slot) = slots.get(self.strings.0[name].as_ref()) else {
+                continue;
+            };
+            *op = match op {
+                Op::Load(_) => Op::LoadLocal(slot),
+                Op::TypeofName(_) => Op::TypeofLocal(slot),
+                Op::Store(_) if !bind_this || slot != 0 => Op::StoreLocal(slot),
+                _ => continue,
+            };
+        }
         self.code.push(Op::Closure(self.functions.len()));
         self.functions.push(Function {
-            vars: std::mem::replace(&mut self.vars, vars)
-                .into_iter()
-                .collect(),
+            vars,
             params,
             arrow,
             bind_this,
