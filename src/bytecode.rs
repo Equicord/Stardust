@@ -16,10 +16,10 @@ pub(crate) struct Function {
     pub is_async: bool,
     pub rest: Option<String>,
     pub params: Vec<String>,
-    pub code: Vec<Op>,
+    pub code: std::borrow::Cow<'static, [Op]>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Op {
     Undefined,
     Null,

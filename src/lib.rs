@@ -19,6 +19,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cache {
+    use crate::bytecode::{Bytecode, Function, Op};
+    use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
+
+    fn names(input: &[&str]) -> Vec<String> {
+        input.iter().map(|s| s.to_string()).collect()
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/compiled.rs"));
+
+    #[test]
+    fn embedded_programs_match_the_compiler() {
+        let builtins = concat!(include_str!("builtins.js"), "\n", include_str!("intl.js"));
+        let mut sources = vec![builtins.to_owned()];
+        if let Some(paths) = option_env!("STARDUST_PRECOMPILE").filter(|s| !s.is_empty()) {
+            sources
+                .extend(std::env::split_paths(paths).map(|p| std::fs::read_to_string(p).unwrap()));
+        }
+        for source in sources {
+            let cached = precompiled(&source).unwrap();
+            let compiled = crate::compiler::compile(&source).unwrap();
+            assert_eq!(format!("{cached:?}"), format!("{compiled:?}"));
+        }
+        assert!(precompiled(&format!("{builtins}\n")).is_none());
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub heap_bytes: usize,
@@ -74,7 +101,10 @@ impl Program {
         if source.len() > 1024 * 1024 {
             return Err(Error::HeapLimit);
         }
-        let code = compiler::compile(source)?;
+        let code = match cache::precompiled(source) {
+            Some(code) => code,
+            None => compiler::compile(source)?,
+        };
         let functions = &code.functions;
         let mut bytes = functions.len() * size_of::<Function>();
         bytes += size_of::<bytecode::Bytecode>();
@@ -89,7 +119,11 @@ impl Program {
             .map(|keys| size_of::<Box<[usize]>>() + size_of_val(&**keys))
             .sum::<usize>();
         for function in functions {
-            bytes += function.code.capacity() * size_of::<Op>()
+            let instructions = match &function.code {
+                std::borrow::Cow::Borrowed(code) => code.len(),
+                std::borrow::Cow::Owned(code) => code.capacity(),
+            };
+            bytes += instructions * size_of::<Op>()
                 + (function.params.capacity() + function.vars.capacity()) * size_of::<String>();
             bytes += function
                 .params
@@ -98,7 +132,7 @@ impl Program {
                 .chain(&function.rest)
                 .map(String::capacity)
                 .sum::<usize>();
-            for op in &function.code {
+            for op in function.code.iter() {
                 if matches!(op, Op::BigInt(_)) {
                     bytes += size_of::<i128>();
                 }

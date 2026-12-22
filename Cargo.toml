@@ -21,3 +21,11 @@ base64 = "0.22"
 
 [target."cfg(windows)".dependencies]
 win-custody = "0.1.7"
+
+[build-dependencies]
+oxc_allocator = "0.160"
+oxc_ast = "0.160"
+oxc_parser = "0.160"
+oxc_span = "0.160"
+oxc_syntax = "0.160"
+indexmap = "2"

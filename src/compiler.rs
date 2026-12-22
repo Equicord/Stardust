@@ -32,7 +32,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
         stack_locals: false,
         rest: None,
         is_async: false,
-        code: vec![],
+        code: vec![].into(),
     });
     let mut body = &parsed.program.body[..];
     let last = if let Some((S::ExpressionStatement(stmt), rest)) = body.split_last() {
@@ -59,7 +59,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
         c.code.push(Op::Undefined);
     }
     c.code.push(Op::Return);
-    c.functions[0].code = c.code;
+    c.functions[0].code = c.code.into();
     c.functions[0].vars = c.vars.into_iter().collect();
     Ok(Bytecode {
         functions: c.functions.into(),
@@ -937,7 +937,7 @@ impl Compiler {
                 slots.insert(self.strings.0[name].as_ref(), (index, mutable));
             }
             if direct && let Op::Closure(child) = *op {
-                let inner = &mut self.functions[child].code;
+                let inner = self.functions[child].code.to_mut();
                 if !inner
                     .iter()
                     .any(|op| matches!(op, Op::Enter | Op::Declare(..) | Op::Lexical(..)))
@@ -994,7 +994,7 @@ impl Compiler {
             stack_locals,
             is_async,
             rest,
-            code,
+            code: code.into(),
         });
         self.depth -= 1;
         Ok(())
