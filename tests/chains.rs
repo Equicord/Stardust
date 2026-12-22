@@ -35,6 +35,18 @@ fn method_receiver_survives_optional_calls_and_groups() {
 }
 
 #[test]
+fn named_reads_keep_getters_and_proxy_keys() {
+    assert_eq!(
+        eval("const a={n:40,get f(){return function(x){return this.n+x}}}; a?.f?.(2)").unwrap(),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        eval("const p = new Proxy({x:42}, {get(t,k){return t[k]}}); p.x").unwrap(),
+        Value::Number(42.)
+    );
+}
+
+#[test]
 fn callee_is_read_once_before_arguments() {
     let source = "let n=0; const a={x:40,add(x){return this.x+x}};
         function get(){n++; return a}

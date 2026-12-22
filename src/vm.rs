@@ -1,6 +1,7 @@
 use crate::{Error, Limits, Program, Value, bytecode::Op};
 use indexmap::IndexMap;
 use serde_json::Value as Json;
+use std::borrow::Cow;
 #[path = "buffers.rs"]
 mod buffers;
 #[path = "collections.rs"]
@@ -1549,10 +1550,18 @@ impl Sandbox {
                             pop(&mut stack)?;
                             value
                         }
-                        Op::Get | Op::PrepareMethod => {
-                            let key = match pop(&mut stack)? {
-                                Value::String(key) => key,
-                                other => other.text()?,
+                        Op::Get | Op::PrepareMethod | Op::GetNamed(_) | Op::PrepareNamed(_) => {
+                            let key: Cow<'_, str> = match op {
+                                Op::GetNamed(index) | Op::PrepareNamed(index) => {
+                                    let name = &program.0.strings[*index];
+                                    self.heap.charge(name.len())?;
+                                    fuel.next().ok_or(Error::InstructionLimit)?;
+                                    Cow::Borrowed(name)
+                                }
+                                _ => Cow::Owned(match pop(&mut stack)? {
+                                    Value::String(key) => key,
+                                    other => other.text()?,
+                                }),
                             };
                             let receiver = pop(&mut stack)?;
                             if key == "prototype"
@@ -1560,12 +1569,12 @@ impl Sandbox {
                                 && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
                                 && !p.0.functions[*index].arrow
                                 && !p.0.functions[*index].is_async
-                                && !self.heap.node(id)?.fields.contains_key(&key)
+                                && !self.heap.node(id)?.fields.contains_key(key.as_ref())
                             {
                                 let proto = self.heap.alloc(Kind::Object)?;
                                 self.heap.put(id, &key, Value::Ref(proto), true)?;
                             }
-                            if matches!(op, Op::PrepareMethod) {
+                            if matches!(op, Op::PrepareMethod | Op::PrepareNamed(_)) {
                                 stack.push(receiver.clone());
                             }
                             let value = if let Value::Ref(id) = receiver
@@ -1576,7 +1585,11 @@ impl Sandbox {
                                     let next = self.frame(
                                         func,
                                         handler,
-                                        &[Value::Ref(target), Value::String(key), receiver],
+                                        &[
+                                            Value::Ref(target),
+                                            Value::String(key.into_owned()),
+                                            receiver,
+                                        ],
                                         stack.len(),
                                     )?;
                                     callers.push(std::mem::replace(&mut frame, next));

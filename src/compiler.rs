@@ -939,17 +939,23 @@ impl Compiler {
             }
             match member {
                 ast::MemberExpression::StaticMemberExpression(m) => {
-                    self.code
-                        .push(Op::String(self.strings.intern(m.property.name.as_str())));
+                    let key = self.strings.intern(m.property.name.as_str());
+                    self.code.push(if as_callee {
+                        Op::PrepareNamed(key)
+                    } else {
+                        Op::GetNamed(key)
+                    });
                 }
-                ast::MemberExpression::ComputedMemberExpression(m) => self.expr(&m.expression)?,
+                ast::MemberExpression::ComputedMemberExpression(m) => {
+                    self.expr(&m.expression)?;
+                    self.code.push(if as_callee {
+                        Op::PrepareMethod
+                    } else {
+                        Op::Get
+                    });
+                }
                 _ => return Err(unsupported("private field")),
             }
-            self.code.push(if as_callee {
-                Op::PrepareMethod
-            } else {
-                Op::Get
-            });
             as_callee
         } else if let Some(call) = call {
             let bound = self.access(&call.callee, true, exits)?;
