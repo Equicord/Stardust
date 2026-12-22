@@ -224,10 +224,12 @@ impl Heap {
                 let Kind::Instance(class) = self.node(*id)?.kind else {
                     return Err(Error::InvalidBytecode);
                 };
-                let Kind::Class(_, methods, _) = self.node(class)?.kind else {
-                    return Err(Error::InvalidBytecode);
+                let methods = match self.node(class)?.kind {
+                    Kind::Class(_, methods, _) => Value::Ref(methods),
+                    Kind::Closure(..) => self.property(&Value::Ref(class), "prototype")?,
+                    _ => return Err(Error::InvalidBytecode),
                 };
-                self.property(&Value::Ref(methods), key)
+                self.property(&methods, key)
             }
             Value::Ref(id)
                 if matches!(self.node(*id)?.kind, Kind::Promise(_) | Kind::Pending(_))
@@ -579,6 +581,7 @@ pub struct Sandbox {
     heap: Heap,
     plugin: Option<usize>,
     prelude: Option<Program>,
+    registration_instructions: u64,
     wildcards: Vec<(String, Option<String>)>,
     closed: bool,
 }
@@ -649,6 +652,7 @@ impl Sandbox {
             heap,
             plugin: None,
             prelude: None,
+            registration_instructions: limits.instructions,
             wildcards: Vec::new(),
             closed: false,
         };
@@ -746,6 +750,11 @@ impl Sandbox {
         )
     }
 
+    pub fn with_registration_budget(mut self, instructions: u64) -> Self {
+        self.registration_instructions = instructions;
+        self
+    }
+
     pub fn with_prelude(mut self, prelude: &Program) -> Self {
         self.prelude = Some(prelude.clone());
         self
@@ -779,7 +788,13 @@ impl Sandbox {
                 }
             }
         }
-        self.execute(program)?;
+        let previous = std::mem::replace(
+            &mut self.limits.instructions,
+            self.registration_instructions,
+        );
+        let result = self.execute(program);
+        self.limits.instructions = previous;
+        result?;
         self.plugin.map(Value::Ref).ok_or(Error::MissingPlugin)
     }
 
@@ -1253,15 +1268,47 @@ impl Sandbox {
                             };
                             Value::Ref(self.heap.alloc(Kind::Class(ctor, methods, *error))?)
                         }
+                        Op::FinishNew => {
+                            let returned = pop(&mut stack)?;
+                            let receiver = pop(&mut stack)?;
+                            if matches!(returned, Value::Ref(_))
+                                || matches!(receiver, Value::Undefined)
+                            {
+                                returned
+                            } else {
+                                receiver
+                            }
+                        }
                         Op::Construct(builtin) => {
                             let Value::Ref(id) = pop(&mut stack)? else {
                                 return Err(Error::Script("expected constructor".into()));
                             };
                             if let Kind::Class(ctor, ..) = self.heap.node(id)?.kind {
-                                stack.push(Value::Ref(self.heap.alloc(Kind::Instance(id))?));
+                                let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
+                                stack.extend([instance.clone(), instance]);
                                 Value::Ref(ctor)
-                            } else if *builtin {
-                                stack.push(Value::Undefined);
+                            } else if !*builtin
+                                && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
+                                && !p.0[*index].arrow
+                                && !p.0[*index].is_async
+                            {
+                                let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
+                                stack.extend([instance.clone(), instance]);
+                                Value::Ref(id)
+                            } else if *builtin
+                                || matches!(
+                                    self.heap.node(id)?.kind,
+                                    Kind::Builtin(
+                                        "Uint8Array"
+                                            | "Uint16Array"
+                                            | "Uint32Array"
+                                            | "Int32Array"
+                                            | "DataView"
+                                            | "ArrayBuffer"
+                                    )
+                                )
+                            {
+                                stack.extend([Value::Undefined, Value::Undefined]);
                                 Value::Ref(id)
                             } else {
                                 return Err(Error::Unsupported("constructor".into()));
@@ -1305,6 +1352,16 @@ impl Sandbox {
                         Op::Get | Op::PrepareMethod => {
                             let key = pop(&mut stack)?.text()?;
                             let receiver = pop(&mut stack)?;
+                            if key == "prototype"
+                                && let Value::Ref(id) = receiver
+                                && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
+                                && !p.0[*index].arrow
+                                && !p.0[*index].is_async
+                                && !self.heap.node(id)?.fields.contains_key(&key)
+                            {
+                                let proto = self.heap.alloc(Kind::Object)?;
+                                self.heap.put(id, &key, Value::Ref(proto), true)?;
+                            }
                             if matches!(op, Op::PrepareMethod) {
                                 stack.push(receiver.clone());
                             }
@@ -1389,6 +1446,23 @@ impl Sandbox {
                             value
                         }
 
+                        Op::ArrayHole => {
+                            let Some(Value::Ref(id)) = stack.last() else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            let node = self.heap.nodes[*id]
+                                .as_mut()
+                                .ok_or(Error::InvalidBytecode)?;
+                            let Some((Value::Number(len), _)) = node.fields.get_mut("length")
+                            else {
+                                return Err(Error::InvalidBytecode);
+                            };
+                            if *len >= u32::MAX as f64 {
+                                return Err(Error::Script("invalid array length".into()));
+                            }
+                            *len += 1.;
+                            continue;
+                        }
                         Op::SpreadObject | Op::SpreadArray | Op::Append => {
                             let source = pop(&mut stack)?;
                             let target = stack.last().ok_or(Error::InvalidBytecode)?;

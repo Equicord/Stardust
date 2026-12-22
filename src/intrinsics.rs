@@ -6,6 +6,7 @@ impl Heap {
             "ArrayBuffer",
             "DataView",
             "Uint8Array",
+            "Uint16Array",
             "Uint32Array",
             "Int32Array",
             "Proxy",
@@ -36,6 +37,7 @@ impl Heap {
                     self.put(proto, "toFixed", Value::Ref(fixed), false)?;
                     &["isFinite", "isInteger", "isNaN", "parseInt"]
                 }
+                "Uint8Array" => &["fromBase64"],
                 "Array" => &["isArray"],
                 "JSON" => &["parse", "stringify"],
                 "Math" => &[
@@ -116,9 +118,8 @@ impl Heap {
                     _ => Value::Bool(entries.remove(key).is_some()),
                 }
             }
-            "ArrayBuffer" | "DataView" | "Uint8Array" | "Uint32Array" | "Int32Array" => {
-                self.typed(method, args, fuel)?
-            }
+            "ArrayBuffer" | "DataView" | "Uint8Array" | "Uint16Array" | "Uint32Array"
+            | "Int32Array" => self.typed(method, args, fuel)?,
             "getUint8" | "getUint16" | "getUint32" | "setUint8" | "setUint16" | "setUint32"
             | "set" | "subarray" => self.view_method(method, receiver, args, fuel)?,
             "min" | "max" => {
@@ -183,6 +184,37 @@ impl Heap {
                 self.put(id, name, Value::Ref(f), false)?;
                 self.put(id, "encoding", Value::String("utf-8".into()), false)?;
                 Value::Ref(id)
+            }
+            "fromBase64" => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let Value::String(encoded) = arg else {
+                    return Err(Error::Script("expected a base64 string".into()));
+                };
+                if base64::decoded_len_estimate(encoded.len()) > self.remaining {
+                    return Err(Error::HeapLimit);
+                }
+                if fuel.nth(encoded.len() / 16).is_none() {
+                    return Err(Error::InstructionLimit);
+                }
+                self.bytes(
+                    STANDARD
+                        .decode(encoded)
+                        .map_err(|_| Error::Script("invalid base64".into()))?,
+                )?
+            }
+            "toBase64" => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let Value::Ref(id) = receiver else {
+                    return Err(Error::Script("expected Uint8Array".into()));
+                };
+                let bytes = self.byte_slice(*id)?;
+                if base64::encoded_len(bytes.len(), true).is_none_or(|size| size > self.remaining) {
+                    return Err(Error::HeapLimit);
+                }
+                if fuel.nth(bytes.len() / 16).is_none() {
+                    return Err(Error::InstructionLimit);
+                }
+                Value::String(STANDARD.encode(bytes))
             }
             "encode" => self.bytes(if matches!(arg, Value::Undefined) {
                 Vec::new()

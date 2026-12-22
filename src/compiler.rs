@@ -997,20 +997,21 @@ impl Compiler {
             E::ArrayExpression(v) => {
                 let mut spreading = false;
                 for (i, item) in v.elements.iter().enumerate() {
-                    if let ast::ArrayExpressionElement::SpreadElement(spread) = item {
+                    if let Some(expr) = item.as_expression() {
+                        self.expr(expr)?;
+                        if spreading {
+                            self.code.push(Op::Append);
+                        }
+                    } else {
                         if !spreading {
                             self.code.push(Op::Array(i));
                             spreading = true;
                         }
-                        self.expr(&spread.argument)?;
-                        self.code.extend([Op::Iterate, Op::SpreadArray]);
-                    } else {
-                        self.expr(
-                            item.as_expression()
-                                .ok_or_else(|| unsupported("array hole"))?,
-                        )?;
-                        if spreading {
-                            self.code.push(Op::Append);
+                        if let ast::ArrayExpressionElement::SpreadElement(spread) = item {
+                            self.expr(&spread.argument)?;
+                            self.code.extend([Op::Iterate, Op::SpreadArray]);
+                        } else {
+                            self.code.push(Op::ArrayHole);
                         }
                     }
                 }
@@ -1091,6 +1092,7 @@ impl Compiler {
                         "ArrayBuffer"
                             | "DataView"
                             | "Int32Array"
+                            | "Uint16Array"
                             | "Uint32Array"
                             | "Uint8Array"
                             | "Promise"
@@ -1124,7 +1126,9 @@ impl Compiler {
                 };
                 self.expr(&c.callee)?;
                 self.code.push(Op::Construct(supported));
-                self.arguments(&c.arguments, true)?
+                let call = self.arguments(&c.arguments, true)?;
+                self.code.push(call);
+                Op::FinishNew
             }
             E::AssignmentExpression(v) => {
                 use ast::AssignmentTarget as A;

@@ -29,6 +29,8 @@ fn index(value: Option<&Value>, default: usize) -> Result<usize, Error> {
 fn width(name: &str) -> usize {
     if matches!(name, "Uint32Array" | "Int32Array") {
         4
+    } else if name == "Uint16Array" {
+        2
     } else {
         1
     }
@@ -55,6 +57,8 @@ impl View {
         let b = &heap.buffer(self.buffer)?[self.range(i * w, w)?];
         Ok(Value::Number(if w == 1 {
             b[0] as f64
+        } else if w == 2 {
+            u16::from_le_bytes([b[0], b[1]]) as f64
         } else {
             let n = u32::from_le_bytes(b.try_into().map_err(|_| bounds())?);
             if self.name == "Int32Array" {
@@ -137,6 +141,8 @@ impl Heap {
                 "setUint16",
                 "setUint32",
             ]
+        } else if view.name == "Uint8Array" {
+            &["set", "subarray", "toBase64"]
         } else {
             &["set", "subarray"]
         };

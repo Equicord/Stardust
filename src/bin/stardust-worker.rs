@@ -74,7 +74,8 @@ fn main() -> io::Result<()> {
                     else {
                         return Err(Error::Closed);
                     };
-                    let mut sandbox = Sandbox::new(Limits::default())?;
+                    let mut sandbox =
+                        Sandbox::new(Limits::default())?.with_registration_budget(4_000_000);
                     if !prelude.is_empty() {
                         sandbox = sandbox.with_prelude(&Program::compile(prelude)?);
                     }
