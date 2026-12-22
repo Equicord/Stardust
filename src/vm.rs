@@ -74,6 +74,7 @@ struct Heap {
     remaining: usize,
     bind: usize,
     timers: timers::Timers,
+    regexes: std::collections::VecDeque<regexp::Cached>,
 }
 
 struct Node {
@@ -161,6 +162,7 @@ impl Heap {
 
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(Error::HeapLimit)?;
+        self.regexes.truncate(self.remaining / regexp::RESERVE);
         Ok(())
     }
 
@@ -632,6 +634,7 @@ impl Heap {
             }
         }
         self.remaining = limit.checked_sub(used).ok_or(Error::HeapLimit)?;
+        self.regexes.truncate(self.remaining / regexp::RESERVE);
         Ok(())
     }
 }

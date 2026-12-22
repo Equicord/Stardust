@@ -1,12 +1,22 @@
 use super::{Error, Heap, Kind, Value};
 use regex::RegexBuilder;
 use std::ops::Range;
+use std::rc::Rc;
+
+const LIMIT: usize = 1 << 20;
+pub(super) const RESERVE: usize = LIMIT * 2 + 8192;
+
+pub(super) struct Cached {
+    pattern: String,
+    flags: String,
+    regex: Rc<regex::Regex>,
+}
 
 pub(super) struct Search {
-    pub regex: regex::Regex,
+    pub regex: Rc<regex::Regex>,
     pub flags: String,
     pub weight: usize,
-    exclude: Option<regex::Regex>,
+    exclude: Option<Rc<regex::Regex>>,
 }
 
 impl Search {
@@ -42,7 +52,7 @@ impl Search {
 
 impl Heap {
     pub(super) fn string_search(
-        &self,
+        &mut self,
         receiver: &Value,
         input: &str,
         fuel: &mut Range<u64>,
@@ -99,11 +109,11 @@ impl Heap {
     }
 
     pub(super) fn compile_regex(
-        &self,
+        &mut self,
         receiver: &Value,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<(regex::Regex, String, usize), Error> {
+    ) -> Result<(Rc<regex::Regex>, String, usize), Error> {
         let (Value::String(pattern), Value::String(flags)) =
             (self.get(receiver, "source")?, self.get(receiver, "flags")?)
         else {
@@ -114,12 +124,12 @@ impl Heap {
     }
 
     fn compile_pattern(
-        &self,
+        &mut self,
         pattern: &str,
         flags: &str,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<regex::Regex, Error> {
+    ) -> Result<Rc<regex::Regex>, Error> {
         if pattern.len() > 4096 {
             return Err(Error::HeapLimit);
         }
@@ -129,6 +139,15 @@ impl Heap {
         }
         fuel.start += cost;
 
+        if let Some(hit) = self
+            .regexes
+            .iter()
+            .find(|r| r.pattern == pattern && r.flags == flags)
+        {
+            return Ok(hit.regex.clone());
+        }
+        let capacity = (self.remaining / RESERVE).min(8);
+        self.regexes.truncate(capacity.saturating_sub(1));
         let mut source = String::new();
         let mut chars = pattern.chars();
         let mut in_class = false;
@@ -157,7 +176,7 @@ impl Heap {
                 }
             }
         }
-        let limit = (self.remaining / 2).min(1 << 20);
+        let limit = (self.remaining / 2).min(LIMIT);
         let regex = RegexBuilder::new(&source)
             .size_limit(limit)
             .dfa_size_limit(limit)
@@ -171,6 +190,14 @@ impl Heap {
                 _ => Error::Unsupported("regular expression syntax".into()),
             })?;
 
+        let regex = Rc::new(regex);
+        if capacity > 0 && flags.len() <= 7 {
+            self.regexes.push_front(Cached {
+                pattern: pattern.to_owned(),
+                flags: flags.to_owned(),
+                regex: regex.clone(),
+            });
+        }
         Ok(regex)
     }
 

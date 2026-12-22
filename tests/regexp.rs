@@ -1,6 +1,25 @@
 use stardust::{Error, Limits, Sandbox, Value};
 
 #[test]
+fn repeated_patterns_keep_flags_positions_and_instruction_costs() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval("const a = /x/g, b = /x/g; a.test('x') && b.test('x') && !a.test('x') && /x/i.test('X') && !/x/.test('X')").unwrap(),
+        Value::Bool(true)
+    );
+    let mut vm = Sandbox::new(Limits {
+        instructions: 1500,
+        ..Limits::default()
+    })
+    .unwrap();
+    assert_eq!(vm.eval("/abc/.test('abc')").unwrap(), Value::Bool(true));
+    assert!(matches!(
+        vm.eval("/abc/.test('abc') && /abc/.test('abc')"),
+        Err(Error::InstructionLimit)
+    ));
+}
+
+#[test]
 fn replacement_callbacks_keep_captures_and_utf16_offsets() {
     let mut vm = Sandbox::new(Limits::default()).unwrap();
     assert_eq!(
