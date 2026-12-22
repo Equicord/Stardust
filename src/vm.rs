@@ -525,6 +525,7 @@ impl Heap {
             todo.push(*id);
         }
         let mut programs = std::collections::HashSet::new();
+        let mut last_program = None;
         let mut weak = std::collections::HashMap::<usize, Vec<usize>>::new();
         let mut used = self.timers.trace(&mut todo);
         while let Some(id) = todo.pop() {
@@ -533,7 +534,9 @@ impl Heap {
                 continue;
             }
             used += size_of::<Node>() + 32;
-            if let Some(values) = weak.remove(&id) {
+            if !weak.is_empty()
+                && let Some(values) = weak.remove(&id)
+            {
                 todo.extend(values)
             }
             if let Kind::WeakMap(entries) = &node.kind {
@@ -550,6 +553,7 @@ impl Heap {
                 }
             }
             if let Kind::Closure(program, ..) = &node.kind
+                && last_program.replace(program.0.as_ptr()) != Some(program.0.as_ptr())
                 && programs.insert(program.0.as_ptr())
             {
                 used += program.1;
