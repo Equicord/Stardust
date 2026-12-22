@@ -9,6 +9,8 @@ mod buffers;
 mod collections;
 #[path = "date.rs"]
 mod date;
+#[path = "import.rs"]
+mod import;
 #[path = "intrinsics.rs"]
 mod intrinsics;
 #[path = "jobs.rs"]
@@ -1110,6 +1112,17 @@ impl Sandbox {
         data: &Json,
         timeout: Duration,
     ) -> Result<Option<Json>, Error> {
+        self.dispatch_with(receiver, group, event, timeout, |heap| heap.import(data, 0))
+    }
+
+    fn dispatch_with(
+        &mut self,
+        receiver: &Value,
+        group: &str,
+        event: &str,
+        timeout: Duration,
+        mut import: impl FnMut(&mut Heap) -> Result<Value, Error>,
+    ) -> Result<Option<Json>, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -1133,7 +1146,10 @@ impl Sandbox {
                     continue;
                 };
                 self.closed = true;
-                let input = self.heap.import(answer.as_ref().unwrap_or(data), 0)?;
+                let input = match &answer {
+                    Some(data) => self.heap.import(data, 0)?,
+                    None => import(&mut self.heap)?,
+                };
                 let frame = self.frame(
                     id,
                     receiver.clone(),

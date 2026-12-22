@@ -110,8 +110,25 @@ fn main() -> io::Result<()> {
             };
             line
         };
-        let args: Vec<Value> = serde_json::from_slice(&line)?;
+        let raw = line.strip_suffix(b"]\n").and_then(|frame| {
+            let (before, tail) = match frame.strip_prefix(br#"["before","#) {
+                Some(tail) => (true, tail),
+                None => (false, frame.strip_prefix(br#"["after","#)?),
+            };
+            let mut names = serde_json::Deserializer::from_slice(tail).into_iter::<String>();
+            let name = names.next()?.ok()?;
+            let data = tail[names.byte_offset()..].strip_prefix(b",")?;
+            Some((before, name, data))
+        });
+        let args: Vec<Value> = if raw.is_some() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(&line)?
+        };
         let result = (|| -> Result<Option<Value>, Error> {
+            if let (Some((before, event, data)), Some(p)) = (raw, plugin.as_mut()) {
+                return p.dispatch_raw(&event, data, before);
+            }
             match (args.as_slice(), plugin.as_mut()) {
                 (
                     [
