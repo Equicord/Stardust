@@ -84,3 +84,15 @@ fn iterate_collections_and_truncate_arrays() {
         Value::Bool(true)
     );
 }
+
+#[test]
+fn old_objects_retain_new_references_across_collections() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.eval("const root={}; const key={}; const weak=new WeakMap(); function read(){return root.child.n+weak.get(key).n} 0").unwrap();
+    vm.eval("root.child={n:40}; weak.set(key,{n:2}); 0")
+        .unwrap();
+    for _ in 0..5 {
+        vm.eval("({temporary:[1,2,3]}); 0").unwrap();
+    }
+    assert_eq!(vm.eval("read()").unwrap(), Value::Number(42.));
+}

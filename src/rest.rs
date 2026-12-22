@@ -30,9 +30,7 @@ impl Heap {
                     };
                     excluded.insert(key);
                 }
-                self.nodes[id]
-                    .as_mut()
-                    .ok_or(Error::InvalidBytecode)?
+                self.node_mut(id)?
                     .fields
                     .retain(|key, _| !excluded.contains(key));
                 stack.push(result);

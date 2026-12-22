@@ -103,9 +103,7 @@ impl Heap {
                 if method == "weakSet" {
                     self.charge(128 + super::payload(value))?
                 }
-                let Kind::WeakMap(entries) =
-                    &mut self.nodes[*id].as_mut().ok_or(Error::InvalidBytecode)?.kind
-                else {
+                let Kind::WeakMap(entries) = &mut self.node_mut(*id)?.kind else {
                     return Err(Error::Script("invalid WeakMap receiver".into()));
                 };
                 match method {

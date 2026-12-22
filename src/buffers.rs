@@ -79,11 +79,7 @@ impl View {
     ) -> Result<(), Error> {
         let range = self.range(offset, w)?;
         let n = (v.number()?.trunc() % 4294967296.) as i64 as u32;
-        let Kind::Buffer(bytes) = &mut heap.nodes[self.buffer]
-            .as_mut()
-            .ok_or(Error::InvalidBytecode)?
-            .kind
-        else {
+        let Kind::Buffer(bytes) = &mut heap.node_mut(self.buffer)?.kind else {
             return Err(Error::InvalidBytecode);
         };
         if little {

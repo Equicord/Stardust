@@ -72,6 +72,8 @@ enum Kind {
 struct Heap {
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
+    tenured: Vec<bool>,
+    tenured_bytes: usize,
     remaining: usize,
     bind: usize,
     timers: timers::Timers,
@@ -189,6 +191,16 @@ impl Heap {
             .ok_or(Error::InvalidBytecode)
     }
 
+    fn node_mut(&mut self, id: usize) -> Result<&mut Node, Error> {
+        if self.tenured.get(id) == Some(&true) {
+            self.tenured.clear();
+        }
+        self.nodes
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .ok_or(Error::InvalidBytecode)
+    }
+
     fn put(&mut self, id: usize, key: &str, value: Value, mutable: bool) -> Result<(), Error> {
         let node = self.node(id)?;
         let existing = node.fields.get(key);
@@ -201,7 +213,7 @@ impl Heap {
             FIELD_BYTES + key.len()
         };
         self.charge(cost + payload(&value))?;
-        let node = self.nodes[id].as_mut().ok_or(Error::InvalidBytecode)?;
+        let node = self.node_mut(id)?;
         if matches!(node.kind, Kind::Array)
             && let Ok(index) = key.parse::<u32>()
             && index < u32::MAX
@@ -436,10 +448,7 @@ impl Heap {
                     self.charge(key.len() + payload(&v))?;
                     fields.insert(key, (v, true));
                 }
-                self.nodes[id]
-                    .as_mut()
-                    .ok_or(Error::InvalidBytecode)?
-                    .fields = fields;
+                self.node_mut(id)?.fields = fields;
                 self.put(id, "length", Value::Number(items.len() as f64), false)?;
                 Value::Ref(id)
             }
@@ -452,10 +461,7 @@ impl Heap {
                     self.charge(key.len() + payload(&v))?;
                     fields.insert(key.clone(), (v, true));
                 }
-                self.nodes[id]
-                    .as_mut()
-                    .ok_or(Error::InvalidBytecode)?
-                    .fields = fields;
+                self.node_mut(id)?.fields = fields;
                 Value::Ref(id)
             }
         })
@@ -525,7 +531,18 @@ impl Heap {
         result: &Value,
         limit: usize,
     ) -> Result<(), Error> {
-        let mut seen = vec![false; self.nodes.len()];
+        let mut seen = std::mem::take(&mut self.tenured);
+        let mut promote = self.timers.next().is_none()
+            && !matches!(result, Value::Ref(id) if Some(*id) != plugin && *id != 0 && *id != self.bind);
+        if !promote || plugin.is_some_and(|id| seen.get(id) != Some(&true)) {
+            seen.clear();
+        }
+        let retained = if seen.is_empty() {
+            0
+        } else {
+            self.tenured_bytes
+        };
+        seen.resize(self.nodes.len(), false);
         let mut todo = vec![0, self.bind];
         todo.extend(plugin);
         if let Value::Ref(id) = result {
@@ -534,7 +551,7 @@ impl Heap {
         let mut programs = std::collections::HashSet::new();
         let mut last_program = None;
         let mut weak = std::collections::HashMap::<usize, Vec<usize>>::new();
-        let mut used = self.timers.trace(&mut todo);
+        let mut used = retained + self.timers.trace(&mut todo);
         while let Some(id) = todo.pop() {
             let node = self.node(id)?;
             if std::mem::replace(&mut seen[id], true) {
@@ -642,8 +659,14 @@ impl Heap {
                 ..
             }) = slot
             {
+                let before = entries.len();
                 entries.retain(|key, _| seen[*key]);
+                promote &= entries.len() == before;
             }
+        }
+        if promote {
+            self.tenured = seen;
+            self.tenured_bytes = used;
         }
         self.remaining = limit.checked_sub(used).ok_or(Error::HeapLimit)?;
         self.regexes.truncate(self.remaining / regexp::RESERVE);
@@ -1329,9 +1352,7 @@ impl Sandbox {
                             if frame.locals == 0 {
                                 stack[frame.base + slot] = value.clone();
                             } else {
-                                let node = self.heap.nodes[frame.locals]
-                                    .as_mut()
-                                    .ok_or(Error::InvalidBytecode)?;
+                                let node = self.heap.node_mut(frame.locals)?;
                                 node.fields[*slot].0 = value.clone();
                             }
                             continue;
@@ -1698,9 +1719,7 @@ impl Sandbox {
                                     {
                                         return Err(Error::Script("invalid array length".into()));
                                     }
-                                    let node = self.heap.nodes[id]
-                                        .as_mut()
-                                        .ok_or(Error::InvalidBytecode)?;
+                                    let node = self.heap.node_mut(id)?;
                                     if node.frozen {
                                         return Err(Error::Script(
                                             "cannot assign to length".into(),
@@ -1732,9 +1751,7 @@ impl Sandbox {
                             let Some(Value::Ref(id)) = stack.last() else {
                                 return Err(Error::InvalidBytecode);
                             };
-                            let node = self.heap.nodes[*id]
-                                .as_mut()
-                                .ok_or(Error::InvalidBytecode)?;
+                            let node = self.heap.node_mut(*id)?;
                             let Some((Value::Number(len), _)) = node.fields.get_mut("length")
                             else {
                                 return Err(Error::InvalidBytecode);
@@ -1947,10 +1964,7 @@ impl Sandbox {
                                 }
                                 Kind::Freeze => {
                                     if let Some(Value::Ref(id)) = args.first() {
-                                        self.heap.nodes[*id]
-                                            .as_mut()
-                                            .ok_or(Error::InvalidBytecode)?
-                                            .frozen = true;
+                                        self.heap.node_mut(*id)?.frozen = true;
                                     }
                                     args.drain(..).next().unwrap_or(Value::Undefined)
                                 }

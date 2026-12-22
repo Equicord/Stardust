@@ -46,11 +46,7 @@ impl Heap {
         if self.node(id)?.frozen {
             return Err(Error::Script("frozen URL".into()));
         }
-        self.nodes[id]
-            .as_mut()
-            .ok_or(Error::InvalidBytecode)?
-            .fields
-            .swap_remove(key);
+        self.node_mut(id)?.fields.swap_remove(key);
         self.put(id, key, value, false)
     }
 
@@ -215,10 +211,7 @@ impl Heap {
             let Value::Ref(params) = self.search_params(&[])? else {
                 return Err(Error::InvalidBytecode);
             };
-            self.nodes[params]
-                .as_mut()
-                .ok_or(Error::InvalidBytecode)?
-                .kind = Kind::ParamsValue(Some(id));
+            self.node_mut(params)?.kind = Kind::ParamsValue(Some(id));
             self.put(id, "searchParams", Value::Ref(params), false)?;
             let stringify = self.alloc(Kind::UrlMethod("toString"))?;
             self.put(id, "toString", Value::Ref(stringify), false)?;

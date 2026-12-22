@@ -25,9 +25,7 @@ impl Queue {
         )?;
         if let Value::Ref(id) = job.awaited {
             self.rejected.remove(&id);
-            if let Kind::Pending(waiting) =
-                &mut heap.nodes[id].as_mut().ok_or(Error::InvalidBytecode)?.kind
-            {
+            if let Kind::Pending(waiting) = &mut heap.node_mut(id)?.kind {
                 waiting.push(job);
                 return Ok(());
             }
@@ -43,7 +41,7 @@ impl Queue {
         result: Result<Value, Value>,
     ) -> Result<Value, Error> {
         heap.charge(payload(result.as_ref().unwrap_or_else(|v| v)))?;
-        let node = heap.nodes[id].as_mut().ok_or(Error::InvalidBytecode)?;
+        let node = heap.node_mut(id)?;
         let Kind::Pending(waiting) = &mut node.kind else {
             return Err(Error::InvalidBytecode);
         };
