@@ -33,6 +33,27 @@ fn separate_globals_and_no_ambient_host() {
 }
 
 #[test]
+fn restored_builtins_do_not_share_mutations_or_host_bindings() {
+    for n in 0..4 {
+        let mut vm = sandbox();
+        assert_eq!(
+            vm.eval("typeof Math.extra").unwrap(),
+            Value::String("undefined".into())
+        );
+        assert_eq!(
+            vm.eval("typeof localHost").unwrap(),
+            Value::String("undefined".into())
+        );
+        vm.register("localHost", move |_| Ok(Value::Number(n as f64)))
+            .unwrap();
+        assert_eq!(
+            vm.eval("Math.extra = localHost(); Math.extra").unwrap(),
+            Value::Number(n as f64)
+        );
+    }
+}
+
+#[test]
 fn compiled_plugins_keep_separate_closures_and_receivers() {
     let program = Program::compile(
         "let n = 0; definePlugin({ base: 2, add(x) { n += x; return this.base + n } })",

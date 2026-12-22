@@ -6,6 +6,7 @@ use std::rc::Rc;
 const LIMIT: usize = 1 << 20;
 pub(super) const RESERVE: usize = LIMIT * 2 + 8192;
 
+#[derive(Clone)]
 pub(super) struct Cached {
     pattern: String,
     flags: String,

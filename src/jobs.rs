@@ -3,6 +3,7 @@ use std::collections::{HashSet, VecDeque};
 
 pub(super) type Handler = (usize, usize, usize, usize);
 
+#[derive(Clone)]
 pub(super) struct Job {
     pub frame: Frame,
     pub stack: Vec<Value>,

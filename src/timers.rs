@@ -7,6 +7,7 @@ use std::{
 const MAX_TIMERS: usize = 1024;
 const MAX_BATCH: usize = 64;
 
+#[derive(Clone)]
 struct Timer {
     due: Instant,
     period: Option<Duration>,
@@ -14,7 +15,7 @@ struct Timer {
     args: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Timers {
     entries: BTreeMap<u32, Timer>,
     next_id: u32,

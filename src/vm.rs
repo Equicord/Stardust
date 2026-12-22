@@ -29,12 +29,13 @@ mod url;
 use jobs::{Handler, Job, Queue};
 use std::time::{Duration, Instant};
 
-type JsonHost = Box<dyn Fn(&[Json]) -> Result<Json, Error>>;
-type Host = Box<dyn Fn(&[Value]) -> Result<Value, Error>>;
+type JsonHost = Rc<dyn Fn(&[Json]) -> Result<Json, Error>>;
+type Host = Rc<dyn Fn(&[Value]) -> Result<Value, Error>>;
 const FIELD_BYTES: usize = 128;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
+#[derive(Clone)]
 enum Kind {
     Scope(Option<usize>),
     Object,
@@ -74,7 +75,7 @@ enum Kind {
     View(buffers::View),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Heap {
     clean: Cell<u8>,
     settings_bytes: usize,
@@ -89,6 +90,7 @@ struct Heap {
     regexes: std::collections::VecDeque<regexp::Cached>,
 }
 
+#[derive(Clone)]
 struct Node {
     watched: Cell<u8>,
     frozen: bool,
@@ -845,6 +847,33 @@ impl Sandbox {
         {
             return Err(Error::InvalidLimits);
         }
+        thread_local! {
+            static SNAPSHOT: std::cell::OnceCell<Heap> = const { std::cell::OnceCell::new() };
+            static WARM: Cell<bool> = const { Cell::new(false) };
+        }
+        let heap = if let Some(heap) = SNAPSHOT.with(|s| s.get().cloned()) {
+            heap
+        } else {
+            let heap = Self::initialize()?;
+            if WARM.replace(true) {
+                SNAPSHOT.with(|s| {
+                    s.get_or_init(|| heap.clone());
+                });
+            }
+            heap
+        };
+        let mut vm = Self::from_heap(heap, limits);
+        let baseline = Limits::default().heap_bytes - vm.heap.remaining;
+        vm.limits.heap_bytes = limits
+            .heap_bytes
+            .checked_add(baseline)
+            .ok_or(Error::InvalidLimits)?;
+        vm.heap
+            .collect(None, &Value::Undefined, vm.limits.heap_bytes)?;
+        Ok(vm)
+    }
+
+    fn initialize() -> Result<Heap, Error> {
         let mut heap = Heap {
             remaining: Limits::default().heap_bytes,
             ..Heap::default()
@@ -897,28 +926,24 @@ impl Sandbox {
             let id = heap.alloc(Kind::Timer(repeat))?;
             heap.put(global, name, Value::Ref(id), false)?;
         }
-        let mut vm = Self {
-            limits: Limits::default(),
+        let mut vm = Self::from_heap(heap, Limits::default());
+        thread_local! {
+            static BUILTINS: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
+        }
+        BUILTINS.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        Ok(vm.heap)
+    }
+
+    fn from_heap(heap: Heap, limits: Limits) -> Self {
+        Self {
+            limits,
             heap,
             plugin: None,
             prelude: None,
             registration_instructions: limits.instructions,
             wildcards: Vec::new(),
             closed: false,
-        };
-        thread_local! {
-            static BUILTINS: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
         }
-        BUILTINS.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
-        let baseline = vm.limits.heap_bytes - vm.heap.remaining;
-        vm.limits = limits;
-        vm.limits.heap_bytes = limits
-            .heap_bytes
-            .checked_add(baseline)
-            .ok_or(Error::InvalidLimits)?;
-        vm.heap
-            .collect(None, &Value::Undefined, vm.limits.heap_bytes)?;
-        Ok(vm)
     }
 
     pub fn register(
@@ -929,7 +954,7 @@ impl Sandbox {
         if self.closed {
             return Err(Error::Closed);
         }
-        self.install(path, Kind::Host(Box::new(callback)))
+        self.install(path, Kind::Host(Rc::new(callback)))
     }
 
     pub fn register_json(
@@ -937,7 +962,7 @@ impl Sandbox {
         path: &str,
         callback: impl Fn(&[Json]) -> Result<Json, Error> + 'static,
     ) -> Result<(), Error> {
-        self.install(path, Kind::JsonHost(Box::new(callback)))
+        self.install(path, Kind::JsonHost(Rc::new(callback)))
     }
 
     fn install(&mut self, path: &str, kind: Kind) -> Result<(), Error> {
