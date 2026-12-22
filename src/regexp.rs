@@ -24,6 +24,8 @@ impl Heap {
         let test = self.alloc(Kind::RegexTest)?;
         self.put(object, "source", Value::String(pattern), false)?;
         self.put(object, "flags", Value::String(canonical), false)?;
+        let exec = self.alloc(Kind::RegexExec)?;
+        self.put(object, "exec", Value::Ref(exec), false)?;
         self.put(object, "test", Value::Ref(test), false)?;
         self.put(object, "lastIndex", Value::Number(0.0), true)?;
         Ok(Value::Ref(object))
@@ -94,11 +96,12 @@ impl Heap {
         Ok((regex, flags, pattern.len() + 1))
     }
 
-    pub(super) fn regex_test(
+    pub(super) fn regex_match(
         &mut self,
         receiver: &Value,
         args: &[Value],
         fuel: &mut Range<u64>,
+        exec: bool,
     ) -> Result<Value, Error> {
         let Value::Ref(id) = receiver else {
             return Err(Error::Script("expected regular expression".into()));
@@ -106,14 +109,15 @@ impl Heap {
         let input = args.first().unwrap_or(&Value::Undefined).text()?;
         let (regex, flags, _) = self.compile_regex(receiver, &input, fuel)?;
         let sticky = flags.contains('y');
-        if !sticky && !flags.contains('g') {
-            return Ok(Value::Bool(regex.is_match(&input)));
-        }
-
-        let Value::Number(index) = self.get(receiver, "lastIndex")? else {
-            return Err(Error::Script("expected numeric lastIndex".into()));
+        let stateful = sticky || flags.contains('g');
+        let index = if stateful {
+            let Value::Number(index) = self.get(receiver, "lastIndex")? else {
+                return Err(Error::Script("expected numeric lastIndex".into()));
+            };
+            index as usize
+        } else {
+            0
         };
-        let index = index as usize;
         let mut units = 0;
         let mut start = 0;
         for ch in input.chars() {
@@ -123,12 +127,52 @@ impl Heap {
             units += ch.len_utf16();
             start += ch.len_utf8();
         }
-        let found = (units == index)
-            .then(|| regex.find_at(&input, start))
-            .flatten()
-            .filter(|m| !sticky || m.start() == start);
-        let next = found.map_or(0, |m| input[..m.end()].encode_utf16().count());
-        self.put(*id, "lastIndex", Value::Number(next as f64), true)?;
-        Ok(Value::Bool(found.is_some()))
+        let captures = (units == index && exec)
+            .then(|| regex.captures_at(&input, start))
+            .flatten();
+        let found = if exec {
+            captures.as_ref().and_then(|c| c.get(0))
+        } else {
+            (units == index)
+                .then(|| regex.find_at(&input, start))
+                .flatten()
+        }
+        .filter(|m| !sticky || m.start() == start);
+        if stateful {
+            let next = found.map_or(0, |m| input[..m.end()].encode_utf16().count());
+            self.put(*id, "lastIndex", Value::Number(next as f64), true)?;
+        }
+        if !exec {
+            return Ok(Value::Bool(found.is_some()));
+        }
+        let (Some(m), Some(captures)) = (found, captures) else {
+            return Ok(Value::Null);
+        };
+        let result = self.alloc(Kind::Array)?;
+        self.put(result, "length", Value::Number(captures.len() as f64), true)?;
+        self.put(
+            result,
+            "index",
+            Value::Number(input[..m.start()].encode_utf16().count() as f64),
+            true,
+        )?;
+        let mut groups = Value::Undefined;
+        for (i, name) in regex.capture_names().enumerate() {
+            let value = captures
+                .get(i)
+                .map_or(Value::Undefined, |v| Value::String(v.as_str().to_owned()));
+            if let Some(name) = name {
+                if matches!(groups, Value::Undefined) {
+                    groups = Value::Ref(self.alloc(Kind::Object)?);
+                }
+                if let Value::Ref(group) = groups {
+                    self.put(group, name, value.clone(), true)?;
+                }
+            }
+            self.put(result, &i.to_string(), value, true)?;
+        }
+        self.put(result, "groups", groups, true)?;
+        self.put(result, "input", Value::String(input), true)?;
+        Ok(Value::Ref(result))
     }
 }

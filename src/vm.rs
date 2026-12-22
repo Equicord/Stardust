@@ -52,6 +52,7 @@ enum Kind {
     DateMethod(&'static str),
     RegExp,
     RegexTest,
+    RegexExec,
     Getter(usize),
     Bound(Box<(usize, Value, Vec<Value>)>),
     Bind,
@@ -313,6 +314,7 @@ impl Heap {
                         | Kind::DateMethod(_)
                         | Kind::RegExp
                         | Kind::RegexTest
+                        | Kind::RegexExec
                         | Kind::Url
                         | Kind::SearchParams
                         | Kind::UrlMethod(_)
@@ -1646,7 +1648,12 @@ impl Sandbox {
                                     self.heap.date_method(method, &receiver, &args)?
                                 }
                                 Kind::RegExp => self.heap.regexp(&args)?,
-                                Kind::RegexTest => self.heap.regex_test(&receiver, &args, fuel)?,
+                                Kind::RegexTest | Kind::RegexExec => self.heap.regex_match(
+                                    &receiver,
+                                    &args,
+                                    fuel,
+                                    matches!(self.heap.node(id)?.kind, Kind::RegexExec),
+                                )?,
                                 Kind::JsonHost(callback) => {
                                     let mut budget = self.heap.remaining;
                                     let input = args

@@ -151,3 +151,28 @@ fn rejects_unsupported_patterns_and_bounds_work() {
         Err(Error::Script(_))
     ));
 }
+
+#[test]
+fn exec_tracks_mentions_and_resets_after_a_miss() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval(
+            r#"const re = /<@!?(\d{17,20})>/g;
+        const msg = "😃<@12345678901234567> <@!12345678901234568>";
+        const a = re.exec(msg);
+        const b = re.exec(msg);
+        a.index === 2 && a.input === msg && a[1] === "12345678901234567" &&
+        b[1] === "12345678901234568" && re.exec(msg) === null && re.lastIndex === 0"#
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        vm.eval(
+            r#"const r = /(?<word>a)(b)?/; r.lastIndex = 9;
+        const m = r.exec("a"); m.groups.word === "a" && m[2] === undefined && r.lastIndex === 9"#
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+}
