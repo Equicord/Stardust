@@ -257,13 +257,16 @@ fn main() -> io::Result<()> {
             Err(e) => reply["error"] = Value::String(e.to_string()),
         }
         if !done && let Some(p) = &plugin {
-            let hooks = (
-                p.event_names("gatewayBefore").map_err(io::Error::other)?,
-                p.event_names("gateway").map_err(io::Error::other)?,
-            );
-            if subscriptions.as_ref() != Some(&hooks) {
-                reply["hooks"] = json!({"before":hooks.0,"after":hooks.1});
-                subscriptions = Some(hooks);
+            let initial = subscriptions.is_none();
+            let (before, after) = subscriptions.get_or_insert_with(|| (Vec::new(), Vec::new()));
+            let before_changed = p
+                .refresh_event_names("gatewayBefore", before)
+                .map_err(io::Error::other)?;
+            let after_changed = p
+                .refresh_event_names("gateway", after)
+                .map_err(io::Error::other)?;
+            if initial || before_changed || after_changed {
+                reply["hooks"] = json!({"before":before,"after":after});
             }
         }
         serde_json::to_writer(&mut output, &reply)?;

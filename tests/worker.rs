@@ -201,3 +201,23 @@ fn event_frames_share_only_explicit_replacements() {
     );
     assert_eq!(input["n"], 1);
 }
+
+#[test]
+fn overlapping_subscriptions_keep_first_active_order() {
+    let mut worker = Worker::start(
+        Path::new(WORKER),
+        r#"
+        const extraHooks={gatewayBefore:{B(){},A(){},C(){}}};
+        const hooks={A(){},B(){}};
+        definePlugin({gatewayBefore:hooks,gateway:{MOVE(){hooks.A=undefined}}});
+    "#,
+        &json!({}),
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(worker.before_events, ["A", "B", "C"]);
+    worker.after("MOVE", &json!({}), TIMEOUT).unwrap();
+    assert_eq!(worker.before_events, ["B", "A", "C"]);
+    worker.after("MOVE", &json!({}), TIMEOUT).unwrap();
+    assert!(!worker.subscriptions_changed);
+}

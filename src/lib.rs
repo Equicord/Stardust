@@ -149,7 +149,14 @@ impl Plugin {
     }
 
     pub fn event_names(&self, group: &str) -> Result<Vec<String>, Error> {
-        self.sandbox.event_names(&self.receiver, group)
+        let mut names = Vec::new();
+        self.refresh_event_names(group, &mut names)?;
+        Ok(names)
+    }
+
+    pub fn refresh_event_names(&self, group: &str, names: &mut Vec<String>) -> Result<bool, Error> {
+        self.sandbox
+            .refresh_event_names(&self.receiver, group, names)
     }
 
     pub fn poll_timers(&mut self, now: Instant, timeout: Duration) -> Result<usize, Error> {

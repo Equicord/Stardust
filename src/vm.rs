@@ -970,7 +970,12 @@ impl Sandbox {
         self.heap.export(&current, 0, &mut budget)
     }
 
-    pub(crate) fn event_names(&self, receiver: &Value, group: &str) -> Result<Vec<String>, Error> {
+    pub(crate) fn refresh_event_names(
+        &self,
+        receiver: &Value,
+        group: &str,
+        names: &mut Vec<String>,
+    ) -> Result<bool, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -978,17 +983,45 @@ impl Sandbox {
             return Err(Error::Host("invalid event group".into()));
         }
         let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
-        let mut names = indexmap::IndexSet::new();
-        for owner in [receiver, &extra] {
+        let mut primary = None;
+        let mut count = 0;
+        let mut changed = false;
+        for (index, owner) in [receiver, &extra].into_iter().enumerate() {
             if let Value::Ref(id) = self.heap.property(owner, group)? {
-                for (key, (value, _)) in &self.heap.node(id)?.fields {
-                    if !matches!(value, Value::Undefined) {
-                        names.insert(key.clone());
+                let fields = &self.heap.node(id)?.fields;
+                for (key, (value, _)) in fields {
+                    if matches!(value, Value::Undefined) {
+                        continue;
                     }
+                    if let Some(node) = primary
+                        && self
+                            .heap
+                            .node(node)?
+                            .fields
+                            .get(key)
+                            .is_some_and(|(v, _)| !matches!(v, Value::Undefined))
+                    {
+                        continue;
+                    }
+                    if let Some(old) = names.get_mut(count) {
+                        if old != key {
+                            old.clone_from(key);
+                            changed = true;
+                        }
+                    } else {
+                        names.push(key.clone());
+                        changed = true;
+                    }
+                    count += 1;
+                }
+                if index == 0 {
+                    primary = Some(id);
                 }
             }
         }
-        Ok(names.into_iter().collect())
+        changed |= names.len() != count;
+        names.truncate(count);
+        Ok(changed)
     }
 
     pub(crate) fn dispatch(
