@@ -93,11 +93,11 @@ impl Heap {
                 let keys: Vec<_> = node
                     .fields
                     .keys()
-                    .filter(|k| !array || *k != "length")
+                    .filter(|k| !array || k.as_ref() != "length")
                     .cloned()
                     .collect();
                 for key in keys {
-                    self.put(*target, &key, self.get(source, &key)?, true)?;
+                    self.put_key(*target, key.clone(), self.get(source, &key)?, true)?;
                 }
             }
             Value::Bytes(bytes) => {

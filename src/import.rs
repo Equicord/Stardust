@@ -107,7 +107,7 @@ impl<'de> Visitor<'de> for Input<'_> {
             self.heap
                 .charge(FIELD_BYTES + key.len() + payload(&value))
                 .map_err(|e| self.fail(e))?;
-            fields.insert(key, (value, true));
+            fields.insert(key.into(), (value, true));
         }
         let len = fields.len();
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;
@@ -125,7 +125,7 @@ impl<'de> Visitor<'de> for Input<'_> {
             self.heap
                 .charge(FIELD_BYTES + key.len() + payload(&value))
                 .map_err(|e| self.fail(e))?;
-            fields.insert(key, (value, true));
+            fields.insert(key.into(), (value, true));
         }
         fields.sort_keys();
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;

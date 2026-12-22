@@ -45,22 +45,14 @@ fn main() {
             "if source == {source:?} {{ return Some(Bytecode {{"
         )
         .unwrap();
-        writeln!(
-            generated,
-            "strings: names(&{:?}).into_iter().map(String::into_boxed_str).collect(),",
-            code.strings
-        )
-        .unwrap();
+        writeln!(generated, "strings: names(&{:?}),", code.strings).unwrap();
         generated.push_str("objects: Box::new([");
         for keys in code.objects.iter() {
             writeln!(generated, "Box::from({keys:?}),").unwrap();
         }
         generated.push_str("]), functions: Box::new([\n");
         for f in code.functions.iter() {
-            let rest = f
-                .rest
-                .as_ref()
-                .map_or("None".into(), |s| format!("Some({s:?}.into())"));
+            let rest = format!("{:?}", f.rest);
             let owned = f.code.iter().any(|op| matches!(op, Op::BigInt(_)));
             let start = if owned {
                 "vec!["
@@ -69,7 +61,7 @@ fn main() {
             };
             writeln!(
                 generated,
-                "Function {{ vars: names(&{:?}), params: names(&{:?}), arrow: {}, bind_this: {},
+                "Function {{ vars: vec!{:?}, params: vec!{:?}, arrow: {}, bind_this: {},
                 stack_locals: {}, is_async: {}, rest: {rest}, code: {{{start}",
                 f.vars, f.params, f.arrow, f.bind_this, f.stack_locals, f.is_async
             )

@@ -23,8 +23,8 @@ mod cache {
     use crate::bytecode::{Bytecode, Function, Op};
     use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-    fn names(input: &[&str]) -> Vec<String> {
-        input.iter().map(|s| s.to_string()).collect()
+    fn names(input: &[&str]) -> Box<[std::rc::Rc<str>]> {
+        input.iter().map(|s| std::rc::Rc::from(*s)).collect()
     }
 
     include!(concat!(env!("OUT_DIR"), "/compiled.rs"));
@@ -111,7 +111,7 @@ impl Program {
         bytes += code
             .strings
             .iter()
-            .map(|s| size_of::<Box<str>>() + s.len())
+            .map(|s| size_of::<Rc<str>>() + 2 * size_of::<usize>() + s.len())
             .sum::<usize>();
         bytes += code
             .objects
@@ -124,14 +124,7 @@ impl Program {
                 std::borrow::Cow::Owned(code) => code.capacity(),
             };
             bytes += instructions * size_of::<Op>()
-                + (function.params.capacity() + function.vars.capacity()) * size_of::<String>();
-            bytes += function
-                .params
-                .iter()
-                .chain(&function.vars)
-                .chain(&function.rest)
-                .map(String::capacity)
-                .sum::<usize>();
+                + (function.params.capacity() + function.vars.capacity()) * size_of::<usize>();
             for op in function.code.iter() {
                 if matches!(op, Op::BigInt(_)) {
                     bytes += size_of::<i128>();

@@ -3,6 +3,7 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::rc::Rc;
 #[path = "buffers.rs"]
 mod buffers;
 #[path = "collections.rs"]
@@ -92,7 +93,7 @@ struct Node {
     watched: Cell<u8>,
     frozen: bool,
     kind: Kind,
-    fields: IndexMap<String, (Value, bool)>,
+    fields: IndexMap<Rc<str>, (Value, bool)>,
 }
 
 impl Node {
@@ -226,7 +227,18 @@ impl Heap {
     }
 
     fn put(&mut self, id: usize, key: &str, value: Value, mutable: bool) -> Result<(), Error> {
+        self.put_key(id, key, value, mutable)
+    }
+
+    fn put_key(
+        &mut self,
+        id: usize,
+        name: impl AsRef<str> + Into<Rc<str>>,
+        value: Value,
+        mutable: bool,
+    ) -> Result<(), Error> {
         let node = self.node(id)?;
+        let key = name.as_ref();
         let existing = node.fields.get(key);
         if node.frozen || existing.is_some_and(|(_, writable)| !writable) {
             return Err(Error::Script(format!("cannot assign to {key}")));
@@ -246,7 +258,7 @@ impl Heap {
         {
             *length = length.max(f64::from(index) + 1.0);
         }
-        node.fields.insert(key.to_owned(), (value, mutable));
+        node.fields.insert(name.into(), (value, mutable));
         Ok(())
     }
 
@@ -255,7 +267,7 @@ impl Heap {
             let node = self.node(id)?;
             if node.fields.len() <= 4 {
                 for (name, (value, _)) in &node.fields {
-                    if name == key {
+                    if name.as_ref() == key {
                         return Ok(Some((id, value)));
                     }
                 }
@@ -285,19 +297,19 @@ impl Heap {
         let mut keys: Vec<_> = node
             .fields
             .keys()
-            .filter(|key| !(matches!(node.kind, Kind::Array) && *key == "length"))
+            .filter(|key| !(matches!(node.kind, Kind::Array) && key.as_ref() == "length"))
             .cloned()
             .collect();
         keys.sort_by_key(|key| {
             key.parse::<u32>()
                 .ok()
-                .filter(|n| n.to_string() == *key)
+                .filter(|n| n.to_string() == key.as_ref())
                 .unwrap_or(u32::MAX)
         });
         let array = self.alloc(Kind::Array)?;
         self.put(array, "length", Value::Number(keys.len() as f64), false)?;
         for (i, key) in keys.into_iter().enumerate() {
-            self.put(array, &i.to_string(), Value::String(key), true)?;
+            self.put(array, &i.to_string(), Value::String(key.to_string()), true)?;
         }
         Ok(Value::Ref(array))
     }
@@ -470,7 +482,7 @@ impl Heap {
                     let v = self.import(item, depth + 1)?;
                     let key = i.to_string();
                     self.charge(key.len() + payload(&v))?;
-                    fields.insert(key, (v, true));
+                    fields.insert(Rc::from(key), (v, true));
                 }
                 self.node_mut(id)?.fields = fields;
                 self.put(id, "length", Value::Number(items.len() as f64), false)?;
@@ -483,7 +495,7 @@ impl Heap {
                 for (key, item) in items {
                     let v = self.import(item, depth + 1)?;
                     self.charge(key.len() + payload(&v))?;
-                    fields.insert(key.clone(), (v, true));
+                    fields.insert(Rc::from(key.as_str()), (v, true));
                 }
                 self.node_mut(id)?.fields = fields;
                 Value::Ref(id)
@@ -529,7 +541,7 @@ impl Heap {
                             }
                             *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;
                             map.insert(
-                                key.clone(),
+                                key.to_string(),
                                 self.export_value::<WATCH>(item, depth + 1, budget)?,
                             );
                         }
@@ -547,7 +559,7 @@ impl Heap {
                         for i in 0..len {
                             let key = i.to_string();
                             let inherited;
-                            let item = if let Some((v, _)) = node.fields.get(&key) {
+                            let item = if let Some((v, _)) = node.fields.get(key.as_str()) {
                                 v
                             } else {
                                 if WATCH {
@@ -970,9 +982,10 @@ impl Sandbox {
             return Err(Error::Closed);
         }
         self.heap.charge(program.1)?;
-        for name in &program.0.functions[0].vars {
+        for index in &program.0.functions[0].vars {
+            let name = &program.0.strings[*index];
             if !self.heap.node(0)?.fields.contains_key(name) {
-                self.heap.put(0, name, Value::Undefined, true)?;
+                self.heap.put_key(0, name.clone(), Value::Undefined, true)?;
             }
         }
         self.run(
@@ -1023,7 +1036,7 @@ impl Sandbox {
                         Value::Null => None,
                         _ => return Err(Error::Host("invalid event wildcard".into())),
                     };
-                    self.wildcards.push((prefix.clone(), target));
+                    self.wildcards.push((prefix.to_string(), target));
                 }
             }
         }
@@ -1084,12 +1097,12 @@ impl Sandbox {
                         continue;
                     }
                     if let Some(old) = names.get_mut(count) {
-                        if old != key {
-                            old.clone_from(key);
+                        if old != key.as_ref() {
+                            key.as_ref().clone_into(old);
                             changed = true;
                         }
                     } else {
-                        names.push(key.clone());
+                        names.push(key.to_string());
                         changed = true;
                     }
                     count += 1;
@@ -1238,15 +1251,17 @@ impl Sandbox {
         if f.bind_this {
             self.heap.put(scope, "this", receiver, false)?;
         }
-        for (i, name) in f.params.iter().enumerate() {
-            self.heap.put(
+        for (i, index) in f.params.iter().enumerate() {
+            let name = &program.0.strings[*index];
+            self.heap.put_key(
                 scope,
-                name,
+                name.clone(),
                 args.get(i).cloned().unwrap_or(Value::Undefined),
                 true,
             )?;
         }
-        if let Some(name) = &f.rest {
+        if let Some(index) = f.rest {
+            let name = &program.0.strings[index];
             let extras = args.get(f.params.len()..).unwrap_or_default();
             let array = self.heap.alloc(Kind::Array)?;
             for (index, value) in extras.iter().enumerate() {
@@ -1255,11 +1270,14 @@ impl Sandbox {
             }
             self.heap
                 .put(array, "length", Value::Number(extras.len() as f64), false)?;
-            self.heap.put(scope, name, Value::Ref(array), true)?;
+            self.heap
+                .put_key(scope, name.clone(), Value::Ref(array), true)?;
         }
-        for name in &f.vars {
+        for index in &f.vars {
+            let name = &program.0.strings[*index];
             if !self.heap.node(scope)?.fields.contains_key(name) {
-                self.heap.put(scope, name, Value::Undefined, true)?;
+                self.heap
+                    .put_key(scope, name.clone(), Value::Undefined, true)?;
             }
         }
         let promise = if f.is_async {
@@ -1647,7 +1665,7 @@ impl Sandbox {
                         Op::Lexical(key, mutable) | Op::Declare(key, mutable) => {
                             let key = &program.0.strings[*key];
                             let v = pop(&mut stack)?;
-                            self.heap.put(frame.scope, key, v, *mutable)?;
+                            self.heap.put_key(frame.scope, key.clone(), v, *mutable)?;
                             continue;
                         }
                         Op::Store(key) => {
@@ -1656,9 +1674,9 @@ impl Sandbox {
                                 .heap
                                 .lookup(frame.scope, key)?
                                 .ok_or_else(|| Error::Script(format!("{key} is not defined")))?;
-                            self.heap.put(
+                            self.heap.put_key(
                                 scope,
-                                key,
+                                key.clone(),
                                 stack.last().ok_or(Error::InvalidBytecode)?.clone(),
                                 true,
                             )?;
@@ -1687,7 +1705,7 @@ impl Sandbox {
                                 };
                                 let key = left.into_text()?;
                                 Value::Bool(
-                                    self.heap.node(id)?.fields.contains_key(&key)
+                                    self.heap.node(id)?.fields.contains_key(key.as_str())
                                         || !matches!(
                                             self.heap.get(&right, &key)?,
                                             Value::Undefined
@@ -1884,7 +1902,8 @@ impl Sandbox {
                                 .checked_sub(keys.len())
                                 .ok_or(Error::InvalidBytecode)?;
                             for (k, v) in keys.iter().zip(stack.drain(start..)) {
-                                self.heap.put(id, &program.0.strings[*k], v, true)?;
+                                self.heap
+                                    .put_key(id, program.0.strings[*k].clone(), v, true)?;
                             }
                             Value::Ref(id)
                         }
@@ -2001,8 +2020,8 @@ impl Sandbox {
                                     if fuel.nth(node.fields.len()).is_none() {
                                         return Err(Error::InstructionLimit);
                                     }
-                                    node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==*k));
-                                    node.fields.insert(key, (Value::Number(len), false));
+                                    node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==k.as_ref()));
+                                    node.fields.insert(key.into(), (Value::Number(len), false));
                                 } else if let Kind::View(view) = self.heap.node(id)?.kind {
                                     if view.name == "DataView" {
                                         return Err(Error::Script("invalid view property".into()));

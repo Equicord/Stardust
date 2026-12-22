@@ -3,19 +3,19 @@ use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 #[derive(Debug)]
 pub(crate) struct Bytecode {
     pub functions: Box<[Function]>,
-    pub strings: Box<[Box<str>]>,
+    pub strings: Box<[std::rc::Rc<str>]>,
     pub objects: Box<[Box<[usize]>]>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Function {
-    pub vars: Vec<String>,
+    pub vars: Vec<usize>,
     pub arrow: bool,
     pub bind_this: bool,
     pub stack_locals: bool,
     pub is_async: bool,
-    pub rest: Option<String>,
-    pub params: Vec<String>,
+    pub rest: Option<usize>,
+    pub params: Vec<usize>,
     pub code: std::borrow::Cow<'static, [Op]>,
 }
 

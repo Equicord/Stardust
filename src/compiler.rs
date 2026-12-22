@@ -60,7 +60,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
     }
     c.code.push(Op::Return);
     c.functions[0].code = c.code.into();
-    c.functions[0].vars = c.vars.into_iter().collect();
+    c.functions[0].vars = c.vars.into_iter().map(|s| c.strings.intern(s)).collect();
     Ok(Bytecode {
         functions: c.functions.into(),
         strings: c.strings.0.into_iter().collect(),
@@ -69,7 +69,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
 }
 
 #[derive(Default)]
-struct Strings(indexmap::IndexSet<Box<str>>);
+struct Strings(indexmap::IndexSet<std::rc::Rc<str>>);
 
 impl Strings {
     fn intern(&mut self, text: impl AsRef<str>) -> usize {
@@ -996,13 +996,13 @@ impl Compiler {
         }
         self.code.push(Op::Closure(self.functions.len()));
         self.functions.push(Function {
-            vars,
-            params,
+            vars: vars.into_iter().map(|s| self.strings.intern(s)).collect(),
+            params: params.into_iter().map(|s| self.strings.intern(s)).collect(),
             arrow,
             bind_this,
             stack_locals,
             is_async,
-            rest,
+            rest: rest.map(|s| self.strings.intern(s)),
             code: code.into(),
         });
         self.depth -= 1;

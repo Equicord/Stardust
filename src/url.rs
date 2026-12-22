@@ -147,7 +147,7 @@ impl Heap {
                 let mut bytes = 0;
                 for (key, (value, _)) in &node.fields {
                     let (k, v) = if matches!(node.kind, Kind::Array) {
-                        if key == "length" {
+                        if key.as_ref() == "length" {
                             continue;
                         }
                         if self.get(value, "length")? != Value::Number(2.) {
@@ -155,7 +155,7 @@ impl Heap {
                         }
                         (self.get(value, "0")?.text()?, self.get(value, "1")?.text()?)
                     } else {
-                        (key.clone(), value.text()?)
+                        (key.to_string(), value.text()?)
                     };
                     bytes += k.len() + v.len();
                     if bytes > MAX_BYTES {

@@ -32,7 +32,7 @@ impl Heap {
                 }
                 self.node_mut(id)?
                     .fields
-                    .retain(|key, _| !excluded.contains(key));
+                    .retain(|key, _| !excluded.contains(key.as_ref()));
                 stack.push(result);
             }
             Op::ArrayRest => {
@@ -88,7 +88,7 @@ impl Heap {
                     return Err(Error::InvalidBytecode);
                 }
                 for (key, (value, _)) in node.fields {
-                    if key == "length" {
+                    if key.as_ref() == "length" {
                         continue;
                     }
                     fuel.next().ok_or(Error::InstructionLimit)?;
