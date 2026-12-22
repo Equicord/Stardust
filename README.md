@@ -30,6 +30,10 @@ $prelude = "../Equicord-2/crates/equicord-loader/src/bridge/stardust/prelude.js"
 
 AlwaysAnimate changes `animate_emoji` to `true`. The loader reads one JSON packet per line and prints the resulting packet or `null` if a plugin drops it.
 
+### Profile-guided builds
+
+On Windows, run `./scripts/pgo.ps1` with `llvm-profdata` on PATH from the LLVM version used by `rustc -vV`. It trains on offline Equicord plugins and synthetic events, then prints the optimized worker path.
+
 ### Precompile plugins
 
 Stardust precompiles its built-ins. To embed plugin source and bytecode too, set `STARDUST_PRECOMPILE` to a list of bundle paths. Changed bundles compile at runtime until you rebuild.
