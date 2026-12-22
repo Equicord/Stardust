@@ -137,3 +137,40 @@ fn startup_event_runs_once_after_start() {
         Some(json!({"n":6}))
     );
 }
+
+#[test]
+fn settings_updates_cover_commands_timers_and_shutdown() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pending = stardust::worker::PendingWorker::spawn(Path::new(WORKER)).unwrap();
+    pending.on_settings = Some(Box::new(move |changed, removed| {
+        tx.send(json!([changed, removed])).unwrap();
+    }));
+    let mut worker = pending
+        .start_with_host(
+            r#"const s = pluginSettings.current;
+        s.added = "ok";
+        definePlugin({
+            start(){ s.counter++; setTimeout(()=>{ s.counter++; }, 25); },
+            remove(){ s.counter = undefined; },
+            stop(){ s.finished = true; }
+        })"#,
+            &json!({"counter":1}),
+            LIMIT,
+            "",
+            &[],
+            |_, _| panic!("unexpected host call"),
+        )
+        .unwrap();
+    assert_eq!(
+        rx.recv_timeout(LIMIT).unwrap(),
+        json!([{"counter":2,"added":"ok"},[]])
+    );
+    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), json!([{"counter":3},[]]));
+    worker.call("remove", &[], LIMIT).unwrap();
+    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), json!([{}, ["counter"]]));
+    worker.stop(LIMIT).unwrap();
+    assert_eq!(
+        rx.recv_timeout(LIMIT).unwrap(),
+        json!([{"finished":true},[]])
+    );
+}

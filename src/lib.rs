@@ -134,7 +134,11 @@ impl Plugin {
     }
 
     pub fn settings(&self) -> Result<serde_json::Value, Error> {
-        self.sandbox.settings()
+        self.sandbox.settings("current")
+    }
+
+    pub fn settings_defaults(&self) -> Result<serde_json::Value, Error> {
+        self.sandbox.settings("defaults")
     }
 
     pub fn next_timer(&self) -> Option<Instant> {

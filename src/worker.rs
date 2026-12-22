@@ -102,7 +102,10 @@ pub struct Worker {
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
+type SettingsListener = Box<dyn FnMut(&serde_json::Map<String, Value>, &[Value]) + Send>;
+
 pub struct PendingWorker {
+    pub on_settings: Option<SettingsListener>,
     child: Option<Child>,
     elapsed: Duration,
     pub initial_before: Option<(String, Value)>,
@@ -139,6 +142,7 @@ impl PendingWorker {
         Ok(Self {
             child: Some(child),
             initial_before: None,
+            on_settings: None,
             elapsed: start.elapsed(),
         })
     }
@@ -193,6 +197,12 @@ impl PendingWorker {
                 .map_err(|e| Error::Host(e.to_string()))?,
         );
         let allowed: Vec<_> = grants.iter().map(|s| s.to_string()).collect();
+        let mut listener = self.on_settings.take();
+        let load = if listener.is_some() {
+            "loadWatchingSettings"
+        } else {
+            "load"
+        };
         worker.reader = Some(
             std::thread::Builder::new()
                 .name("stardust-replies".into())
@@ -212,7 +222,19 @@ impl PendingWorker {
                         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                             break;
                         };
-                        if let Some(method) = message.get("call").and_then(Value::as_str) {
+                        if let Some(changes) = message.get("settings") {
+                            let (Some(listener), Some(values), Some(removed)) = (
+                                listener.as_mut(),
+                                changes.as_object(),
+                                message["removed"].as_array(),
+                            ) else {
+                                break;
+                            };
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            listener(values, removed);
+                        } else if let Some(method) = message.get("call").and_then(Value::as_str) {
                             let Some(args) = message.get("args").and_then(Value::as_array) else {
                                 break;
                             };
@@ -247,7 +269,7 @@ impl PendingWorker {
             None => serde_json::json!([settings, grants, prelude]),
         };
         worker.startup_result = worker.request(
-            "load",
+            load,
             Some((source, Payload::Value(&config))),
             timeout.saturating_sub(start.elapsed()),
         )?;

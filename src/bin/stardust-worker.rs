@@ -8,6 +8,32 @@ use std::{cell::Cell, rc::Rc};
 #[cfg(windows)]
 mod limits;
 
+fn publish_settings(plugin: &Plugin, previous: &mut Option<Value>) -> io::Result<()> {
+    let Some(old) = previous else { return Ok(()) };
+    let current = plugin.settings().map_err(io::Error::other)?;
+    if *old == current {
+        return Ok(());
+    }
+    let (Some(before), Some(after)) = (old.as_object(), current.as_object()) else {
+        return Err(io::Error::other("expected settings object"));
+    };
+    let changed: serde_json::Map<_, _> = after
+        .iter()
+        .filter(|(key, v)| before.get(*key) != Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let removed: Vec<_> = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .collect();
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut output, &json!({"settings":changed,"removed":removed}))?;
+    writeln!(output)?;
+    output.flush()?;
+    *old = current;
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     #[cfg(windows)]
     limits::install()?;
@@ -35,12 +61,14 @@ fn main() -> io::Result<()> {
     let pending = Rc::new(Cell::new(None));
     let mut plugin: Option<Plugin> = None;
     let mut subscriptions = Value::Null;
+    let mut previous = None;
     loop {
         if let Some(p) = plugin.as_mut()
             && p.next_timer().is_some_and(|due| due <= Instant::now())
         {
             p.poll_timers(Instant::now(), Limits::default().timeout)
                 .map_err(io::Error::other)?;
+            publish_settings(p, &mut previous)?;
         }
         let line = if let Some(line) = pending.take() {
             line
@@ -68,7 +96,7 @@ fn main() -> io::Result<()> {
                         Value::Array(config),
                     ],
                     None,
-                ) if cmd == "load" => {
+                ) if cmd == "load" || cmd == "loadWatchingSettings" => {
                     let [
                         settings,
                         Value::Array(grants),
@@ -132,6 +160,17 @@ fn main() -> io::Result<()> {
                         settings,
                         &json!({}),
                     )?;
+                    if cmd == "loadWatchingSettings" {
+                        let mut baseline = loaded.settings_defaults()?;
+                        if let (Some(defaults), Some(current)) =
+                            (baseline.as_object_mut(), settings.as_object())
+                        {
+                            defaults.extend(current.clone());
+                        } else {
+                            baseline = settings.clone();
+                        }
+                        previous = Some(baseline);
+                    }
                     loaded.call_optional("start", &[])?;
                     let result = match initial {
                         [] => None,
@@ -181,6 +220,11 @@ fn main() -> io::Result<()> {
                 _ => Err(Error::Host("invalid worker request".into())),
             }
         })();
+        if result.is_ok()
+            && let Some(p) = &plugin
+        {
+            publish_settings(p, &mut previous)?;
+        }
         let done = result.is_err() || args.len() == 1;
         let mut reply = json!({});
         match result {

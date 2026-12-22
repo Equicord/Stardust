@@ -840,9 +840,9 @@ impl Sandbox {
         self.plugin.map(Value::Ref).ok_or(Error::MissingPlugin)
     }
 
-    pub(crate) fn settings(&self) -> Result<Json, Error> {
+    pub(crate) fn settings(&self, field: &str) -> Result<Json, Error> {
         let settings = self.heap.get(&Value::Ref(0), "pluginSettings")?;
-        let current = self.heap.get(&settings, "current")?;
+        let current = self.heap.get(&settings, field)?;
         let mut budget = self.heap.remaining;
         self.heap.export(&current, 0, &mut budget)
     }
