@@ -67,15 +67,18 @@ impl Heap {
         &mut self,
         op: &Op,
         stack: &mut Vec<Value>,
+        args: &mut Vec<Value>,
         fuel: &mut Range<u64>,
-    ) -> Result<Vec<Value>, Error> {
+    ) -> Result<(), Error> {
+        args.clear();
         match op {
             Op::Call(count) | Op::Invoke(count) => {
                 let start = stack
                     .len()
                     .checked_sub(*count)
                     .ok_or(Error::InvalidBytecode)?;
-                Ok(stack.split_off(start))
+                args.extend(stack.drain(start..));
+                Ok(())
             }
             Op::CallSpread(_) => {
                 let Some(Value::Ref(id)) = stack.pop() else {
@@ -86,7 +89,6 @@ impl Heap {
                 if !matches!(node.kind, Kind::Array) {
                     return Err(Error::InvalidBytecode);
                 }
-                let mut args = Vec::new();
                 for (key, (value, _)) in node.fields {
                     if key == "length" {
                         continue;
@@ -94,7 +96,7 @@ impl Heap {
                     fuel.next().ok_or(Error::InstructionLimit)?;
                     args.push(value);
                 }
-                Ok(args)
+                Ok(())
             }
             _ => Err(Error::InvalidBytecode),
         }

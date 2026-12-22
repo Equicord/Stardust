@@ -1214,6 +1214,7 @@ impl Sandbox {
             awaited,
         } = job;
         let mut callers: Vec<Frame> = Vec::new();
+        let mut args = Vec::new();
         let mut rejection = None;
         if frame.pc != 0 {
             let value = if let Value::Ref(id) = awaited
@@ -1696,7 +1697,7 @@ impl Sandbox {
                             continue;
                         }
                         Op::Call(_) | Op::Invoke(_) | Op::CallSpread(_) => {
-                            let mut args = self.heap.arguments(op, &mut stack, fuel)?;
+                            self.heap.arguments(op, &mut stack, &mut args, fuel)?;
                             if args.len() > self.limits.stack_bytes / size_of::<Value>() {
                                 return Err(Error::StackLimit);
                             }
@@ -1740,7 +1741,7 @@ impl Sandbox {
                                             "bind requires a function".into(),
                                         ));
                                     };
-                                    let mut args = args.into_iter();
+                                    let mut args = std::mem::take(&mut args).into_iter();
                                     let context = args.next().unwrap_or(Value::Undefined);
                                     let prefix: Vec<_> = args.collect();
                                     self.heap.charge(prefix.len() * size_of::<Value>())?;
@@ -1831,6 +1832,7 @@ impl Sandbox {
                                         return Err(Error::Timeout);
                                     }
                                     let value = callback(&args)?;
+                                    args.clear();
                                     if matches!(value, Value::Ref(_)) {
                                         return Err(Error::Host(
                                             "cannot import object references".into(),
@@ -1851,7 +1853,7 @@ impl Sandbox {
                                             .ok_or(Error::InvalidBytecode)?
                                             .frozen = true;
                                     }
-                                    args.into_iter().next().unwrap_or(Value::Undefined)
+                                    args.drain(..).next().unwrap_or(Value::Undefined)
                                 }
                                 Kind::NewPromise => {
                                     let Some(executor) = args.first() else {
@@ -1892,7 +1894,7 @@ impl Sandbox {
                                     let pending = *pending;
                                     if matches!(self.heap.node(pending)?.kind, Kind::Pending(_)) {
                                         let value =
-                                            args.into_iter().next().unwrap_or(Value::Undefined);
+                                            args.drain(..).next().unwrap_or(Value::Undefined);
                                         let result = if *success { Ok(value) } else { Err(value) };
                                         queue.settle(&mut self.heap, pending, result)?;
                                     }

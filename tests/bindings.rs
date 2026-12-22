@@ -67,3 +67,13 @@ fn rest_parameters_preserve_order() {
     );
     assert_eq!(run("const f=(a,...xs)=>xs.length; f()"), Value::Number(0.));
 }
+
+#[test]
+fn changing_call_arity_keeps_arguments_separate() {
+    assert_eq!(
+        run(
+            "function f(a=2,...tail){return a+tail.length} const g=f.bind(null,10); f(1,2,3); g(...[4,5])+f()+f(26,1,2)"
+        ),
+        Value::Number(42.)
+    );
+}
