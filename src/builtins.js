@@ -102,6 +102,19 @@ function Error(message) {
 }
 
 Array.prototype = Object.freeze({
+    slice(start = 0, end = this.length) {
+        const length = this.length;
+        start = Math.trunc(start) || 0;
+        end = Math.trunc(end) || 0;
+        const first = start < 0 ? Math.max(length + start, 0) : Math.min(length, start);
+        const last = end < 0 ? Math.max(length + end, 0) : Math.min(length, end);
+        const out = [];
+        for (let i = first; i < last; i++) {
+            if (i in this) out[i - first] = this[i];
+        }
+        out.length = Math.max(0, last - first);
+        return out;
+    },
     splice(...args) {
         const length = this.length;
         const start = Math.trunc(args[0]) || 0;
