@@ -11,9 +11,11 @@ use std::{
 #[cfg(windows)]
 mod limits;
 
-fn publish_settings(plugin: &Plugin, previous: &mut Option<Value>) -> io::Result<()> {
+fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Result<()> {
     let Some(old) = previous else { return Ok(()) };
-    let current = plugin.settings().map_err(io::Error::other)?;
+    let Some(current) = plugin.take_settings_change().map_err(io::Error::other)? else {
+        return Ok(());
+    };
     if *old == current {
         return Ok(());
     }
@@ -242,7 +244,7 @@ fn main() -> io::Result<()> {
             }
         })();
         if result.is_ok()
-            && let Some(p) = &plugin
+            && let Some(p) = &mut plugin
         {
             publish_settings(p, &mut previous)?;
         }
@@ -256,16 +258,13 @@ fn main() -> io::Result<()> {
             }
             Err(e) => reply["error"] = Value::String(e.to_string()),
         }
-        if !done && let Some(p) = &plugin {
+        if !done && let Some(p) = &mut plugin {
             let initial = subscriptions.is_none();
             let (before, after) = subscriptions.get_or_insert_with(|| (Vec::new(), Vec::new()));
-            let before_changed = p
-                .refresh_event_names("gatewayBefore", before)
+            let changed = p
+                .refresh_subscriptions(before, after)
                 .map_err(io::Error::other)?;
-            let after_changed = p
-                .refresh_event_names("gateway", after)
-                .map_err(io::Error::other)?;
-            if initial || before_changed || after_changed {
+            if initial || changed {
                 reply["hooks"] = json!({"before":before,"after":after});
             }
         }

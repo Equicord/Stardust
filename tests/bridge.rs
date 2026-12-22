@@ -5,6 +5,92 @@ mod support;
 use support::equicord_sandbox;
 
 #[test]
+fn settings_tracking_follows_nested_aliases_and_timers() {
+    let bundle = Program::compile(
+        r#"
+        const current = pluginSettings.current;
+        const item = {n:1};
+        current.list = [item];
+        definePlugin({
+            update(){item.n++},
+            truncate(){current.list.length = 0},
+            remove(){current.list = undefined},
+            schedule(){setTimeout(()=>{current.list = [item]},1)}
+        });
+        "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &bundle).unwrap();
+    assert_eq!(
+        plugin.take_settings_change().unwrap(),
+        Some(json!({"list":[{"n":1}]}))
+    );
+    assert_eq!(plugin.take_settings_change().unwrap(), None);
+    plugin.call("update", &[]).unwrap();
+    assert_eq!(
+        plugin.take_settings_change().unwrap(),
+        Some(json!({"list":[{"n":2}]}))
+    );
+    plugin.call("truncate", &[]).unwrap();
+    assert_eq!(
+        plugin.take_settings_change().unwrap(),
+        Some(json!({"list":[]}))
+    );
+    plugin.call("remove", &[]).unwrap();
+    assert_eq!(plugin.take_settings_change().unwrap(), Some(json!({})));
+    plugin.call("schedule", &[]).unwrap();
+    assert_eq!(plugin.take_settings_change().unwrap(), None);
+    plugin
+        .poll_timers(
+            plugin.next_timer().unwrap(),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(
+        plugin.take_settings_change().unwrap(),
+        Some(json!({"list":[{"n":2}]}))
+    );
+}
+
+#[test]
+fn subscriptions_follow_replaced_hook_maps() {
+    let bundle = Program::compile(
+        r#"
+        let extraHooks = {gateway:{}};
+        definePlugin({
+            gatewayBefore:{OLD(){}},
+            replace(){
+                this.gatewayBefore = {NEW(){}};
+                extraHooks = {gateway:{AFTER(){}}};
+            }
+        });
+        "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &bundle).unwrap();
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    assert!(
+        plugin
+            .refresh_subscriptions(&mut before, &mut after)
+            .unwrap()
+    );
+    assert_eq!(before, ["OLD"]);
+    assert!(
+        !plugin
+            .refresh_subscriptions(&mut before, &mut after)
+            .unwrap()
+    );
+    plugin.call("replace", &[]).unwrap();
+    assert!(
+        plugin
+            .refresh_subscriptions(&mut before, &mut after)
+            .unwrap()
+    );
+    assert_eq!(before, ["NEW"]);
+    assert_eq!(after, ["AFTER"]);
+}
+
+#[test]
 #[ignore = "requires the Equicord-2 checkout"]
 fn settings_and_events_are_scoped_to_the_plugin() {
     let bundle = Program::compile(r#"

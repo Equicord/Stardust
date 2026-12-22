@@ -2,6 +2,7 @@ use crate::{Error, Limits, Program, Value, bytecode::Op};
 use indexmap::IndexMap;
 use serde_json::Value as Json;
 use std::borrow::Cow;
+use std::cell::Cell;
 #[path = "buffers.rs"]
 mod buffers;
 #[path = "collections.rs"]
@@ -28,6 +29,8 @@ use std::time::{Duration, Instant};
 type JsonHost = Box<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Box<dyn Fn(&[Value]) -> Result<Value, Error>>;
 const FIELD_BYTES: usize = 128;
+const SETTINGS: u8 = 1;
+const HOOKS: u8 = 2;
 
 enum Kind {
     Scope(Option<usize>),
@@ -70,6 +73,8 @@ enum Kind {
 
 #[derive(Default)]
 struct Heap {
+    clean: Cell<u8>,
+    settings_bytes: usize,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     tenured: Vec<bool>,
@@ -82,9 +87,16 @@ struct Heap {
 }
 
 struct Node {
+    watched: Cell<u8>,
     frozen: bool,
     kind: Kind,
     fields: IndexMap<String, (Value, bool)>,
+}
+
+impl Node {
+    fn watch(&self, flag: u8) {
+        self.watched.set(self.watched.get() | flag);
+    }
 }
 
 fn payload(value: &Value) -> usize {
@@ -173,6 +185,7 @@ impl Heap {
     fn alloc(&mut self, kind: Kind) -> Result<usize, Error> {
         self.charge(size_of::<Node>() + 32)?;
         let node = Some(Node {
+            watched: Cell::new(0),
             frozen: false,
             kind,
             fields: IndexMap::new(),
@@ -201,10 +214,13 @@ impl Heap {
         if self.tenured.get(id) == Some(&true) {
             self.tenured.clear();
         }
-        self.nodes
+        let node = self
+            .nodes
             .get_mut(id)
             .and_then(Option::as_mut)
-            .ok_or(Error::InvalidBytecode)
+            .ok_or(Error::InvalidBytecode)?;
+        *self.clean.get_mut() &= !node.watched.get();
+        Ok(node)
     }
 
     fn put(&mut self, id: usize, key: &str, value: Value, mutable: bool) -> Result<(), Error> {
@@ -474,6 +490,15 @@ impl Heap {
     }
 
     fn export(&self, value: &Value, depth: usize, budget: &mut usize) -> Result<Json, Error> {
+        self.export_value::<false>(value, depth, budget)
+    }
+
+    fn export_value<const WATCH: bool>(
+        &self,
+        value: &Value,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Json, Error> {
         if depth > 64 {
             return Err(Error::StackLimit);
         }
@@ -490,6 +515,9 @@ impl Heap {
             Value::String(s) => Json::String(s.clone()),
             Value::Ref(id) => {
                 let node = self.node(*id)?;
+                if WATCH {
+                    node.watch(SETTINGS);
+                }
                 match node.kind {
                     Kind::Object => {
                         let mut map = serde_json::Map::new();
@@ -498,7 +526,10 @@ impl Heap {
                                 continue;
                             }
                             *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;
-                            map.insert(key.clone(), self.export(item, depth + 1, budget)?);
+                            map.insert(
+                                key.clone(),
+                                self.export_value::<WATCH>(item, depth + 1, budget)?,
+                            );
                         }
                         Json::Object(map)
                     }
@@ -517,10 +548,13 @@ impl Heap {
                             let item = if let Some((v, _)) = node.fields.get(&key) {
                                 v
                             } else {
+                                if WATCH {
+                                    self.clean.set(self.clean.get() & !SETTINGS);
+                                }
                                 inherited = self.get(value, &key)?;
                                 &inherited
                             };
-                            items.push(self.export(item, depth + 1, budget)?);
+                            items.push(self.export_value::<WATCH>(item, depth + 1, budget)?);
                         }
                         Json::Array(items)
                     }
@@ -747,6 +781,44 @@ impl super::Plugin {
             return Err(Error::HeapLimit);
         }
         Ok(result.to_vec())
+    }
+
+    pub fn take_settings_change(&mut self) -> Result<Option<Json>, Error> {
+        let heap = &mut self.sandbox.heap;
+        if heap.clean.get() & SETTINGS != 0 && heap.remaining >= heap.settings_bytes {
+            return Ok(None);
+        }
+        let settings = heap.get(&Value::Ref(0), "pluginSettings")?;
+        let current = heap.get(&settings, "current")?;
+        let mut budget = heap.remaining;
+        *heap.clean.get_mut() |= SETTINGS;
+        match heap.export_value::<true>(&current, 0, &mut budget) {
+            Ok(value) => {
+                heap.settings_bytes = heap.remaining - budget;
+                Ok(Some(value))
+            }
+            Err(error) => {
+                *heap.clean.get_mut() &= !SETTINGS;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn refresh_subscriptions(
+        &mut self,
+        before: &mut Vec<String>,
+        after: &mut Vec<String>,
+    ) -> Result<bool, Error> {
+        if self.sandbox.closed {
+            return Err(Error::Closed);
+        }
+        if self.sandbox.heap.clean.get() & HOOKS != 0 {
+            return Ok(false);
+        }
+        let changed = self.refresh_event_names("gatewayBefore", before)?;
+        let other = self.refresh_event_names("gateway", after)?;
+        *self.sandbox.heap.clean.get_mut() |= HOOKS;
+        Ok(changed || other)
     }
 }
 
@@ -983,12 +1055,18 @@ impl Sandbox {
             return Err(Error::Host("invalid event group".into()));
         }
         let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
+        self.heap.node(0)?.watch(HOOKS);
         let mut primary = None;
         let mut count = 0;
         let mut changed = false;
         for (index, owner) in [receiver, &extra].into_iter().enumerate() {
+            if let Value::Ref(id) = owner {
+                self.heap.node(*id)?.watch(HOOKS);
+            }
             if let Value::Ref(id) = self.heap.property(owner, group)? {
-                let fields = &self.heap.node(id)?.fields;
+                let node = self.heap.node(id)?;
+                node.watch(HOOKS);
+                let fields = &node.fields;
                 for (key, (value, _)) in fields {
                     if matches!(value, Value::Undefined) {
                         continue;
