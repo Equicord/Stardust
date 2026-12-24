@@ -201,3 +201,18 @@ fn scope_exits_cannot_expand_a_program_without_limit() {
         Err(Error::Unsupported(_))
     ));
 }
+
+#[test]
+fn json_conversion_is_charged_to_the_heap() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert!(matches!(
+        vm.eval("let o={a:1}, a=[], b=[]; for(let i=0;i<500;i++)a.push(o); for(let i=0;i<350;i++)b.push(a); JSON.stringify(b).length"),
+        Err(Error::HeapLimit)
+    ));
+    let mut vm = sandbox();
+    assert_eq!(
+        vm.eval(r#"let e=''; try { JSON.parse('{"a":1} x') } catch(x) { e='caught' } e + JSON.stringify(JSON.parse(' {"b":[1,null,"x"],"a":{"c":1.5},"a":true} '))"#)
+            .unwrap(),
+        Value::String(r#"caught{"a":true,"b":[1,null,"x"]}"#.into())
+    );
+}

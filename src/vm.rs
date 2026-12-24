@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 type JsonHost = Rc<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Rc<dyn Fn(&[Value]) -> Result<Value, Error>>;
 const FIELD_BYTES: usize = 128;
+const MAP_BYTES: usize = 512;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -536,6 +537,9 @@ impl Heap {
                 }
                 match node.kind {
                     Kind::Object => {
+                        if !node.fields.is_empty() {
+                            *budget = budget.checked_sub(MAP_BYTES).ok_or(Error::HeapLimit)?;
+                        }
                         let mut map = serde_json::Map::new();
                         for (key, (item, _)) in &node.fields {
                             if matches!(item, Value::Undefined) {

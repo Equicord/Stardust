@@ -36,6 +36,25 @@ impl crate::Plugin {
     }
 }
 
+impl Heap {
+    pub(super) fn parse_json(&mut self, text: &str) -> Result<Value, Error> {
+        let mut error = Error::Closed;
+        let mut parser = serde_json::Deserializer::from_str(text);
+        let input = Input {
+            heap: self,
+            depth: 0,
+            error: &mut error,
+        };
+        input
+            .deserialize(&mut parser)
+            .and_then(|value| parser.end().map(|_| value))
+            .map_err(|e| match error {
+                Error::Closed => Error::Script(e.to_string()),
+                error => error,
+            })
+    }
+}
+
 struct Input<'a> {
     heap: &'a mut Heap,
     depth: usize,

@@ -1,4 +1,4 @@
-use super::{Error, Heap, Json, Kind, Value, strings};
+use super::{Error, Heap, Kind, Value, strings};
 
 impl Heap {
     pub(super) fn intrinsics(&mut self) -> Result<(), Error> {
@@ -362,11 +362,7 @@ impl Heap {
             "isInteger" => Value::Bool(matches!(arg,Value::Number(n) if n.fract()==0.0)),
             "isFinite" => Value::Bool(matches!(arg,Value::Number(n) if n.is_finite())),
             "isNaN" => Value::Bool(matches!(arg,Value::Number(n) if n.is_nan())),
-            "parse" => {
-                let data: Json =
-                    serde_json::from_str(&arg.text()?).map_err(|e| Error::Script(e.to_string()))?;
-                self.import(&data, 0)?
-            }
+            "parse" => self.parse_json(&arg.borrowed_text()?)?,
             "stringify" if matches!(arg, Value::Undefined) => Value::Undefined,
             "stringify" => {
                 let mut budget = self.remaining;
