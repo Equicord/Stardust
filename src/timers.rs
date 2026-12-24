@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Sandbox, Value};
+use super::{Error, Heap, Sandbox, Value};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -66,7 +66,7 @@ impl Heap {
         let Some(Value::Ref(callback)) = args.first() else {
             return Err(Error::Script("expected a timer callback".into()));
         };
-        if self.type_of(&args[0])? != Value::String("function".into()) {
+        if self.type_of(&args[0])? != "function" {
             return Err(Error::Script("expected a timer callback".into()));
         }
         if self.timers.entries.len() >= MAX_TIMERS {
@@ -86,12 +86,10 @@ impl Heap {
             .checked_add(delay)
             .ok_or(Error::InvalidLimits)?;
         self.charge(128)?;
-        let array = self.alloc(Kind::Array)?;
         let extra = args.get(2..).unwrap_or_default();
-        self.put(array, "length", Value::Number(extra.len() as f64), false)?;
-        for (i, v) in extra.iter().enumerate() {
-            self.put(array, &i.to_string(), v.clone(), true)?
-        }
+        let Value::Ref(array) = self.new_array(extra.iter().cloned().map(Some).collect())? else {
+            return Err(Error::InvalidBytecode);
+        };
         let id = self
             .timers
             .next_id

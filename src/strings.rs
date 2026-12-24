@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value, payload};
+use super::{Array, Error, Heap, Kind, Value, payload};
 use std::ops::Range;
 
 pub(super) const METHODS: &[&str] = &[
@@ -238,8 +238,7 @@ impl Heap {
                     return Err(Error::InvalidBytecode);
                 };
                 self.put(re, "lastIndex", Value::Number(0.), true)?;
-                let id = self.alloc(Kind::Array)?;
-                self.put(id, "length", Value::Number(0.), true)?;
+                let id = self.alloc(Kind::Array(Array::default()))?;
                 let array = Value::Ref(id);
                 let mut start = 0;
                 let mut any = false;
@@ -270,8 +269,7 @@ impl Heap {
                 } else {
                     (arg(1).number()?.trunc() % 4294967296.) as i64 as u32
                 } as usize;
-                let id = self.alloc(Kind::Array)?;
-                self.put(id, "length", Value::Number(0.), false)?;
+                let id = self.alloc(Kind::Array(Array::default()))?;
                 let array = Value::Ref(id);
                 if limit == 0 {
                     return Ok(array);
@@ -343,8 +341,8 @@ impl Heap {
                 return Ok(array);
             }
             "replace" | "replaceAll" => {
-                let callback = matches!(arg(1), Value::Ref(_))
-                    && self.type_of(arg(1))? == Value::String("function".into());
+                let callback =
+                    matches!(arg(1), Value::Ref(_)) && self.type_of(arg(1))? == "function";
                 let parts = if callback {
                     Some(self.import(&serde_json::json!([]), 0)?)
                 } else {

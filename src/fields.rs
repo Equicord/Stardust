@@ -1,0 +1,176 @@
+use super::{Str, Value};
+
+const SCANNED: usize = 8;
+
+#[derive(Clone)]
+pub(super) struct Field {
+    pub key: Str,
+    pub value: Value,
+    pub mutable: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Fields {
+    entries: Vec<Field>,
+    table: Vec<u32>,
+}
+
+pub(super) trait Name {
+    fn text(&self) -> &str;
+    fn hash(&self) -> u32;
+    fn names(&self, field: &Field) -> bool;
+    fn owned(&self) -> Str;
+}
+
+impl Name for str {
+    fn text(&self) -> &str {
+        self
+    }
+
+    fn hash(&self) -> u32 {
+        Str::hash_text(self)
+    }
+
+    fn names(&self, field: &Field) -> bool {
+        field.key == *self
+    }
+
+    fn owned(&self) -> Str {
+        self.into()
+    }
+}
+
+impl Name for Str {
+    fn text(&self) -> &str {
+        self
+    }
+
+    fn hash(&self) -> u32 {
+        self.cached_hash()
+    }
+
+    fn names(&self, field: &Field) -> bool {
+        *self == field.key
+    }
+
+    fn owned(&self) -> Str {
+        self.clone()
+    }
+}
+
+impl Fields {
+    pub fn with_capacity(count: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(count),
+            table: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Field> {
+        self.entries.iter()
+    }
+
+    pub fn find<N: Name + ?Sized>(&self, name: &N) -> Option<usize> {
+        if self.table.is_empty() {
+            return self.entries.iter().position(|field| name.names(field));
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = name.hash() as usize & mask;
+        loop {
+            let index = self.table[slot].checked_sub(1)? as usize;
+            if name.names(&self.entries[index]) {
+                return Some(index);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    pub fn get<N: Name + ?Sized>(&self, name: &N) -> Option<&Value> {
+        self.find(name).map(|index| &self.entries[index].value)
+    }
+
+    pub fn contains<N: Name + ?Sized>(&self, name: &N) -> bool {
+        self.find(name).is_some()
+    }
+
+    pub fn at(&self, index: usize) -> Option<&Field> {
+        self.entries.get(index)
+    }
+
+    pub fn at_mut(&mut self, index: usize) -> Option<&mut Field> {
+        self.entries.get_mut(index)
+    }
+
+    pub fn insert(&mut self, key: Str, value: Value, mutable: bool) {
+        if let Some(index) = self.find(&key) {
+            let field = &mut self.entries[index];
+            field.value = value;
+            field.mutable = mutable;
+        } else {
+            self.push(key, value, mutable);
+        }
+    }
+
+    pub fn push(&mut self, key: Str, value: Value, mutable: bool) {
+        self.entries.push(Field {
+            key,
+            value,
+            mutable,
+        });
+        if self.entries.len() > SCANNED {
+            if self.entries.len() * 2 > self.table.len() {
+                self.index();
+            } else {
+                self.place(self.entries.len() - 1);
+            }
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&Field) -> bool) {
+        self.entries.retain(keep);
+        self.index();
+    }
+
+    pub fn sort(&mut self) {
+        self.entries
+            .sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+        self.index();
+    }
+
+    fn index(&mut self) {
+        self.table.clear();
+        if self.entries.len() > SCANNED {
+            self.table
+                .resize((self.entries.len() * 4).next_power_of_two(), 0);
+            for index in 0..self.entries.len() {
+                self.place(index);
+            }
+        }
+    }
+
+    fn place(&mut self, index: usize) {
+        let mask = self.table.len() - 1;
+        let mut slot = self.entries[index].key.cached_hash() as usize & mask;
+        while self.table[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = index as u32 + 1;
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = &'a Field;
+    type IntoIter = std::slice::Iter<'a, Field>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}

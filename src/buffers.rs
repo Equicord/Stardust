@@ -144,7 +144,7 @@ impl Heap {
         };
         for method in methods {
             let f = self.alloc(Kind::Builtin(method))?;
-            self.put(id, method, Value::Ref(f), false)?;
+            self.put(id, *method, Value::Ref(f), false)?;
         }
         Ok(Value::Ref(id))
     }
@@ -205,7 +205,7 @@ impl Heap {
         };
         if let Some(source) = source {
             for i in 0..count {
-                let item = self.get(source, &i.to_string())?;
+                let item = self.item(source, i)?;
                 view.set(self, i, &item)?;
             }
         }
@@ -258,7 +258,7 @@ impl Heap {
             }
             self.charge(len.checked_mul(8).ok_or(Error::HeapLimit)?)?;
             let values = (0..len)
-                .map(|i| self.get(src, &i.to_string())?.number())
+                .map(|i| self.item(src, i)?.number())
                 .collect::<Result<Vec<_>, Error>>()?;
             for (i, v) in values.into_iter().enumerate() {
                 view.set(self, start + i, &Value::Number(v))?

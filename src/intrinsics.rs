@@ -49,7 +49,7 @@ impl Heap {
                     self.put(id, "prototype", Value::Ref(proto), false)?;
                     for method in strings::METHODS {
                         let f = self.alloc(Kind::StringMethod(method))?;
-                        self.put(proto, method, Value::Ref(f), false)?;
+                        self.put(proto, *method, Value::Ref(f), false)?;
                     }
                     &[]
                 }
@@ -57,7 +57,7 @@ impl Heap {
             };
             for method in methods {
                 let f = self.alloc(Kind::Builtin(method))?;
-                self.put(id, method, Value::Ref(f), false)?;
+                self.put(id, *method, Value::Ref(f), false)?;
             }
         }
         Ok(())
@@ -357,7 +357,7 @@ impl Heap {
                 _ => return Err(Error::Script("invalid BigInt".into())),
             }),
             "isArray" => Value::Bool(
-                matches!(arg,Value::Ref(id) if matches!(self.node(*id)?.kind,Kind::Array)),
+                matches!(arg,Value::Ref(id) if matches!(self.node(*id)?.kind,Kind::Array(_))),
             ),
             "isInteger" => Value::Bool(matches!(arg,Value::Number(n) if n.fract()==0.0)),
             "isFinite" => Value::Bool(matches!(arg,Value::Number(n) if n.is_finite())),

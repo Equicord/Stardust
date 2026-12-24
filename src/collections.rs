@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value};
+use super::{Error, Heap, ITEM_BYTES, Kind, Value};
 use std::ops::Range;
 
 fn spend(fuel: &mut Range<u64>, count: usize) -> Result<(), Error> {
@@ -11,13 +11,14 @@ fn spend(fuel: &mut Range<u64>, count: usize) -> Result<(), Error> {
 
 impl Heap {
     pub(super) fn append(&mut self, target: &Value, value: &Value) -> Result<(), Error> {
-        let (Value::Ref(id), Value::Number(len)) = (target, self.get(target, "length")?) else {
+        let Value::Ref(id) = target else {
             return Err(Error::InvalidBytecode);
         };
-        if len >= u32::MAX as f64 {
+        let len = self.array(*id)?.len;
+        if len >= u32::MAX as usize {
             return Err(Error::Script("invalid array length".into()));
         }
-        self.put(*id, &(len as u32).to_string(), value.clone(), true)
+        self.put_item(*id, len, value.clone())
     }
 
     pub(super) fn spread_array(
@@ -30,23 +31,20 @@ impl Heap {
             Value::Ref(id)
                 if matches!(
                     self.node(*id)?.kind,
-                    Kind::Array
+                    Kind::Array(_)
                         | Kind::View(super::buffers::View {
                             name: "Uint8Array" | "Uint32Array" | "Int32Array",
                             ..
                         })
                 ) =>
             {
-                let Value::Number(len) = self.get(source, "length")? else {
-                    return Err(Error::InvalidBytecode);
-                };
-                let len = len as usize;
+                let len = self.length(source)?;
                 spend(fuel, len)?;
-                if len > self.remaining / 128 {
+                if len > self.remaining / ITEM_BYTES {
                     return Err(Error::HeapLimit);
                 }
                 for i in 0..len {
-                    let item = self.get(source, &i.to_string())?;
+                    let item = self.item(source, i)?;
                     self.append(target, &item)?;
                 }
             }
@@ -83,27 +81,36 @@ impl Heap {
                     if view.name != "DataView" {
                         spend(fuel, view.len())?;
                         for i in 0..view.len() {
-                            self.put(*target, &i.to_string(), view.read(self, i)?, true)?
+                            self.put(*target, i.to_string().as_str(), view.read(self, i)?, true)?
                         }
                     }
                     return Ok(());
                 }
                 spend(fuel, node.fields.len())?;
-                let array = matches!(node.kind, Kind::Array);
-                let keys: Vec<_> = node
-                    .fields
-                    .keys()
-                    .filter(|k| !array || k.as_ref() != "length")
-                    .cloned()
-                    .collect();
+                let keys: Vec<_> = node.fields.iter().map(|field| field.key.clone()).collect();
+                if let Kind::Array(array) = &node.kind {
+                    let count = array.items.len();
+                    spend(fuel, count)?;
+                    for i in 0..count {
+                        if let Some(Some(value)) = self.array(*id)?.items.get(i).cloned() {
+                            self.put(*target, i.to_string().as_str(), value, true)?;
+                        }
+                    }
+                }
                 for key in keys {
-                    self.put_key(*target, key.clone(), self.get(source, &key)?, true)?;
+                    let value = self.get(source, &key)?;
+                    self.put(*target, &key, value, true)?;
                 }
             }
             Value::Bytes(bytes) => {
                 spend(fuel, bytes.len())?;
                 for (i, byte) in bytes.iter().enumerate() {
-                    self.put(*target, &i.to_string(), Value::Number((*byte).into()), true)?;
+                    self.put(
+                        *target,
+                        i.to_string().as_str(),
+                        Value::Number((*byte).into()),
+                        true,
+                    )?;
                 }
             }
             Value::String(text) => {
@@ -114,7 +121,7 @@ impl Heap {
                     }
                     self.put(
                         *target,
-                        &i.to_string(),
+                        i.to_string().as_str(),
                         Value::String(ch.to_string().into()),
                         true,
                     )?;

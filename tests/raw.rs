@@ -41,7 +41,7 @@ fn raw_events_respect_depth_and_heap_limits() {
             ..Limits::default()
         },
     );
-    let large = format!("[{}true]", "false,".repeat(8192));
+    let large = format!("[{}true]", "false,".repeat(1 << 16));
     assert!(matches!(
         p.dispatch_raw("READY", large.as_bytes(), false),
         Err(Error::HeapLimit)

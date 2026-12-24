@@ -1,4 +1,4 @@
-use super::{Error, FIELD_BYTES, Heap, IndexMap, Json, Kind, Str, Value, payload};
+use super::{Array, Error, FIELD_BYTES, Fields, Heap, ITEM_BYTES, Json, Kind, Value, payload};
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 
 impl crate::Plugin {
@@ -119,34 +119,32 @@ impl<'de> Visitor<'de> for Input<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
-        let id = self.heap.alloc(Kind::Array).map_err(|e| self.fail(e))?;
-        let mut fields = IndexMap::new();
+        let mut items = Vec::new();
         while let Some(value) = seq.next_element_seed(self.child())? {
-            let key = fields.len().to_string();
             self.heap
-                .charge(FIELD_BYTES + key.len() + payload(&value))
+                .charge(ITEM_BYTES + payload(&value))
                 .map_err(|e| self.fail(e))?;
-            fields.insert(key.into(), (value, true));
+            items.push(Some(value));
         }
-        let len = fields.len();
-        self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;
-        self.heap
-            .put(id, "length", Value::Number(len as f64), false)
+        let len = items.len();
+        let id = self
+            .heap
+            .alloc(Kind::Array(Array { items, len }))
             .map_err(|e| self.fail(e))?;
         Ok(Value::Ref(id))
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let id = self.heap.alloc(Kind::Object).map_err(|e| self.fail(e))?;
-        let mut fields = IndexMap::new();
+        let mut fields = Fields::default();
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(self.child())?;
             self.heap
                 .charge(FIELD_BYTES + key.len() + payload(&value))
                 .map_err(|e| self.fail(e))?;
-            fields.insert(key.into(), (value, true));
+            fields.insert(key.into(), value, true);
         }
-        fields.sort_unstable_by(|a: &Str, _, b, _| a.as_str().cmp(b.as_str()));
+        fields.sort();
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;
         Ok(Value::Ref(id))
     }

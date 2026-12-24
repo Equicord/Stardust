@@ -1,5 +1,5 @@
 use crate::{Error, Limits, Program, Str, Value, bytecode::Op};
-use indexmap::IndexMap;
+
 use oxc_syntax::operator::BinaryOperator;
 use serde_json::Value as Json;
 
@@ -11,6 +11,8 @@ mod buffers;
 mod collections;
 #[path = "date.rs"]
 mod date;
+#[path = "fields.rs"]
+mod fields;
 #[path = "import.rs"]
 mod import;
 #[path = "intrinsics.rs"]
@@ -27,16 +29,25 @@ mod strings;
 mod timers;
 #[path = "url.rs"]
 mod url;
+use fields::{Fields, Name};
 use jobs::{Handler, Job, Queue};
 use std::time::{Duration, Instant};
 
 type JsonHost = Rc<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Rc<dyn Fn(&[Value]) -> Result<Value, Error>>;
 const FIELD_BYTES: usize = 128;
+const ITEM_BYTES: usize = 32;
+const SPARSE_GAP: usize = 1024;
 const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 128;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
+const BUILTINS: [&str; 5] = ["Array", "String", "Number", "Promise", "Date"];
+const ARRAY: usize = 0;
+const STRING: usize = 1;
+const NUMBER: usize = 2;
+const PROMISE: usize = 3;
+const DATE: usize = 4;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -46,7 +57,7 @@ enum Kind {
     Object,
     Class(usize, usize, bool),
     Instance(usize),
-    Array,
+    Array(Array),
     Closure(Program, usize, usize),
     Host(Host),
     Timer(Option<bool>),
@@ -91,6 +102,7 @@ struct Heap {
     tenured_bytes: usize,
     remaining: usize,
     bind: usize,
+    builtins: [usize; BUILTINS.len()],
     timers: timers::Timers,
     regexes: std::collections::VecDeque<regexp::Cached>,
 }
@@ -100,7 +112,7 @@ struct Node {
     watched: Cell<u8>,
     frozen: bool,
     kind: Kind,
-    fields: IndexMap<Str, (Value, bool)>,
+    fields: Fields,
 }
 
 impl Node {
@@ -109,12 +121,34 @@ impl Node {
     }
 }
 
+#[derive(Clone, Default)]
+struct Array {
+    items: Vec<Option<Value>>,
+    len: usize,
+}
+
+fn array_index(key: &str) -> Option<usize> {
+    let digits = key.as_bytes();
+    if !digits.first().is_some_and(u8::is_ascii_digit)
+        || digits.len() > 10
+        || (digits[0] == b'0' && digits.len() > 1)
+    {
+        return None;
+    }
+    let index = key.parse::<u32>().ok()?;
+    (index < u32::MAX).then_some(index as usize)
+}
+
 fn unshared(value: &Value) -> bool {
     match value {
         Value::String(s) => s.is_unique(),
         Value::Bytes(b) => Rc::strong_count(b) == 1,
         _ => true,
     }
+}
+
+fn freed(value: &Value) -> usize {
+    if unshared(value) { payload(value) } else { 0 }
 }
 
 fn payload(value: &Value) -> usize {
@@ -149,7 +183,7 @@ impl Heap {
             match self.node(*id)?.kind {
                 Kind::UrlValue => self.get(value, "href")?.text()?,
                 Kind::ParamsValue(_) => self.get(value, "#query")?.text()?,
-                Kind::Array => {
+                Kind::Array(_) => {
                     if parents.contains(id) {
                         return Ok(());
                     }
@@ -157,13 +191,11 @@ impl Heap {
                         return Err(Error::StackLimit);
                     }
                     parents.push(*id);
-                    let Value::Number(len) = self.get(value, "length")? else {
-                        return Err(Error::InvalidBytecode);
-                    };
-                    if len as usize > self.remaining {
+                    let len = self.array(*id)?.len;
+                    if len > self.remaining {
                         return Err(Error::HeapLimit);
                     }
-                    for i in 0..len as usize {
+                    for i in 0..len {
                         fuel.next().ok_or(Error::InstructionLimit)?;
                         if i > 0 {
                             if out.len() >= self.remaining {
@@ -171,7 +203,7 @@ impl Heap {
                             }
                             out.push(',');
                         }
-                        let item = self.get(value, &i.to_string())?;
+                        let item = self.item(value, i)?;
                         if !matches!(item, Value::Undefined | Value::Null) {
                             self.append_string(&item, out, parents, fuel)?
                         }
@@ -179,7 +211,7 @@ impl Heap {
                     parents.pop();
                     return Ok(());
                 }
-                Kind::Object if !self.node(*id)?.fields.contains_key("toString") => {
+                Kind::Object if !self.node(*id)?.fields.contains("toString") => {
                     "[object Object]".into()
                 }
                 _ => value.text()?,
@@ -208,7 +240,7 @@ impl Heap {
             watched: Cell::new(0),
             frozen: false,
             kind,
-            fields: IndexMap::new(),
+            fields: Fields::default(),
         });
         let index = if let Some(index) = self.free.pop() {
             self.nodes[index] = node;
@@ -243,53 +275,166 @@ impl Heap {
         Ok(node)
     }
 
-    fn put(&mut self, id: usize, key: &str, value: Value, mutable: bool) -> Result<(), Error> {
-        self.put_key(id, key, value, mutable)
-    }
-
-    fn put_key(
+    fn put<N: Name + ?Sized>(
         &mut self,
         id: usize,
-        name: impl AsRef<str> + Into<Str>,
+        key: &N,
         value: Value,
         mutable: bool,
     ) -> Result<(), Error> {
         let node = self.node(id)?;
-        let key = name.as_ref();
-        let existing = node.fields.get(key);
-        if node.frozen || existing.is_some_and(|(_, writable)| !writable) {
-            return Err(Error::Script(format!("cannot assign to {key}")));
+        if matches!(node.kind, Kind::Array(_))
+            && let Some(index) = array_index(key.text())
+        {
+            return self.put_item(id, index, value);
         }
-        let (cost, refund) = match existing {
-            Some((old, _)) if unshared(old) => (0, payload(old)),
-            Some(_) => (0, 0),
-            None => (FIELD_BYTES + key.len(), 0),
+        self.put_field(id, key, value, mutable)
+    }
+
+    fn put_field<N: Name + ?Sized>(
+        &mut self,
+        id: usize,
+        key: &N,
+        value: Value,
+        mutable: bool,
+    ) -> Result<(), Error> {
+        let node = self.node(id)?;
+        let position = node.fields.find(key);
+        let existing = position.and_then(|position| node.fields.at(position));
+        if node.frozen || existing.is_some_and(|field| !field.mutable) {
+            return Err(Error::Script(format!("cannot assign to {}", key.text())));
+        }
+        let refund = existing.map_or(0, |field| freed(&field.value));
+        let cost = if existing.is_some() {
+            0
+        } else {
+            FIELD_BYTES + key.text().len()
         };
         self.charge(cost + payload(&value))?;
         self.remaining += refund;
-        let node = self.node_mut(id)?;
-        if matches!(node.kind, Kind::Array)
-            && let Ok(index) = key.parse::<u32>()
-            && index < u32::MAX
-            && index.to_string() == key
-            && let Some((Value::Number(length), _)) = node.fields.get_mut("length")
-        {
-            *length = length.max(f64::from(index) + 1.0);
+        let fields = &mut self.node_mut(id)?.fields;
+        if let Some(field) = position.and_then(|position| fields.at_mut(position)) {
+            field.value = value;
+            field.mutable = mutable;
+        } else {
+            fields.push(key.owned(), value, mutable);
         }
-        node.fields.insert(name.into(), (value, mutable));
         Ok(())
     }
 
-    fn lookup(&self, mut id: usize, key: &str) -> Result<Option<(usize, &Value)>, Error> {
+    fn put_item(&mut self, id: usize, index: usize, value: Value) -> Result<(), Error> {
+        let array = self.array(id)?;
+        let node = self.node(id)?;
+        if node.frozen {
+            return Err(Error::Script(format!("cannot assign to {index}")));
+        }
+        if index > array.items.len() + SPARSE_GAP
+            || (!node.fields.is_empty() && node.fields.contains(index.to_string().as_str()))
+        {
+            self.put_field(id, index.to_string().as_str(), value, true)?;
+            let array = self.array_mut(id)?;
+            array.len = array.len.max(index + 1);
+            return Ok(());
+        }
+        let refund = array
+            .items
+            .get(index)
+            .and_then(Option::as_ref)
+            .map_or(0, freed);
+        let added = (index + 1).saturating_sub(array.items.len());
+        self.charge(added * ITEM_BYTES + payload(&value))?;
+        self.remaining += refund;
+        let array = self.array_mut(id)?;
+        if added > 1 {
+            array.items.resize(index, None);
+        }
+        if added > 0 {
+            array.items.push(Some(value));
+            array.len = array.len.max(index + 1);
+        } else {
+            array.items[index] = Some(value);
+        }
+        Ok(())
+    }
+
+    fn array(&self, id: usize) -> Result<&Array, Error> {
+        match &self.node(id)?.kind {
+            Kind::Array(array) => Ok(array),
+            _ => Err(Error::InvalidBytecode),
+        }
+    }
+
+    fn array_mut(&mut self, id: usize) -> Result<&mut Array, Error> {
+        match &mut self.node_mut(id)?.kind {
+            Kind::Array(array) => Ok(array),
+            _ => Err(Error::InvalidBytecode),
+        }
+    }
+
+    fn new_array(&mut self, items: Vec<Option<Value>>) -> Result<Value, Error> {
+        let bytes = items.iter().flatten().map(payload).sum::<usize>();
+        self.charge(items.len() * ITEM_BYTES + bytes)?;
+        let len = items.len();
+        Ok(Value::Ref(self.alloc(Kind::Array(Array { items, len }))?))
+    }
+
+    fn item(&self, source: &Value, index: usize) -> Result<Value, Error> {
+        if let Value::Ref(id) = source
+            && let Kind::Array(array) = &self.node(*id)?.kind
+            && let Some(Some(value)) = array.items.get(index)
+        {
+            return Ok(value.clone());
+        }
+        self.get(source, index.to_string().as_str())
+    }
+
+    fn element(&self, source: &Value, index: f64) -> Result<Option<Value>, Error> {
+        let at = index as usize;
+        if at as f64 != index {
+            return Ok(None);
+        }
+        Ok(match source {
+            Value::Ref(id) => match &self.node(*id)?.kind {
+                Kind::Array(array) => array.items.get(at).cloned().flatten(),
+                Kind::View(view) if view.name != "DataView" => Some(view.read(self, at)?),
+                _ => None,
+            },
+            Value::String(text) => text.byte(at).map(|b| Value::String(Str::ascii(b))),
+            _ => None,
+        })
+    }
+
+    fn length(&self, source: &Value) -> Result<usize, Error> {
+        if let Value::Ref(id) = source
+            && let Kind::Array(array) = &self.node(*id)?.kind
+        {
+            return Ok(array.len);
+        }
+        match self.get(source, "length")? {
+            Value::Number(len) => Ok(len as usize),
+            _ => Err(Error::InvalidBytecode),
+        }
+    }
+
+    fn has<N: Name + ?Sized>(&self, id: usize, key: &N) -> Result<bool, Error> {
+        let node = self.node(id)?;
+        if let Kind::Array(array) = &node.kind {
+            if let Some(index) = array_index(key.text())
+                && matches!(array.items.get(index), Some(Some(_)))
+            {
+                return Ok(true);
+            }
+            if key.text() == "length" {
+                return Ok(true);
+            }
+        }
+        Ok(node.fields.contains(key))
+    }
+
+    fn lookup(&self, mut id: usize, key: &Str) -> Result<Option<(usize, &Value)>, Error> {
         loop {
             let node = self.node(id)?;
-            if node.fields.len() <= 4 {
-                for (name, (value, _)) in &node.fields {
-                    if name.as_ref() == key {
-                        return Ok(Some((id, value)));
-                    }
-                }
-            } else if let Some((value, _)) = node.fields.get(key) {
+            if let Some(value) = node.fields.get(key) {
                 return Ok(Some((id, value)));
             }
             let Kind::Scope(Some(parent)) = node.kind else {
@@ -299,7 +444,7 @@ impl Heap {
         }
     }
 
-    fn property(&self, parent: &Value, key: &str) -> Result<Value, Error> {
+    fn property<N: Name + ?Sized>(&self, parent: &Value, key: &N) -> Result<Value, Error> {
         let Value::Ref(id) = parent else {
             return Ok(Value::Undefined);
         };
@@ -307,33 +452,47 @@ impl Heap {
             .node(*id)?
             .fields
             .get(key)
-            .map_or(Value::Undefined, |(value, _)| value.clone()))
+            .cloned()
+            .unwrap_or(Value::Undefined))
+    }
+
+    fn prototype(&self, builtin: usize) -> Result<Value, Error> {
+        let constructor = self
+            .node(0)?
+            .fields
+            .at(self.builtins[builtin])
+            .ok_or(Error::InvalidBytecode)?;
+        self.get(&constructor.value, "prototype")
     }
 
     fn keys(&mut self, obj: usize) -> Result<Value, Error> {
         let node = self.node(obj)?;
-        let mut keys: Vec<_> = node
-            .fields
-            .keys()
-            .filter(|key| !(matches!(node.kind, Kind::Array) && key.as_ref() == "length"))
-            .cloned()
-            .collect();
-        keys.sort_by_key(|key| {
-            key.parse::<u32>()
-                .ok()
-                .filter(|n| n.to_string() == key.as_ref())
-                .unwrap_or(u32::MAX)
-        });
-        let array = self.alloc(Kind::Array)?;
-        self.put(array, "length", Value::Number(keys.len() as f64), false)?;
-        for (i, key) in keys.into_iter().enumerate() {
-            self.put(array, &i.to_string(), Value::String(key), true)?;
+        let mut keys = Vec::with_capacity(node.fields.len());
+        if let Kind::Array(array) = &node.kind {
+            if array.items.len() > self.remaining / (ITEM_BYTES + Str::OVERHEAD) {
+                return Err(Error::HeapLimit);
+            }
+            keys.extend(
+                (0..array.items.len())
+                    .filter(|i| array.items[*i].is_some())
+                    .map(|i| Str::from(i.to_string())),
+            );
         }
-        Ok(Value::Ref(array))
+        let named = keys.len();
+        keys.extend(node.fields.iter().map(|field| field.key.clone()));
+        if keys[named..].iter().any(|key| array_index(key).is_some()) {
+            keys.sort_by_key(|key| array_index(key).unwrap_or(usize::MAX));
+        }
+        self.new_array(
+            keys.into_iter()
+                .map(|key| Some(Value::String(key)))
+                .collect(),
+        )
     }
 
-    fn get(&self, receiver: &Value, key: &str) -> Result<Value, Error> {
-        if key == "bind" && self.type_of(receiver)? == Value::String("function".into()) {
+    fn get<N: Name + ?Sized>(&self, receiver: &Value, name: &N) -> Result<Value, Error> {
+        let key = name.text();
+        if key == "bind" && self.type_of(receiver)? == "function" {
             return Ok(Value::Ref(self.bind));
         }
         if let Value::Ref(id) = receiver {
@@ -357,13 +516,23 @@ impl Heap {
                     }
                     _ => {}
                 },
+                Kind::Array(ref array) => {
+                    if key == "length" {
+                        return Ok(Value::Number(array.len as f64));
+                    }
+                    if let Some(index) = array_index(key)
+                        && let Some(Some(value)) = array.items.get(index)
+                    {
+                        return Ok(value.clone());
+                    }
+                }
                 _ => {}
             }
         }
         match receiver {
             Value::Ref(id)
                 if matches!(self.node(*id)?.kind, Kind::Instance(_))
-                    && !self.node(*id)?.fields.contains_key(key) =>
+                    && !self.node(*id)?.fields.contains(name) =>
             {
                 let Kind::Instance(class) = self.node(*id)?.kind else {
                     return Err(Error::InvalidBytecode);
@@ -373,48 +542,40 @@ impl Heap {
                     Kind::Closure(..) => self.property(&Value::Ref(class), "prototype")?,
                     _ => return Err(Error::InvalidBytecode),
                 };
-                self.property(&methods, key)
+                self.property(&methods, name)
             }
             Value::Ref(id)
                 if matches!(self.node(*id)?.kind, Kind::Promise(_) | Kind::Pending(_))
                     && matches!(key, "then" | "catch") =>
             {
-                let promise = self.get(&Value::Ref(0), "Promise")?;
-                let proto = self.get(&promise, "prototype")?;
-                self.property(&proto, key)
+                let proto = self.prototype(PROMISE)?;
+                self.property(&proto, name)
             }
             Value::Ref(id)
                 if matches!(self.node(*id)?.kind, Kind::DateValue(_))
-                    && !self.node(*id)?.fields.contains_key(key) =>
+                    && !self.node(*id)?.fields.contains(name) =>
             {
-                let date = self.get(&Value::Ref(0), "Date")?;
-                let prototype = self.get(&date, "prototype")?;
-                self.property(&prototype, key)
+                let prototype = self.prototype(DATE)?;
+                self.property(&prototype, name)
             }
             Value::Ref(id)
-                if matches!(self.node(*id)?.kind, Kind::Array)
-                    && !self.node(*id)?.fields.contains_key(key) =>
+                if matches!(self.node(*id)?.kind, Kind::Array(_))
+                    && !self.node(*id)?.fields.contains(name) =>
             {
-                let array = self.get(&Value::Ref(0), "Array")?;
-                let proto = self.get(&array, "prototype")?;
-                self.property(&proto, key)
+                let proto = self.prototype(ARRAY)?;
+                self.property(&proto, name)
             }
-            Value::Ref(id) => Ok(self
-                .node(*id)?
-                .fields
-                .get(key)
-                .map_or(Value::Undefined, |(v, _)| v.clone())),
+            Value::Ref(_) => self.property(receiver, name),
             Value::String(s) if key == "length" => Ok(Value::Number(s.units() as f64)),
             Value::String(s) => {
-                if let Ok(index) = key.parse::<usize>()
-                    && index.to_string() == key
-                {
+                if let Some(index) = array_index(key) {
                     let unit = if s.is_ascii() {
                         s.as_bytes().get(index).map(|b| u16::from(*b))
                     } else {
                         s.encode_utf16().nth(index)
                     };
                     return match unit {
+                        Some(unit) if unit < 128 => Ok(Value::String(Str::ascii(unit as u8))),
                         Some(unit) => Ok(Value::String(
                             String::from_utf16(&[unit])
                                 .map_err(|_| Error::Unsupported("unpaired surrogate".into()))?
@@ -423,14 +584,12 @@ impl Heap {
                         None => Ok(Value::Undefined),
                     };
                 }
-                let string = self.get(&Value::Ref(0), "String")?;
-                let proto = self.get(&string, "prototype")?;
-                self.property(&proto, key)
+                let proto = self.prototype(STRING)?;
+                self.property(&proto, name)
             }
             Value::Number(_) => {
-                let number = self.get(&Value::Ref(0), "Number")?;
-                let proto = self.get(&number, "prototype")?;
-                self.property(&proto, key)
+                let proto = self.prototype(NUMBER)?;
+                self.property(&proto, name)
             }
             Value::Bytes(b) if key == "length" => Ok(Value::Number(b.len() as f64)),
             Value::Bytes(b) => Ok(key
@@ -443,8 +602,8 @@ impl Heap {
         }
     }
 
-    fn type_of(&self, value: &Value) -> Result<Value, Error> {
-        let name = match value {
+    fn type_of(&self, value: &Value) -> Result<&'static str, Error> {
+        Ok(match value {
             Value::Ref(id)
                 if matches!(
                     self.node(*id)?.kind,
@@ -480,8 +639,7 @@ impl Heap {
             Value::Number(_) => "number",
             Value::BigInt(_) => "bigint",
             Value::String(_) => "string",
-        };
-        Ok(Value::String(name.into()))
+        })
     }
 
     fn import(&mut self, value: &Json, depth: usize) -> Result<Value, Error> {
@@ -497,27 +655,23 @@ impl Heap {
             ),
             Json::String(s) => Value::String(s.as_str().into()),
             Json::Array(items) => {
-                let id = self.alloc(Kind::Array)?;
-                self.charge(items.len().saturating_mul(FIELD_BYTES))?;
-                let mut fields = IndexMap::with_capacity(items.len() + 1);
-                for (i, item) in items.iter().enumerate() {
-                    let v = self.import(item, depth + 1)?;
-                    let key = i.to_string();
-                    self.charge(key.len() + payload(&v))?;
-                    fields.insert(Str::from(key), (v, true));
+                if items.len() > self.remaining / ITEM_BYTES {
+                    return Err(Error::HeapLimit);
                 }
-                self.node_mut(id)?.fields = fields;
-                self.put(id, "length", Value::Number(items.len() as f64), false)?;
-                Value::Ref(id)
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(Some(self.import(item, depth + 1)?));
+                }
+                self.new_array(values)?
             }
             Json::Object(items) => {
                 let id = self.alloc(Kind::Object)?;
                 self.charge(items.len().saturating_mul(FIELD_BYTES))?;
-                let mut fields = IndexMap::with_capacity(items.len());
+                let mut fields = Fields::with_capacity(items.len());
                 for (key, item) in items {
                     let v = self.import(item, depth + 1)?;
                     self.charge(key.len() + payload(&v))?;
-                    fields.insert(Str::from(key.as_str()), (v, true));
+                    fields.push(key.as_str().into(), v, true);
                 }
                 self.node_mut(id)?.fields = fields;
                 Value::Ref(id)
@@ -554,13 +708,14 @@ impl Heap {
                 if WATCH {
                     node.watch(SETTINGS);
                 }
-                match node.kind {
+                match &node.kind {
                     Kind::Object => {
                         if !node.fields.is_empty() {
                             *budget = budget.checked_sub(MAP_BYTES).ok_or(Error::HeapLimit)?;
                         }
                         let mut map = serde_json::Map::new();
-                        for (key, (item, _)) in &node.fields {
+                        for field in &node.fields {
+                            let (key, item) = (&field.key, &field.value);
                             if matches!(item, Value::Undefined) {
                                 continue;
                             }
@@ -572,25 +727,21 @@ impl Heap {
                         }
                         Json::Object(map)
                     }
-                    Kind::Array => {
-                        let Value::Number(len) = self.get(value, "length")? else {
-                            return Err(Error::InvalidBytecode);
-                        };
-                        let len = len as usize;
+                    Kind::Array(array) => {
+                        let len = array.len;
                         if len > *budget / 64 {
                             return Err(Error::HeapLimit);
                         }
                         let mut items = Vec::with_capacity(len);
                         for i in 0..len {
-                            let key = i.to_string();
                             let inherited;
-                            let item = if let Some((v, _)) = node.fields.get(key.as_str()) {
+                            let item = if let Some(Some(v)) = array.items.get(i) {
                                 v
                             } else {
                                 if WATCH {
                                     self.clean.set(self.clean.get() & !SETTINGS);
                                 }
-                                inherited = self.get(value, &key)?;
+                                inherited = self.get(value, i.to_string().as_str())?;
                                 &inherited
                             };
                             items.push(self.export_value::<WATCH>(item, depth + 1, budget)?);
@@ -730,10 +881,19 @@ impl Heap {
             {
                 todo.push(parent);
             }
-            for (key, (value, _)) in &node.fields {
-                used += FIELD_BYTES + key.len() + payload(value);
-                if let Value::Ref(i) = value {
-                    todo.push(*i);
+            if let Kind::Array(array) = &node.kind {
+                used += array.items.len() * ITEM_BYTES;
+                for value in array.items.iter().flatten() {
+                    used += payload(value);
+                    if let Value::Ref(i) = value {
+                        todo.push(*i);
+                    }
+                }
+            }
+            for field in &node.fields {
+                used += FIELD_BYTES + field.key.len() + payload(&field.value);
+                if let Value::Ref(i) = field.value {
+                    todo.push(i);
                 }
             }
         }
@@ -960,9 +1120,17 @@ impl Sandbox {
         }
         let mut vm = Self::from_heap(heap, Limits::default());
         thread_local! {
-            static BUILTINS: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
+            static PROGRAM: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
         }
-        BUILTINS.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        PROGRAM.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        for (slot, name) in BUILTINS.into_iter().enumerate() {
+            vm.heap.builtins[slot] = vm
+                .heap
+                .node(0)?
+                .fields
+                .find(name)
+                .ok_or(Error::InvalidBytecode)?;
+        }
         Ok(vm.heap)
     }
 
@@ -1042,8 +1210,8 @@ impl Sandbox {
         self.heap.charge(program.1)?;
         for index in &program.0.functions[0].vars {
             let name = &program.0.strings[*index];
-            if !self.heap.node(0)?.fields.contains_key(name) {
-                self.heap.put_key(0, name.clone(), Value::Undefined, true)?;
+            if !self.heap.node(0)?.fields.contains(name) {
+                self.heap.put(0, name, Value::Undefined, true)?;
             }
         }
         self.run(
@@ -1088,14 +1256,14 @@ impl Sandbox {
         if let Some(prelude) = self.prelude.take() {
             self.execute(&prelude)?;
             if let Value::Ref(id) = self.heap.property(&Value::Ref(0), "eventWildcards")? {
-                for (prefix, (value, _)) in &self.heap.node(id)?.fields {
-                    let target = match value {
+                for field in &self.heap.node(id)?.fields {
+                    let target = match &field.value {
                         Value::String(name) => Some(name.clone()),
                         Value::Null => None,
                         _ => return Err(Error::Host("invalid event wildcard".into())),
                     };
                     self.wildcards
-                        .push((prefix.to_string(), target.map(Into::into)));
+                        .push((field.key.to_string(), target.map(Into::into)));
                 }
             }
         }
@@ -1141,8 +1309,9 @@ impl Sandbox {
                 let node = self.heap.node(id)?;
                 node.watch(HOOKS);
                 let fields = &node.fields;
-                for (key, (value, _)) in fields {
-                    if matches!(value, Value::Undefined) {
+                for field in fields {
+                    let key = &field.key;
+                    if matches!(field.value, Value::Undefined) {
                         continue;
                     }
                     if let Some(node) = primary
@@ -1151,13 +1320,13 @@ impl Sandbox {
                             .node(node)?
                             .fields
                             .get(key)
-                            .is_some_and(|(v, _)| !matches!(v, Value::Undefined))
+                            .is_some_and(|v| !matches!(v, Value::Undefined))
                     {
                         continue;
                     }
                     if let Some(old) = names.get_mut(count) {
-                        if old != key.as_ref() {
-                            key.as_ref().clone_into(old);
+                        if old != key.as_str() {
+                            key.as_str().clone_into(old);
                             changed = true;
                         }
                     } else {
@@ -1316,9 +1485,9 @@ impl Sandbox {
         }
         for (i, index) in f.params.iter().enumerate() {
             let name = &program.0.strings[*index];
-            self.heap.put_key(
+            self.heap.put(
                 scope,
-                name.clone(),
+                name,
                 args.get(i).cloned().unwrap_or(Value::Undefined),
                 true,
             )?;
@@ -1326,21 +1495,15 @@ impl Sandbox {
         if let Some(index) = f.rest {
             let name = &program.0.strings[index];
             let extras = args.get(f.params.len()..).unwrap_or_default();
-            let array = self.heap.alloc(Kind::Array)?;
-            for (index, value) in extras.iter().enumerate() {
-                self.heap
-                    .put(array, &index.to_string(), value.clone(), true)?;
-            }
-            self.heap
-                .put(array, "length", Value::Number(extras.len() as f64), false)?;
-            self.heap
-                .put_key(scope, name.clone(), Value::Ref(array), true)?;
+            let array = self
+                .heap
+                .new_array(extras.iter().cloned().map(Some).collect())?;
+            self.heap.put(scope, name, array, true)?;
         }
         for index in &f.vars {
             let name = &program.0.strings[*index];
-            if !self.heap.node(scope)?.fields.contains_key(name) {
-                self.heap
-                    .put_key(scope, name.clone(), Value::Undefined, true)?;
+            if !self.heap.node(scope)?.fields.contains(name) {
+                self.heap.put(scope, name, Value::Undefined, true)?;
             }
         }
         let promise = if f.is_async {
@@ -1569,10 +1732,9 @@ impl Sandbox {
                                     .heap
                                     .node(parent)?
                                     .fields
-                                    .get_index(*slot)
+                                    .at(*slot)
                                     .ok_or(Error::InvalidBytecode)?
-                                    .1
-                                    .0
+                                    .value
                                     .clone();
                                 stack.push(value);
                                 continue;
@@ -1609,8 +1771,12 @@ impl Sandbox {
                             }
                             Op::RegisterBinary(left, right, dest) => {
                                 if frame.locals != 0 {
-                                    self.heap.node(frame.locals)?.fields[*left as usize]
-                                        .0
+                                    self.heap
+                                        .node(frame.locals)?
+                                        .fields
+                                        .at(*left as usize)
+                                        .ok_or(Error::InvalidBytecode)?
+                                        .value
                                         .clone()
                                 } else {
                                     let a = &stack[frame.base + *left as usize];
@@ -1666,10 +1832,16 @@ impl Sandbox {
                                 let value = if frame.locals == 0 {
                                     &stack[frame.base + slot]
                                 } else {
-                                    &self.heap.node(frame.locals)?.fields[*slot].0
+                                    &self
+                                        .heap
+                                        .node(frame.locals)?
+                                        .fields
+                                        .at(*slot)
+                                        .ok_or(Error::InvalidBytecode)?
+                                        .value
                                 };
                                 if matches!(op, Op::TypeofLocal(_)) {
-                                    self.heap.type_of(value)?
+                                    Value::String(Str::common(self.heap.type_of(value)?))
                                 } else {
                                     stack.push(value.clone());
                                     continue;
@@ -1682,7 +1854,10 @@ impl Sandbox {
                                 } else {
                                     self.heap.charge(payload(value))?;
                                     let node = self.heap.node_mut(frame.locals)?;
-                                    node.fields[*slot].0 = value.clone();
+                                    node.fields
+                                        .at_mut(*slot)
+                                        .ok_or(Error::InvalidBytecode)?
+                                        .value = value.clone();
                                 }
                                 continue;
                             }
@@ -1701,13 +1876,13 @@ impl Sandbox {
                                     .heap
                                     .lookup(frame.scope, key)?
                                     .map_or(&Value::Undefined, |(_, v)| v);
-                                self.heap.type_of(v)?
+                                Value::String(Str::common(self.heap.type_of(v)?))
                             }
                             Op::Lexical(..) if frame.locals == 0 && frame.function != 0 => continue,
                             Op::Lexical(key, mutable) | Op::Declare(key, mutable) => {
                                 let key = &program.0.strings[*key];
                                 let v = pop(&mut stack)?;
-                                self.heap.put_key(frame.scope, key.clone(), v, *mutable)?;
+                                self.heap.put(frame.scope, key, v, *mutable)?;
                                 continue;
                             }
                             Op::Store(key) => {
@@ -1716,9 +1891,9 @@ impl Sandbox {
                                     self.heap.lookup(frame.scope, key)?.ok_or_else(|| {
                                         Error::Script(format!("{key} is not defined"))
                                     })?;
-                                self.heap.put_key(
+                                self.heap.put(
                                     scope,
-                                    key.clone(),
+                                    key,
                                     stack.last().ok_or(Error::InvalidBytecode)?.clone(),
                                     true,
                                 )?;
@@ -1747,7 +1922,7 @@ impl Sandbox {
                                     };
                                     let key = left.into_text()?;
                                     Value::Bool(
-                                        self.heap.node(id)?.fields.contains_key(key.as_str())
+                                        self.heap.has(id, &key)?
                                             || !matches!(
                                                 self.heap.get(&right, &key)?,
                                                 Value::Undefined
@@ -1807,7 +1982,7 @@ impl Sandbox {
                             Op::Unary(op) => {
                                 let value = pop(&mut stack)?;
                                 if op.is_typeof() {
-                                    self.heap.type_of(&value)?
+                                    Value::String(Str::common(self.heap.type_of(&value)?))
                                 } else {
                                     if payload(&value) > LARGE_TEXT {
                                         check_at = 0;
@@ -1853,18 +2028,17 @@ impl Sandbox {
                                     return Err(Error::InvalidBytecode);
                                 };
                                 if !matches!(source, Value::Bytes(_))
-                                    && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
+                                    && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array(_)|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
                                 {
                                     return Err(Error::Unsupported("non-array iteration".into()));
                                 }
-                                let Value::Number(len) = self.heap.get(source, "length")? else {
-                                    return Err(Error::InvalidBytecode);
-                                };
-                                if *index >= len {
+                                let len = self.heap.length(source)?;
+                                let at = *index as usize;
+                                if at >= len {
                                     pc = *end;
                                     continue;
                                 }
-                                let value = self.heap.get(source, &index.to_string())?;
+                                let value = self.heap.item(source, at)?;
                                 *index += 1.0;
                                 value
                             }
@@ -1968,27 +2142,17 @@ impl Sandbox {
                                     .checked_sub(keys.len())
                                     .ok_or(Error::InvalidBytecode)?;
                                 for (k, v) in keys.iter().zip(stack.drain(start..)) {
-                                    self.heap.put_key(
-                                        id,
-                                        program.0.strings[*k].clone(),
-                                        v,
-                                        true,
-                                    )?;
+                                    self.heap.put(id, &program.0.strings[*k], v, true)?;
                                 }
                                 Value::Ref(id)
                             }
                             Op::Array(len) => {
-                                let id = self.heap.alloc(Kind::Array)?;
                                 let start = stack
                                     .len()
                                     .checked_sub(*len)
                                     .ok_or(Error::InvalidBytecode)?;
-                                for (i, v) in stack.drain(start..).enumerate() {
-                                    self.heap.put(id, &i.to_string(), v, true)?;
-                                }
                                 self.heap
-                                    .put(id, "length", Value::Number(*len as f64), false)?;
-                                Value::Ref(id)
+                                    .new_array(stack.drain(start..).map(Some).collect())?
                             }
                             Op::DropReference => {
                                 let value = pop(&mut stack)?;
@@ -1997,6 +2161,14 @@ impl Sandbox {
                                 value
                             }
                             Op::Get | Op::PrepareMethod | Op::GetNamed(_) | Op::PrepareNamed(_) => {
+                                if matches!(op, Op::Get)
+                                    && let [.., receiver, Value::Number(index)] = stack.as_slice()
+                                    && let Some(value) = self.heap.element(receiver, *index)?
+                                {
+                                    stack.pop();
+                                    *stack.last_mut().ok_or(Error::InvalidBytecode)? = value;
+                                    continue;
+                                }
                                 let popped;
                                 let key = match op {
                                     Op::GetNamed(index) | Op::PrepareNamed(index) => {
@@ -2024,7 +2196,7 @@ impl Sandbox {
                                     && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
                                     && !p.0.functions[*index].arrow
                                     && !p.0.functions[*index].is_async
-                                    && !self.heap.node(id)?.fields.contains_key(key.as_str())
+                                    && !self.heap.node(id)?.fields.contains(key)
                                 {
                                     let proto = self.heap.alloc(Kind::Object)?;
                                     self.heap.put(id, key, Value::Ref(proto), true)?;
@@ -2065,6 +2237,19 @@ impl Sandbox {
                                 value
                             }
                             Op::Getter | Op::Set => {
+                                if matches!(op, Op::Set)
+                                    && let [.., Value::Ref(id), Value::Number(index), value] =
+                                        stack.as_slice()
+                                    && *index as u32 as f64 == *index
+                                    && *index < u32::MAX as f64
+                                    && matches!(self.heap.node(*id)?.kind, Kind::Array(_))
+                                {
+                                    self.heap.put_item(*id, *index as usize, value.clone())?;
+                                    let value = pop(&mut stack)?;
+                                    stack.pop();
+                                    *stack.last_mut().ok_or(Error::InvalidBytecode)? = value;
+                                    continue;
+                                }
                                 let value = pop(&mut stack)?;
                                 let key = pop(&mut stack)?.into_text()?;
                                 let Value::Ref(id) = pop(&mut stack)? else {
@@ -2081,7 +2266,7 @@ impl Sandbox {
                                     self.heap.put(id, &key, Value::Ref(getter), false)?;
                                 } else {
                                     if key == "length"
-                                        && matches!(self.heap.node(id)?.kind, Kind::Array)
+                                        && matches!(self.heap.node(id)?.kind, Kind::Array(_))
                                     {
                                         let len = value.number()?;
                                         if len.fract() != 0.
@@ -2091,17 +2276,28 @@ impl Sandbox {
                                                 "invalid array length".into(),
                                             ));
                                         }
-                                        let node = self.heap.node_mut(id)?;
-                                        if node.frozen {
+                                        if self.heap.node(id)?.frozen {
                                             return Err(Error::Script(
                                                 "cannot assign to length".into(),
                                             ));
                                         }
+                                        let len = len as usize;
+                                        let node = self.heap.node_mut(id)?;
                                         if fuel.nth(node.fields.len()).is_none() {
                                             return Err(Error::InstructionLimit);
                                         }
-                                        node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==k.as_ref()));
-                                        node.fields.insert(key, (Value::Number(len), false));
+                                        if !node.fields.is_empty() {
+                                            node.fields.retain(|field| {
+                                                array_index(&field.key).is_none_or(|i| i < len)
+                                            });
+                                        }
+                                        let array = self.heap.array_mut(id)?;
+                                        if fuel.nth(array.items.len().saturating_sub(len)).is_none()
+                                        {
+                                            return Err(Error::InstructionLimit);
+                                        }
+                                        array.items.truncate(len);
+                                        array.len = len;
                                     } else if let Kind::View(view) = self.heap.node(id)?.kind {
                                         if view.name == "DataView" {
                                             return Err(Error::Script(
@@ -2125,15 +2321,11 @@ impl Sandbox {
                                 let Some(Value::Ref(id)) = stack.last() else {
                                     return Err(Error::InvalidBytecode);
                                 };
-                                let node = self.heap.node_mut(*id)?;
-                                let Some((Value::Number(len), _)) = node.fields.get_mut("length")
-                                else {
-                                    return Err(Error::InvalidBytecode);
-                                };
-                                if *len >= u32::MAX as f64 {
+                                let array = self.heap.array_mut(*id)?;
+                                if array.len >= u32::MAX as usize {
                                     return Err(Error::Script("invalid array length".into()));
                                 }
-                                *len += 1.;
+                                array.len += 1;
                                 continue;
                             }
                             Op::SpreadObject | Op::SpreadArray | Op::Append => {
@@ -2254,7 +2446,7 @@ impl Sandbox {
                                         self.heap.url_method(method, &receiver, &args)?
                                     }
                                     Kind::Date => {
-                                        if !self.heap.node(id)?.fields.contains_key("prototype") {
+                                        if !self.heap.node(id)?.fields.contains("prototype") {
                                             let prototype = self.heap.date_prototype()?;
                                             self.heap.put(id, "prototype", prototype, false)?;
                                         }
@@ -2366,9 +2558,7 @@ impl Sandbox {
                                                 "expected a promise executor".into(),
                                             ));
                                         };
-                                        if self.heap.type_of(executor)?
-                                            != Value::String("function".into())
-                                        {
+                                        if self.heap.type_of(executor)? != "function" {
                                             return Err(Error::Script(
                                                 "expected a promise executor".into(),
                                             ));

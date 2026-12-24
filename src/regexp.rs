@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value};
+use super::{Array, Error, Heap, Kind, Value};
 use regex::RegexBuilder;
 use regex_automata::{nfa::thompson, util::syntax};
 use std::ops::Range;
@@ -289,8 +289,7 @@ impl Heap {
         let (Some(m), Some(captures)) = (found, captures) else {
             return Ok(Value::Null);
         };
-        let result = self.alloc(Kind::Array)?;
-        self.put(result, "length", Value::Number(captures.len() as f64), true)?;
+        let result = self.alloc(Kind::Array(Array::default()))?;
         self.put(
             result,
             "index",
@@ -310,7 +309,7 @@ impl Heap {
                     self.put(group, name, value.clone(), true)?;
                 }
             }
-            self.put(result, &i.to_string(), value, true)?;
+            self.put_item(result, i, value)?;
         }
         self.put(result, "groups", groups, true)?;
         self.put(result, "input", Value::String(input.into()), true)?;

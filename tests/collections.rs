@@ -106,3 +106,25 @@ fn repeated_spread_calls_release_each_temporary_once() {
         assert_eq!(vm.execute(&program).unwrap(), Value::Number(42.));
     }
 }
+
+#[test]
+fn far_indexes_stay_sparse() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    for (source, expected) in [
+        ("let a=[1]; a[500000]=2; a.length", "500001"),
+        ("a[500000]+a[0]", "3"),
+        ("String(a[499999])", "undefined"),
+        ("a[70000]=5; Object.keys(a).join()", "0,70000,500000"),
+        ("a[500000]=7; a[500000]", "7"),
+        ("[500000 in a, 4 in a, 0 in a].join()", "true,false,true"),
+        ("a.length=100000; Object.keys(a).join()", "0,70000"),
+        ("a.push(9); a.length + ':' + a[100000]", "100001:9"),
+        ("a.length=2; a.push(3); a.join()", "1,,3"),
+    ] {
+        assert_eq!(
+            vm.eval(&format!("{source} + ''")).unwrap(),
+            Value::String(expected.into()),
+            "{source}"
+        );
+    }
+}

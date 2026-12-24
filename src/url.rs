@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value};
+use super::{Error, FIELD_BYTES, Heap, Kind, Value, payload};
 use ::url::{Url, form_urlencoded, quirks};
 
 const MAX_BYTES: usize = 64 * 1024;
@@ -46,8 +46,10 @@ impl Heap {
         if self.node(id)?.frozen {
             return Err(Error::Script("frozen URL".into()));
         }
-        self.node_mut(id)?.fields.swap_remove(key);
-        self.put(id, key, value, false)
+        let exists = self.node(id)?.fields.contains(key);
+        self.charge(if exists { 0 } else { FIELD_BYTES + key.len() } + payload(&value))?;
+        self.node_mut(id)?.fields.insert(key.into(), value, false);
+        Ok(())
     }
 
     fn update_query(&mut self, id: usize, entries: &[(String, String)]) -> Result<(), Error> {
@@ -138,35 +140,36 @@ impl Heap {
     pub(super) fn search_params(&mut self, args: &[Value]) -> Result<Value, Error> {
         let entries = match args.first() {
             None | Some(Value::Undefined | Value::Null) => Vec::new(),
-            Some(Value::Ref(id)) if matches!(self.node(*id)?.kind, Kind::Object | Kind::Array) => {
+            Some(Value::Ref(id))
+                if matches!(self.node(*id)?.kind, Kind::Object | Kind::Array(_)) =>
+            {
                 let node = self.node(*id)?;
-                if node.fields.len() > 1025 {
-                    return Err(Error::HeapLimit);
-                }
-                let mut entries = Vec::new();
-                let mut bytes = 0;
-                for (key, (value, _)) in &node.fields {
-                    let (k, v): (String, String) = if matches!(node.kind, Kind::Array) {
-                        if key.as_ref() == "length" {
-                            continue;
-                        }
-                        if self.get(value, "length")? != Value::Number(2.) {
-                            return Err(Error::Script("expected key and value".into()));
-                        }
-                        (
-                            self.get(value, "0")?.text()?.into(),
-                            self.get(value, "1")?.text()?.into(),
-                        )
-                    } else {
-                        (key.to_string(), value.text()?.into())
-                    };
-                    bytes += k.len() + v.len();
-                    if bytes > MAX_BYTES {
+                let mut pairs = Vec::new();
+                if let Kind::Array(array) = &node.kind {
+                    if array.len > 1024 {
                         return Err(Error::HeapLimit);
                     }
-                    entries.push((k, v));
+                    for value in array.items.iter().flatten() {
+                        if self.length(value)? != 2 {
+                            return Err(Error::Script("expected key and value".into()));
+                        }
+                        pairs.push((self.item(value, 0)?.text()?, self.item(value, 1)?.text()?));
+                    }
+                } else {
+                    if node.fields.len() > 1024 {
+                        return Err(Error::HeapLimit);
+                    }
+                    for field in &node.fields {
+                        pairs.push((field.key.clone(), field.value.text()?));
+                    }
                 }
-                entries
+                if pairs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_BYTES {
+                    return Err(Error::HeapLimit);
+                }
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect()
             }
             Some(value) => {
                 let text = self.url_text(value)?;
@@ -249,16 +252,13 @@ impl Heap {
                     .map_or(Value::Null, |(_, v)| Value::String(v.into())));
             }
             "getAll" => {
-                let array = self.alloc(Kind::Array)?;
-                let mut len = 0;
-                for (k, v) in entries {
-                    if k == key {
-                        self.put(array, &len.to_string(), Value::String(v.into()), true)?;
-                        len += 1;
-                    }
-                }
-                self.put(array, "length", Value::Number(len as f64), false)?;
-                return Ok(Value::Ref(array));
+                return self.new_array(
+                    entries
+                        .into_iter()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, v)| Some(Value::String(v.into())))
+                        .collect(),
+                );
             }
             "has" | "delete" => {
                 let value = args

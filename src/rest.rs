@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Op, Value};
+use super::{Array, Error, Heap, Kind, Op, Value};
 use std::{collections::HashSet, ops::Range};
 
 impl Heap {
@@ -32,7 +32,7 @@ impl Heap {
                 }
                 self.node_mut(id)?
                     .fields
-                    .retain(|key, _| !excluded.contains(key.as_str()));
+                    .retain(|field| !excluded.contains(field.key.as_str()));
                 stack.push(result);
             }
             Op::ArrayRest => {
@@ -40,18 +40,14 @@ impl Heap {
                     return Err(Error::InvalidBytecode);
                 };
                 let source = stack.pop().ok_or(Error::InvalidBytecode)?;
-                let id = self.alloc(Kind::Array)?;
-                self.put(id, "length", Value::Number(0.), false)?;
+                let id = self.alloc(Kind::Array(Array::default()))?;
                 let result = Value::Ref(id);
                 if index == 0.0 {
                     self.spread_array(&result, &source, fuel)?;
                 } else {
-                    let Value::Number(length) = self.get(&source, "length")? else {
-                        return Err(Error::InvalidBytecode);
-                    };
-                    for i in index as usize..length as usize {
+                    for i in index as usize..self.length(&source)? {
                         fuel.next().ok_or(Error::InstructionLimit)?;
-                        self.append(&result, &self.get(&source, &i.to_string())?)?;
+                        self.append(&result, &self.item(&source, i)?)?;
                     }
                 }
                 stack.push(result);
@@ -84,15 +80,12 @@ impl Heap {
                 };
                 let node = self.nodes[id].take().ok_or(Error::InvalidBytecode)?;
                 self.free.push(id);
-                if !matches!(node.kind, Kind::Array) {
+                let Kind::Array(array) = node.kind else {
                     return Err(Error::InvalidBytecode);
-                }
-                for (key, (value, _)) in node.fields {
-                    if key.as_ref() == "length" {
-                        continue;
-                    }
+                };
+                for value in array.items {
                     fuel.next().ok_or(Error::InstructionLimit)?;
-                    args.push(value);
+                    args.push(value.unwrap_or(Value::Undefined));
                 }
                 Ok(())
             }

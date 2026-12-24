@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::hash::BuildHasher;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -8,6 +9,7 @@ pub struct Str(Rc<Text>);
 struct Text {
     text: String,
     units: Cell<Option<u32>>,
+    hash: Cell<u32>,
 }
 
 impl Str {
@@ -34,6 +36,46 @@ impl Str {
         self.units() == self.0.text.len()
     }
 
+    pub(crate) fn byte(&self, index: usize) -> Option<u8> {
+        (self.0.units.get()? as usize == self.0.text.len())
+            .then(|| self.0.text.as_bytes().get(index).copied())?
+    }
+
+    pub(crate) fn common(text: &'static str) -> Self {
+        thread_local! {
+            static COMMON: RefCell<Vec<(&'static str, Str)>> = const { RefCell::new(Vec::new()) };
+        }
+        COMMON.with_borrow_mut(|common| {
+            if let Some((_, found)) = common.iter().find(|(name, _)| *name == text) {
+                return found.clone();
+            }
+            common.push((text, text.into()));
+            text.into()
+        })
+    }
+
+    pub(crate) fn ascii(byte: u8) -> Self {
+        thread_local! {
+            static CHARS: [Str; 128] =
+                std::array::from_fn(|i| char::from(i as u8).to_string().into());
+        }
+        CHARS.with(|chars| chars[usize::from(byte & 127)].clone())
+    }
+
+    pub(crate) fn hash_text(text: &str) -> u32 {
+        thread_local! {
+            static KEYS: std::hash::RandomState = std::hash::RandomState::new();
+        }
+        (KEYS.with(|keys| keys.hash_one(text)) as u32).max(1)
+    }
+
+    pub(crate) fn cached_hash(&self) -> u32 {
+        if self.0.hash.get() == 0 {
+            self.0.hash.set(Self::hash_text(&self.0.text));
+        }
+        self.0.hash.get()
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.0.text.capacity()
     }
@@ -45,6 +87,7 @@ impl Str {
     pub(crate) fn make_mut(&mut self) -> &mut String {
         let text = Rc::make_mut(&mut self.0);
         text.units.set(None);
+        text.hash.set(0);
         &mut text.text
     }
 }
@@ -68,6 +111,7 @@ impl From<String> for Str {
         Self(Rc::new(Text {
             text,
             units: Cell::new(None),
+            hash: Cell::new(0),
         }))
     }
 }
