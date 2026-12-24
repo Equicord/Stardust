@@ -75,7 +75,7 @@ fn components(args: &[Value]) -> f64 {
 }
 
 impl Heap {
-    pub(super) fn date_prototype(&mut self) -> Result<Value, Error> {
+    pub(super) fn date_prototype(&mut self) -> Result<usize, Error> {
         let prototype = self.alloc(Kind::Object)?;
         for method in [
             "getTime",
@@ -103,7 +103,7 @@ impl Heap {
             let id = self.alloc(Kind::DateMethod(method))?;
             self.put(prototype, method, Value::Ref(id), false)?;
         }
-        Ok(Value::Ref(prototype))
+        Ok(prototype)
     }
 
     pub(super) fn date(&mut self, args: &[Value]) -> Result<Value, Error> {

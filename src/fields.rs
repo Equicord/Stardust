@@ -18,6 +18,7 @@ pub(super) struct Fields {
 pub(super) trait Name {
     fn text(&self) -> &str;
     fn hash(&self) -> u32;
+    fn same(&self, field: &Field) -> bool;
     fn names(&self, field: &Field) -> bool;
     fn owned(&self) -> Str;
 }
@@ -29,6 +30,10 @@ impl Name for str {
 
     fn hash(&self) -> u32 {
         Str::hash_text(self)
+    }
+
+    fn same(&self, _: &Field) -> bool {
+        false
     }
 
     fn names(&self, field: &Field) -> bool {
@@ -47,6 +52,10 @@ impl Name for Str {
 
     fn hash(&self) -> u32 {
         self.cached_hash()
+    }
+
+    fn same(&self, field: &Field) -> bool {
+        Str::same(self, &field.key)
     }
 
     fn names(&self, field: &Field) -> bool {
@@ -78,9 +87,14 @@ impl Fields {
         self.entries.iter()
     }
 
+    #[inline(always)]
     pub fn find<N: Name + ?Sized>(&self, name: &N) -> Option<usize> {
         if self.table.is_empty() {
-            return self.entries.iter().position(|field| name.names(field));
+            return self
+                .entries
+                .iter()
+                .position(|field| name.same(field))
+                .or_else(|| self.entries.iter().position(|field| name.names(field)));
         }
         let mask = self.table.len() - 1;
         let mut slot = name.hash() as usize & mask;

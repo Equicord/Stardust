@@ -314,6 +314,7 @@ fn fuse(code: Vec<Op>) -> Vec<Op> {
     }
     let mut out = Vec::with_capacity(code.len());
     let mut starts = vec![0; code.len() + 1];
+    let mut previous = 0;
     let mut pc = 0;
     while pc < code.len() {
         starts[pc] = out.len();
@@ -324,7 +325,20 @@ fn fuse(code: Vec<Op>) -> Vec<Op> {
             .iter()
             .take(3)
             .position(|op| matches!(op, Op::Binary(op) if !matches!(op, B::In | B::Instanceof)));
-        let (op, used) = match window {
+        let (mut op, used) = match window {
+            [
+                Op::LoadScope(depth, slot, key),
+                Op::Unary(U::UnaryPlus),
+                Op::Dup(0),
+                Op::Number(1.0),
+                Op::Binary(operator @ (B::Addition | B::Subtraction)),
+                Op::StoreScope(to_depth, to_slot, _),
+                Op::Pop,
+                Op::Pop,
+            ] if (depth, slot) == (to_depth, to_slot) => (
+                Op::IncrementScope(*depth, *slot, *key, *operator == B::Addition),
+                8,
+            ),
             [
                 Op::LoadLocal(from),
                 Op::Unary(U::UnaryPlus),
@@ -371,6 +385,12 @@ fn fuse(code: Vec<Op>) -> Vec<Op> {
                 }
             }
             [Op::StoreLocal(slot), Op::Pop, ..] => (Op::InitLocal(*slot), 2),
+            [Op::LoadLocal(slot), Op::GetNamed(key), ..] => {
+                (Op::GetLocal(*slot as u16, *key as u32), 2)
+            }
+            [Op::LoadLocal(array), Op::LoadLocal(index), Op::Get, ..] => {
+                (Op::GetElement(*array as u16, *index as u16), 3)
+            }
             [Op::LoadLocal(slot), Op::JumpFalse(to), ..] => {
                 (Op::BranchLocal(*slot as u16, false, *to as u32), 2)
             }
@@ -381,7 +401,21 @@ fn fuse(code: Vec<Op>) -> Vec<Op> {
             [Op::Unary(U::LogicalNot), Op::JumpTrue(to), ..] => (Op::JumpFalse(*to), 2),
             _ => (window[0].clone(), 1),
         };
+        if let Op::Compute(_, left @ Source::Stack, Source::Stack, _)
+        | Op::Branch(_, left @ Source::Stack, Source::Stack, ..) = &mut op
+            && let [
+                ..,
+                Op::LoadLocal(slot),
+                Op::GetLocal(..) | Op::GetElement(..),
+            ] = out[..]
+            && !targets[previous]
+            && !targets[pc]
+        {
+            *left = Source::Local(slot as u16);
+            out.remove(out.len() - 2);
+        }
         out.push(op);
+        previous = pc;
         pc += used;
     }
     starts[code.len()] = out.len();

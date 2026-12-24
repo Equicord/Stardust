@@ -40,6 +40,9 @@ impl Value {
     pub(crate) fn borrowed_text(&self) -> Result<std::borrow::Cow<'_, str>, Error> {
         match self {
             Self::String(s) => Ok(std::borrow::Cow::Borrowed(s)),
+            Self::Number(n) if f64::from(*n as i32) == *n => {
+                Ok(std::borrow::Cow::Owned((*n as i32).to_string()))
+            }
             other => Ok(std::borrow::Cow::Owned(other.text()?.into())),
         }
     }
@@ -49,6 +52,7 @@ impl Value {
             Self::Undefined => "undefined".into(),
             Self::Null => "null".into(),
             Self::Bool(value) => value.to_string().into(),
+            Self::Number(n) if f64::from(*n as i32) == *n => (*n as i32).to_string().into(),
             Self::Number(value) => value.to_js_string().into(),
             Self::BigInt(n) => n.to_string().into(),
             Self::String(value) => value.clone(),
@@ -101,7 +105,11 @@ impl Value {
     }
 
     fn int32(&self) -> Result<i32, Error> {
-        Ok((self.number()?.trunc() % 4294967296.0) as i64 as i32)
+        let value = self.number()?;
+        if value.abs() < 2147483648.0 {
+            return Ok(value as i32);
+        }
+        Ok((value.trunc() % 4294967296.0) as i64 as i32)
     }
 
     pub(crate) fn unary(self, op: UnaryOperator) -> Result<Self, Error> {
@@ -139,6 +147,27 @@ impl Value {
             Addition => Self::Number(x + y),
             Subtraction => Self::Number(x - y),
             Multiplication => Self::Number(x * y),
+            Division => Self::Number(x / y),
+            Remainder
+                if f64::from(x as u32).to_bits() == x.to_bits()
+                    && f64::from(y as u32) == y
+                    && y > 0.0 =>
+            {
+                Self::Number((x as u32 % y as u32).into())
+            }
+            Remainder => Self::Number(x % y),
+            BitwiseOR | BitwiseAnd | BitwiseXOR | ShiftLeft | ShiftRight
+                if x.abs() < 2147483648.0 && y.abs() < 2147483648.0 =>
+            {
+                let (x, y) = (x as i32, y as i32);
+                Self::Number(f64::from(match op {
+                    BitwiseOR => x | y,
+                    BitwiseAnd => x & y,
+                    BitwiseXOR => x ^ y,
+                    ShiftLeft => x.wrapping_shl(y as u32),
+                    _ => x.wrapping_shr(y as u32),
+                }))
+            }
             LessThan => Self::Bool(x < y),
             LessEqualThan => Self::Bool(x <= y),
             GreaterThan => Self::Bool(x > y),
