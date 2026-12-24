@@ -195,3 +195,23 @@ fn exec_tracks_mentions_and_resets_after_a_miss() {
         Value::Bool(true)
     );
 }
+
+#[test]
+fn counted_repetition_is_charged_by_compiled_size() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert!(matches!(
+        vm.eval("/(?:[a-c]{0,60}){0,60}[d-f]/.test('abc'.repeat(7000))"),
+        Err(Error::InstructionLimit)
+    ));
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert!(matches!(
+        vm.eval("new RegExp('()'.repeat(900)+'(?:[a-c]{0,90}){0,90}[d-f]').exec('abc'.repeat(60))"),
+        Err(Error::HeapLimit)
+    ));
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    assert_eq!(
+        vm.eval("/^<a?:\\w{2,32}:(\\d{17,20})>$/.exec('<a:wave:123456789012345678>')[1]")
+            .unwrap(),
+        Value::String("123456789012345678".into())
+    );
+}

@@ -1,9 +1,11 @@
 use super::{Error, Heap, Kind, Value};
 use regex::RegexBuilder;
+use regex_automata::{nfa::thompson, util::syntax};
 use std::ops::Range;
 use std::rc::Rc;
 
 const LIMIT: usize = 1 << 20;
+const CAPTURE_LIMIT: usize = 4 << 20;
 pub(super) const RESERVE: usize = LIMIT * 2 + 8192;
 
 #[derive(Clone)]
@@ -11,6 +13,7 @@ pub(super) struct Cached {
     pattern: String,
     flags: String,
     regex: Rc<regex::Regex>,
+    weight: usize,
 }
 
 pub(super) struct Search {
@@ -51,6 +54,15 @@ impl Search {
     }
 }
 
+fn spend(fuel: &mut Range<u64>, pattern: &str, weight: usize, input: &str) -> Result<(), Error> {
+    let cost = ((weight - pattern.len() - 1) as u64).saturating_mul(input.len() as u64 + 256);
+    if cost > fuel.end - fuel.start {
+        return Err(Error::InstructionLimit);
+    }
+    fuel.start += cost;
+    Ok(())
+}
+
 impl Heap {
     pub(super) fn string_search(
         &mut self,
@@ -63,7 +75,6 @@ impl Heap {
         else {
             return Err(Error::Script("expected regular expression".into()));
         };
-        let weight = pattern.len() + 1;
         let (source, exclude) = if let Some((prefix, tail)) =
             pattern.strip_prefix("(?<!").and_then(|s| s.split_once(')'))
         {
@@ -72,7 +83,11 @@ impl Heap {
         } else {
             (pattern.as_str(), None)
         };
-        let regex = self.compile_pattern(source, &flags, input, fuel)?;
+        let (regex, mut weight) = self.compile_pattern(source, &flags, input, fuel)?;
+        let exclude = exclude.map(|(exclude, extra)| {
+            weight += extra;
+            exclude
+        });
         Ok(Search {
             regex,
             flags,
@@ -114,14 +129,14 @@ impl Heap {
         receiver: &Value,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<(Rc<regex::Regex>, String, usize), Error> {
+    ) -> Result<(Rc<regex::Regex>, String), Error> {
         let (Value::String(pattern), Value::String(flags)) =
             (self.get(receiver, "source")?, self.get(receiver, "flags")?)
         else {
             return Err(Error::Script("expected regular expression".into()));
         };
-        let regex = self.compile_pattern(&pattern, &flags, input, fuel)?;
-        Ok((regex, flags, pattern.len() + 1))
+        let (regex, _) = self.compile_pattern(&pattern, &flags, input, fuel)?;
+        Ok((regex, flags))
     }
 
     fn compile_pattern(
@@ -130,7 +145,7 @@ impl Heap {
         flags: &str,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<Rc<regex::Regex>, Error> {
+    ) -> Result<(Rc<regex::Regex>, usize), Error> {
         if pattern.len() > 4096 {
             return Err(Error::HeapLimit);
         }
@@ -145,7 +160,9 @@ impl Heap {
             .iter()
             .find(|r| r.pattern == pattern && r.flags == flags)
         {
-            return Ok(hit.regex.clone());
+            let (regex, weight) = (hit.regex.clone(), hit.weight);
+            spend(fuel, pattern, weight, input)?;
+            return Ok((regex, weight));
         }
         let capacity = (self.remaining / RESERVE).min(8);
         self.regexes.truncate(capacity.saturating_sub(1));
@@ -191,15 +208,33 @@ impl Heap {
                 _ => Error::Unsupported("regular expression syntax".into()),
             })?;
 
+        let nfa = thompson::NFA::compiler()
+            .syntax(
+                syntax::Config::new()
+                    .nest_limit(64)
+                    .case_insensitive(flags.contains('i'))
+                    .multi_line(flags.contains('m'))
+                    .dot_matches_new_line(flags.contains('s')),
+            )
+            .configure(thompson::Config::new().nfa_size_limit(Some(limit)))
+            .build(&source)
+            .map_err(|_| Error::HeapLimit)?;
+        let states = nfa.states().len();
+        if states * nfa.group_info().slot_len() * 2 * size_of::<usize>() > CAPTURE_LIMIT {
+            return Err(Error::HeapLimit);
+        }
+        let weight = (pattern.len() + 1).max(states / 16);
         let regex = Rc::new(regex);
         if capacity > 0 && flags.len() <= 7 {
             self.regexes.push_front(Cached {
                 pattern: pattern.to_owned(),
                 flags: flags.to_owned(),
                 regex: regex.clone(),
+                weight,
             });
         }
-        Ok(regex)
+        spend(fuel, pattern, weight, input)?;
+        Ok((regex, weight))
     }
 
     pub(super) fn regex_match(
@@ -213,7 +248,7 @@ impl Heap {
             return Err(Error::Script("expected regular expression".into()));
         };
         let input = args.first().unwrap_or(&Value::Undefined).borrowed_text()?;
-        let (regex, flags, _) = self.compile_regex(receiver, &input, fuel)?;
+        let (regex, flags) = self.compile_regex(receiver, &input, fuel)?;
         let sticky = flags.contains('y');
         let stateful = sticky || flags.contains('g');
         let index = if stateful {

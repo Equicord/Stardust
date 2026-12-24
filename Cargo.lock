@@ -740,6 +740,7 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "regex",
+ "regex-automata",
  "serde",
  "serde_json",
  "thiserror",
