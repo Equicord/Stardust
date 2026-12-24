@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value, strings};
+use super::{Error, Heap, Kind, Value, arrays, maps, strings};
 
 impl Heap {
     pub(super) fn intrinsics(&mut self) -> Result<(), Error> {
@@ -38,7 +38,13 @@ impl Heap {
                     &["isFinite", "isInteger", "isNaN", "parseInt"]
                 }
                 "Uint8Array" => &["fromBase64"],
-                "Array" => &["isArray"],
+                "Array" => {
+                    for (name, native) in arrays::HELPERS {
+                        let f = self.alloc(Kind::Native(*native, None))?;
+                        self.put(id, *name, Value::Ref(f), false)?;
+                    }
+                    &["isArray"]
+                }
                 "JSON" => &["parse", "stringify"],
                 "Math" => &[
                     "floor", "ceil", "abs", "trunc", "round", "min", "max", "sin", "cos", "sqrt",
@@ -58,6 +64,21 @@ impl Heap {
             for method in methods {
                 let f = self.alloc(Kind::Builtin(method))?;
                 self.put(id, *method, Value::Ref(f), false)?;
+            }
+        }
+        for (name, native, methods) in maps::GLOBALS {
+            let id = self.alloc(Kind::Native(*native, None))?;
+            self.put(0, *name, Value::Ref(id), false)?;
+
+            let proto = self.alloc(Kind::Object)?;
+            self.put(id, "prototype", Value::Ref(proto), false)?;
+            for (name, native) in *methods {
+                let f = self.alloc(Kind::Native(*native, None))?;
+                self.put(proto, *name, Value::Ref(f), false)?;
+            }
+            if *name == "Map" {
+                let f = self.alloc(Kind::Native(maps::next, None))?;
+                self.put(id, "nextEntry", Value::Ref(f), false)?;
             }
         }
         Ok(())

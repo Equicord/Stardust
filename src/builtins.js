@@ -118,41 +118,37 @@ Array.prototype = Object.freeze({
         out.length = Math.max(0, last - first);
         return out;
     },
-    splice(...args) {
-        const length = this.length;
-        const start = Math.trunc(args[0]) || 0;
-        const first = start < 0 ? Math.max(length + start, 0) : Math.min(length, start);
-        const count = args.length === 1 ? length - first : Math.min(length - first, Math.max(0, Math.trunc(args[1]) || 0));
-        const insert = Math.max(0, args.length - 2);
-        const removed = [];
-        for (let i = 0; i < count; i++) removed.push(this[first + i]);
-        if (insert > count) {
-            for (let i = length - 1; i >= first + count; i--) this[i + insert - count] = this[i];
-        } else if (insert < count) {
-            for (let i = first + count; i < length; i++) this[i + insert - count] = this[i];
-        }
-        for (let i = 0; i < insert; i++) this[first + i] = args[i + 2];
-        this.length = length + insert - count;
-        return removed;
-    },
     sort(compare) {
-        if (compare !== undefined && typeof compare !== "function") throw "expected a comparator";
-        const length = this.length;
-        if (length < 2) return this;
+        const items = Array.sortable(this, compare);
+        const length = items.length;
+        if (compare === undefined) return Array.replaceItems(this, items);
+        const run = 64;
         let source = [];
         let target = [];
-        for (let i = 0; i < length; i++) source.push(this[i]);
-        for (let width = 1; width < length; width *= 2) {
+        for (let start = 0; start < length; start += run) {
+            const end = Math.min(start + run, length);
+            const sorted = [];
+            for (let i = start; i < end; i++) {
+                const item = items[i];
+                let low = 0;
+                let high = i - start;
+                while (low < high) {
+                    const middle = (low + high) >> 1;
+                    if (compare(item, sorted[middle]) < 0) high = middle;
+                    else low = middle + 1;
+                }
+                Array.insertItem(sorted, low, item);
+            }
+            source.push(...sorted);
+        }
+        for (let width = run; width < length; width *= 2) {
             for (let start = 0; start < length; start += 2 * width) {
                 const middle = Math.min(start + width, length);
                 const end = Math.min(middle + width, length);
                 let left = start;
                 let right = middle;
                 for (let i = start; i < end; i++) {
-                    const a = source[left];
-                    const b = source[right];
-                    const takeRight = right < end && (left >= middle || (b !== undefined &&
-                        (a === undefined || (compare ? compare(a, b) > 0 : String(a) > String(b)))));
+                    const takeRight = right < end && (left >= middle || compare(source[right], source[left]) < 0);
                     target[i] = takeRight ? source[right++] : source[left++];
                 }
             }
@@ -160,23 +156,12 @@ Array.prototype = Object.freeze({
             source = target;
             target = temp;
         }
-        for (let i = 0; i < length; i++) this[i] = source[i];
-        return this;
+        return Array.replaceItems(this, source);
     },
     findIndex(fn) {
         const end = this.length;
         for (let i = 0; i < end; i++) if (fn(this[i], i, this)) return i;
         return -1;
-    },
-    pop() {
-        if (!this.length) return undefined;
-        const value = this[this.length - 1];
-        this.length -= 1;
-        return value;
-    },
-    push(...values) {
-        for (const value of values) this[this.length] = value;
-        return this.length;
     },
     map(fn) {
         const out = [];
@@ -239,6 +224,7 @@ Array.prototype = Object.freeze({
 });
 Array.from = function (source, fn) {
     const out=[];
+    if (source.length === undefined) source = [...source];
     const end=source.length;
     for(let i=0; i<end; i++) out[i]=fn === undefined ? source[i] : fn(source[i],i);
     return out;
@@ -255,105 +241,10 @@ Object.fromEntries = function (entries) {
     return obj;
 };
 
-const collectionIterators = new WeakMap();
-function Map(entries) {
-    let head = null;
-    let tail = null;
-    let index = {};
-    function primitive(key) {
-        return key === null || (typeof key !== "object" && typeof key !== "function");
-    }
-    function find(key) {
-        if (primitive(key)) return index[typeof key + ":" + key];
-        let node = head;
-        while (node) {
-            if (node.key === key) return node;
-            node = node.next;
-        }
-    }
-    const map = {
-        size: 0,
-        has(key) { return !!find(key); },
-        get(key) { return find(key)?.value; },
-        set(key, value) {
-            const old = find(key);
-            if (old) old.value = value;
-            else {
-                const node = { key, value, prev: tail, next: null };
-                if (primitive(key)) index[typeof key + ":" + key] = node;
-                if (tail) tail.next = node;
-                else head = node;
-                tail = node;
-                this.size += 1;
-            }
-            return this;
-        },
-        delete(key) {
-            const target = find(key);
-            if (!target) return false;
-            if (primitive(key)) index[typeof key + ":" + key] = undefined;
-            if (target.prev) target.prev.next = target.next;
-            else head = target.next;
-            if (target.next) target.next.prev = target.prev;
-            else tail = target.prev;
-            this.size -= 1;
-            return true;
-        },
-        entries() {
-            const items = [];
-            for (let node = head; node; node = node.next) items.push([node.key, node.value]);
-            return items;
-        },
-        keys() { return this.entries().map(pair => pair[0]); },
-        values() { return this.entries().map(pair => pair[1]); },
-        forEach(fn, receiver) {
-            const visit = fn.bind(receiver);
-            for (let node = head; node; node = node.next) visit(node.value, node.key, this);
-        },
-        clear() {
-            head = null;
-            tail = null;
-            index = {};
-            this.size = 0;
-        }
-    };
-    if (entries != null) {
-        for (const pair of entries) map.set(pair[0], pair[1]);
-    }
-    collectionIterators.set(map, map.entries);
-    return map;
-}
-
-function Set(values) {
-    const map = new Map();
-    const set = {
-        size: 0,
-        has(key) { return map.has(key); },
-        keys() { return map.keys(); },
-        values() { return map.keys(); },
-        entries() { return map.keys().map(key => [key, key]); },
-        forEach(fn, receiver) {
-            const visit = fn.bind(receiver);
-            map.forEach((value, key) => visit(key, key, this));
-        },
-        add(key) {
-            map.set(key, true);
-            this.size = map.size;
-            return this;
-        },
-        delete(key) {
-            const removed = map.delete(key);
-            this.size = map.size;
-            return removed;
-        },
-        clear() {
-            map.clear();
-            this.size = 0;
-        }
-    };
-    if (values != null) {
-        for (const value of values) set.add(value);
-    }
-    collectionIterators.set(set, set.values);
-    return set;
-}
+Map.prototype.forEach = function (fn, receiver) {
+    const visit = fn.bind(receiver);
+    for (let entry = Map.nextEntry(this, 0); entry; entry = Map.nextEntry(this, entry[2])) visit(entry[1], entry[0], this);
+};
+Set.prototype.forEach = Map.prototype.forEach;
+Object.freeze(Map.prototype);
+Object.freeze(Set.prototype);

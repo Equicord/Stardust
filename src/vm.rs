@@ -8,6 +8,8 @@ use serde_json::Value as Json;
 
 use std::cell::Cell;
 use std::rc::Rc;
+#[path = "arrays.rs"]
+mod arrays;
 #[path = "buffers.rs"]
 mod buffers;
 #[path = "collections.rs"]
@@ -22,6 +24,8 @@ mod import;
 mod intrinsics;
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "maps.rs"]
+mod maps;
 #[path = "regexp.rs"]
 mod regexp;
 #[path = "rest.rs"]
@@ -38,6 +42,7 @@ use std::time::{Duration, Instant};
 
 type JsonHost = Rc<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Rc<dyn Fn(&[Value]) -> Result<Value, Error>>;
+type Native = fn(&mut Heap, &Value, &[Value], &mut std::ops::Range<u64>) -> Result<Value, Error>;
 const FIELD_BYTES: usize = 128;
 const ITEM_BYTES: usize = 32;
 const SPARSE_GAP: usize = 1024;
@@ -45,12 +50,14 @@ const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 128;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
-const BUILTINS: [&str; 5] = ["Array", "String", "Number", "Promise", "Date"];
+const BUILTINS: [&str; 7] = ["Array", "String", "Number", "Promise", "Date", "Map", "Set"];
 const ARRAY: usize = 0;
 const STRING: usize = 1;
 const NUMBER: usize = 2;
 const PROMISE: usize = 3;
 const DATE: usize = 4;
+const MAP: usize = 5;
+const SET: usize = 6;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -86,6 +93,8 @@ enum Kind {
     Bind,
     StringMethod(&'static str),
     Builtin(&'static str),
+    Native(Native, Option<usize>),
+    Map(Box<maps::Map>),
     Proxy(usize, usize),
     DefinePlugin,
     Freeze,
@@ -215,7 +224,7 @@ impl Heap {
                     parents.pop();
                     return Ok(());
                 }
-                Kind::Object if !self.node(*id)?.fields.contains("toString") => {
+                Kind::Object | Kind::Map(_) if !self.node(*id)?.fields.contains("toString") => {
                     "[object Object]".into()
                 }
                 _ => value.text()?,
@@ -573,6 +582,17 @@ impl Heap {
                 let proto = self.prototype(ARRAY)?;
                 self.property(&proto, name)
             }
+            Value::Ref(id) if let Kind::Map(map) = &self.node(*id)?.kind => {
+                if key == "size" {
+                    return Ok(Value::Number(map.len() as f64));
+                }
+                let own = self.property(receiver, name)?;
+                if own != Value::Undefined {
+                    return Ok(own);
+                }
+                let proto = self.prototype(if map.is_set() { SET } else { MAP })?;
+                self.property(&proto, name)
+            }
             Value::Ref(_) => self.property(receiver, name),
             Value::String(s) if key == "length" => Ok(Value::Number(s.units() as f64)),
             Value::String(s) => {
@@ -634,6 +654,7 @@ impl Heap {
                         | Kind::UrlMethod(_)
                         | Kind::StringMethod(_)
                         | Kind::Builtin(_)
+                        | Kind::Native(..)
                         | Kind::DefinePlugin
                         | Kind::Freeze
                         | Kind::Keys
@@ -845,8 +866,11 @@ impl Heap {
             if let Kind::Class(ctor, methods, _) = node.kind {
                 todo.extend([ctor, methods])
             }
-            if let Kind::Getter(getter) = node.kind {
+            if let Kind::Getter(getter) | Kind::Native(_, Some(getter)) = node.kind {
                 todo.push(getter);
+            }
+            if let Kind::Map(map) = &node.kind {
+                used += map.trace(&mut todo);
             }
             if let Kind::Bound(bound) = &node.kind {
                 todo.push(bound.0);
@@ -1146,6 +1170,18 @@ impl Sandbox {
                 .fields
                 .find(name)
                 .ok_or(Error::InvalidBytecode)?;
+        }
+        let Value::Ref(proto) = vm.heap.prototype(ARRAY)? else {
+            return Err(Error::InvalidBytecode);
+        };
+        for (name, native) in arrays::METHODS {
+            let fallback = match vm.heap.node(proto)?.fields.get(*name) {
+                Some(Value::Ref(id)) => Some(*id),
+                _ => None,
+            };
+            let id = vm.heap.alloc(Kind::Native(*native, fallback))?;
+            let fields = &mut vm.heap.node_mut(proto)?.fields;
+            fields.insert((*name).into(), Value::Ref(id), false);
         }
         Ok(vm.heap)
     }
@@ -2020,18 +2056,10 @@ impl Sandbox {
                             Op::Iterate => {
                                 let source = pop(&mut stack)?;
                                 if let Value::Ref(id) = source
-                                    && matches!(self.heap.node(id)?.kind, Kind::Object)
-                                    && let Value::Ref(registry) =
-                                        self.heap.get(&Value::Ref(0), "collectionIterators")?
-                                    && let Kind::WeakMap(entries) = &self.heap.node(registry)?.kind
-                                    && let Some(Value::Ref(method)) = entries.get(&id)
+                                    && matches!(self.heap.node(id)?.kind, Kind::Map(_))
                                 {
-                                    let next = self.frame(*method, source, &[], &mut stack)?;
-                                    frame.pc = pc;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue 'frame;
-                                }
-                                if matches!(source, Value::String(_)) {
+                                    maps::iterate(&mut self.heap, &source, fuel)?
+                                } else if matches!(source, Value::String(_)) {
                                     let array = self.heap.import(&serde_json::json!([]), 0)?;
                                     self.heap.spread_array(&array, &source, fuel)?;
                                     array
@@ -2521,6 +2549,17 @@ impl Sandbox {
                                     }
                                     Kind::Builtin(method) => {
                                         self.heap.builtin(method, &receiver, &args, fuel)?
+                                    }
+                                    Kind::Native(_, Some(fallback)) if !matches!(&receiver, Value::Ref(id) if matches!(self.heap.node(*id)?.kind, Kind::Array(_))) =>
+                                    {
+                                        let next =
+                                            self.frame(*fallback, receiver, &args, &mut stack)?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    Kind::Native(native, _) => {
+                                        native(&mut self.heap, &receiver, &args, fuel)?
                                     }
                                     Kind::Host(callback) => {
                                         let mut remaining = self.heap.remaining;

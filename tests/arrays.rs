@@ -1,0 +1,161 @@
+use stardust::{Error, Limits, Plugin, Program, Sandbox, Value};
+
+fn check(cases: &[(&str, &str)]) {
+    for (code, expected) in cases {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        assert_eq!(
+            vm.eval(code).unwrap(),
+            Value::String((*expected).into()),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn array_methods_handle_holes_ranges_and_order() {
+    check(&[
+        (
+            r#"const a=[1,2,3]; a.push(4,5)+':'+a.pop()+':'+a.length+':'+[].pop()+':'+a.push()"#,
+            "5:5:4:undefined:4",
+        ),
+        (
+            r#"const a=[]; a[3000]=7; a.push(8); a.length+':'+a.pop()+':'+a.pop()+':'+a.length+':'+(2999 in a)"#,
+            "3002:8:7:3000:false",
+        ),
+        (
+            r#"const a=[]; a[3000]=7; const b=a.slice(2999); b.length+':'+(0 in b)+':'+b[1]+':'+a.slice(-1)[0]+':'+a.length"#,
+            "2:false:7:7:3001",
+        ),
+        (
+            r#"const a=[1,,3]; const b=a.slice(); (1 in b)+':'+b.length+':'+b.join('-')+':'+b.includes(undefined)"#,
+            "false:3:1--3:true",
+        ),
+        (
+            r#"const a=[0,1,2,3,4,5]; const r=a.splice(1,2,'x','y','z'); r.join()+':'+a.join()+':'+a.splice().length+':'+a.splice(-1).join()+':'+a.splice(1,undefined).length+':'+a.splice(NaN,1).join()+':'+a.join()"#,
+            "1,2:0,x,y,z,3,4,5:0:5:0:0:x,y,z,3,4",
+        ),
+        (
+            r#"const a=[1,2]; [a.slice(1.9).join(),a.slice(-1,-2).length,a.slice('1').join(),a.slice(0,Infinity).join(),a.slice(-Infinity).join()].join('|')"#,
+            "2|0|2|1,2|1,2",
+        ),
+        (
+            r#"[NaN].includes(NaN)+':'+[1,2,3].includes(1,-2)+':'+[1,2,3].includes(3,-1)+':'+[1].includes('1')+':'+[0].includes(-0)"#,
+            "true:false:true:false:true",
+        ),
+        (
+            r#"[1,null,undefined,'a',true,[2,[3]]].join('/')+':'+[1,2].join('')+':'+[1,2].join(undefined)+':'+[1,2].join(null)"#,
+            "1///a/true/2,3:12:1,2:1null2",
+        ),
+        (
+            r#"[1].concat(2,[3,[4]],'x').length+':'+[].concat([1,,2]).length+':'+(1 in [].concat([1,,2]))"#,
+            "5:3:false",
+        ),
+        (
+            r#"[10,9,1,undefined,'b','a',100].sort().join()+':'+['é','z','a'].sort().join('')+':'+['\u{10000}','\u{e000}'].sort()[0].length"#,
+            "1,10,100,9,a,b,:azé:2",
+        ),
+        (
+            r#"const a=[]; for(let i=0;i<300;i++) a.push({k:i%7,i}); a.sort((x,y)=>y.k-x.k); let ok=true; for(let i=1;i<300;i++) if(a[i-1].k<a[i].k||(a[i-1].k===a[i].k&&a[i-1].i>a[i].i)) ok=false; ok+':'+a.length"#,
+            "true:300",
+        ),
+        (
+            r#"[3,undefined,1].sort((a,b)=>a-b).join()+':'+[2,1].sort(()=>NaN).join()+':'+[1,2,3].sort((a,b)=>b>a).join()"#,
+            "1,3,:2,1:1,2,3",
+        ),
+        (
+            r#"const insertItem=1, sortable=2, nextEntry=3; [2,1].sort((a,b)=>a-b).join()"#,
+            "1,2",
+        ),
+    ]);
+}
+
+#[test]
+fn maps_and_sets_follow_insertion_order() {
+    check(&[
+        (
+            r#"const m=new Map([[NaN,1],[-0,2]]); m.get(NaN)+':'+m.get(0)+':'+m.has(null)+':'+m.size+':'+m.delete(NaN)+':'+m.delete(NaN)+':'+m.size"#,
+            "1:2:false:2:true:false:1",
+        ),
+        (
+            r#"const m=new Map([['a',1],['b',2],['c',3]]); let s=''; m.forEach((v,k)=>{s+=k+v; if(k==='a'){m.delete('b');m.set('d',4)}}); s"#,
+            "a1c3d4",
+        ),
+        (
+            r#"const m=new Map([['a',1]]); m.set('a',2).set('b',3); let s=''; for(const [k,v] of m) s+=k+v; m.clear(); s+':'+m.size+':'+m.get('a')"#,
+            "a2b3:0:undefined",
+        ),
+        (
+            r#"const s=new Set('hello'); let t=''; for(const x of s) t+=x; t+':'+s.size+':'+[...s].length+':'+new Set(s).size+':'+new Set([1,1,'1']).size+':'+Array.from(s).join('')"#,
+            "helo:4:4:4:2:helo",
+        ),
+        (
+            r#"const s=new Set([1,2]); let t=''; s.forEach((a,b,c)=>{t+=a+b; t+=c===s}); t"#,
+            "2true4true",
+        ),
+        (
+            r#"const m=new Map(new Map([[1,{a:5}]])); m.get(1).a+':'+new Map(null).size+':'+new Set(undefined).size+':'+typeof Map+':'+typeof m"#,
+            "5:0:0:function:object",
+        ),
+        (
+            r#"const k={}; const f=()=>1; const m=new Map([[k,1],[f,2]]); m.get(k)+m.get(f)+':'+m.get({})"#,
+            "3:undefined",
+        ),
+    ]);
+}
+
+#[test]
+fn frozen_arrays_reject_native_changes() {
+    for call in ["push(1)", "pop()", "splice(0,1)", "sort()"] {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        assert!(matches!(
+            vm.eval(&format!("Object.freeze([2,1]).{call}")),
+            Err(Error::Script(_))
+        ));
+    }
+}
+
+#[test]
+fn native_collections_stay_within_the_limits() {
+    let limits = Limits {
+        heap_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    for code in [
+        "const m=new Map();for(let i=0;;i++)m.set(i,i)",
+        "const s=new Set();for(let i=0;;i++)s.add('k'+i)",
+        "let a=[1];for(;;)a=a.concat(a)",
+        "const a=[];a.length=4000000;a.slice()",
+        "const a=['x'.repeat(1000)];for(;;){a.push(a[0]);a.join()}",
+    ] {
+        let error = Sandbox::new(limits).unwrap().eval(code).unwrap_err();
+        assert!(
+            matches!(error, Error::HeapLimit | Error::InstructionLimit),
+            "{code}: {error:?}"
+        );
+    }
+    let mut vm = Sandbox::new(limits).unwrap();
+    vm.eval("const m=new Map();for(let i=0;i<5000;i++){m.set(i,i);m.delete(i)}m.size")
+        .unwrap();
+}
+
+#[test]
+fn map_contents_survive_collection() {
+    let program = Program::compile(
+        r#"
+        const map = new Map();
+        const key = {};
+        definePlugin({
+            fill() { map.set(key, { list: [1, 2] }); map.set("k", { n: 3 }); },
+            read() { return map.get(key).list[1] + map.get("k").n; },
+            drop() { map.clear(); return map.size; }
+        });
+    "#,
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &program).unwrap();
+    plugin.call("fill", &[]).unwrap();
+    for _ in 0..3 {
+        assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(5.0));
+    }
+    assert_eq!(plugin.call("drop", &[]).unwrap(), Value::Number(0.0));
+}

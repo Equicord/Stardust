@@ -1,7 +1,7 @@
 use super::{Error, Heap, ITEM_BYTES, Kind, Value};
 use std::ops::Range;
 
-fn spend(fuel: &mut Range<u64>, count: usize) -> Result<(), Error> {
+pub(super) fn spend(fuel: &mut Range<u64>, count: usize) -> Result<(), Error> {
     if count as u64 > fuel.end - fuel.start {
         return Err(Error::InstructionLimit);
     }
