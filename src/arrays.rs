@@ -4,6 +4,8 @@ use super::{
 use crate::Str;
 use std::ops::Range;
 
+const NESTED: usize = 1024;
+
 pub(super) const METHODS: &[(&str, Native)] = &[
     ("push", push),
     ("pop", pop),
@@ -12,6 +14,12 @@ pub(super) const METHODS: &[(&str, Native)] = &[
     ("concat", concat),
     ("includes", includes),
     ("join", join),
+    ("indexOf", index_of),
+    ("lastIndexOf", last_index_of),
+    ("shift", shift),
+    ("unshift", unshift),
+    ("reverse", reverse),
+    ("flat", flat),
 ];
 pub(super) const HELPERS: &[(&str, Native)] = &[
     ("sortable", sortable),
@@ -194,6 +202,145 @@ fn includes(
         }
     }
     Ok(Value::Bool(false))
+}
+
+fn search(
+    heap: &Heap,
+    id: usize,
+    wanted: Option<&Value>,
+    indices: impl Iterator<Item = usize>,
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let wanted = wanted.unwrap_or(&Value::Undefined);
+    let items = &heap.array(id)?.items;
+    for i in indices {
+        let value = items[i].as_ref();
+        spend(fuel, 1 + value.map_or(0, payload).min(payload(wanted)) / 64)?;
+        if value == Some(wanted) {
+            return Ok(Value::Number(i as f64));
+        }
+    }
+    Ok(Value::Number(-1.0))
+}
+
+fn index_of(
+    heap: &mut Heap,
+    this: &Value,
+    args: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let id = dense(heap, this, fuel)?;
+    let len = heap.array(id)?.items.len();
+    let first = position(args.get(1), len)?;
+    search(heap, id, args.first(), first..len, fuel)
+}
+
+fn last_index_of(
+    heap: &mut Heap,
+    this: &Value,
+    args: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let id = dense(heap, this, fuel)?;
+    let len = heap.array(id)?.items.len();
+    let end = match args.get(1) {
+        None => len,
+        Some(from) => match from.number()?.trunc() {
+            from if from < 0.0 => (len as f64 + from + 1.0).max(0.0) as usize,
+            from => (from as usize).saturating_add(1).min(len),
+        },
+    };
+    search(heap, id, args.first(), (0..end).rev(), fuel)
+}
+
+fn shift(
+    heap: &mut Heap,
+    this: &Value,
+    _: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let id = dense(heap, this, fuel)?;
+    if heap.node(id)?.frozen {
+        return Err(Error::Script("cannot assign to length".into()));
+    }
+    let len = heap.array(id)?.len;
+    if len == 0 {
+        return Ok(Value::Undefined);
+    }
+    spend(fuel, len / 16)?;
+    let array = heap.array_mut(id)?;
+    array.len -= 1;
+    Ok(array.items.remove(0).unwrap_or(Value::Undefined))
+}
+
+fn unshift(
+    heap: &mut Heap,
+    this: &Value,
+    args: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let id = dense(heap, this, fuel)?;
+    if heap.node(id)?.frozen {
+        return Err(Error::Script("cannot assign to length".into()));
+    }
+    spend(fuel, args.len() + heap.array(id)?.len / 16)?;
+    heap.charge(args.len() * ITEM_BYTES + args.iter().map(payload).sum::<usize>())?;
+    let array = heap.array_mut(id)?;
+    array.items.splice(..0, args.iter().cloned().map(Some));
+    array.len = array.items.len();
+    Ok(Value::Number(array.len as f64))
+}
+
+fn reverse(
+    heap: &mut Heap,
+    this: &Value,
+    _: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let id = dense(heap, this, fuel)?;
+    if heap.node(id)?.frozen {
+        return Err(Error::Script("cannot assign to 0".into()));
+    }
+    spend(fuel, heap.array(id)?.len / 16)?;
+    heap.array_mut(id)?.items.reverse();
+    Ok(this.clone())
+}
+
+fn flat(
+    heap: &mut Heap,
+    this: &Value,
+    args: &[Value],
+    fuel: &mut Range<u64>,
+) -> Result<Value, Error> {
+    let depth = match args.first() {
+        None | Some(Value::Undefined) => 1.0,
+        Some(depth) => depth.number()?.trunc(),
+    };
+    let mut open = vec![(dense(heap, this, fuel)?, 0)];
+    let mut out = Vec::new();
+    while let Some((id, next)) = open.last_mut() {
+        let Some(item) = heap.array(*id)?.items.get(*next) else {
+            open.pop();
+            continue;
+        };
+        *next += 1;
+        spend(fuel, 1)?;
+        let Some(value) = item.clone() else {
+            continue;
+        };
+        if open.len() as f64 <= depth && receiver(heap, &value).is_ok() {
+            if open.len() == NESTED {
+                return Err(Error::StackLimit);
+            }
+            open.push((dense(heap, &value, fuel)?, 0));
+            continue;
+        }
+        if out.len() >= heap.remaining / ITEM_BYTES {
+            return Err(Error::HeapLimit);
+        }
+        out.push(Some(value));
+    }
+    heap.new_array(out)
 }
 
 fn join(

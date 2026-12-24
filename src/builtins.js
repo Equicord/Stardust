@@ -196,6 +196,19 @@ Array.prototype = Object.freeze({
             if (fn(value,i,this)) return value;
         }
     },
+        findLast(fn) {
+        for (let i=this.length-1; i>=0; i--) {
+            const value = this[i];
+            if (fn(value,i,this)) return value;
+        }
+    },
+    flatMap(fn) {
+        return this.map(fn).flat();
+    },
+    at(index) {
+        index = Math.trunc(index) || 0;
+        return this[index < 0 ? this.length + index : index];
+    },
     some(fn) {
         const end = this.length;
         for (let i=0; i<end; i++) if (fn(this[i],i,this)) return true;

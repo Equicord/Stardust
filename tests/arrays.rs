@@ -107,7 +107,15 @@ fn maps_and_sets_follow_insertion_order() {
 
 #[test]
 fn frozen_arrays_reject_native_changes() {
-    for call in ["push(1)", "pop()", "splice(0,1)", "sort()"] {
+    for call in [
+        "push(1)",
+        "pop()",
+        "splice(0,1)",
+        "sort()",
+        "shift()",
+        "unshift(1)",
+        "reverse()",
+    ] {
         let mut vm = Sandbox::new(Limits::default()).unwrap();
         assert!(matches!(
             vm.eval(&format!("Object.freeze([2,1]).{call}")),
@@ -185,5 +193,84 @@ fn state_survives_many_messages_and_garbage_is_reclaimed() {
         assert_eq!(answer["count"], json!(count));
         assert_eq!(answer["size"], json!(count.min(7)));
         assert_eq!(answer["first"], json!(199));
+    }
+}
+
+#[test]
+fn array_searches_match_browsers() {
+    check(&[
+        (
+            r#"const a=[1,2,1,NaN,'1']; [a.indexOf(1),a.indexOf(1,1),a.indexOf(1,-3),a.indexOf(1,-99),a.indexOf(1,9),a.indexOf('1'),a.indexOf(NaN),a.indexOf(7),[].indexOf()].join()"#,
+            "0,2,2,0,-1,4,-1,-1,-1",
+        ),
+        (
+            r#"const a=[1,2,1,2]; [a.lastIndexOf(1),a.lastIndexOf(2,2),a.lastIndexOf(2,-2),a.lastIndexOf(1,-9),a.lastIndexOf(1,Infinity),a.lastIndexOf(1,undefined),a.lastIndexOf(2,undefined),a.lastIndexOf(1,-4),[].lastIndexOf(1)].join()"#,
+            "2,1,1,-1,2,0,-1,0,-1",
+        ),
+        (
+            r#"const a=[,undefined,,]; const b=[]; b[3000]=5; const o={}; [a.indexOf(undefined),a.lastIndexOf(undefined),[,].indexOf(),b.indexOf(5),b.lastIndexOf(5),b.indexOf(undefined),[{},o].indexOf(o)].join()"#,
+            "1,1,-1,3000,3000,-1,1",
+        ),
+        (
+            r#"const a=[1,2,3]; [a.at(0),a.at(-1),a.at(1.9),a.at('1'),a.at(),a.at(NaN)].join()+':'+a.at(3)+':'+a.at(-4)"#,
+            "1,3,2,2,1,1:undefined:undefined",
+        ),
+        (
+            r#"const seen=[]; const v=[1,2,3,4].findLast((v,i,all)=>{seen.push(i+all.length);return v<3}); v+':'+seen.join()+':'+[1].findLast(v=>v>1)"#,
+            "2:7,6,5:undefined",
+        ),
+    ]);
+}
+
+#[test]
+fn array_reordering_and_flattening_match_browsers() {
+    check(&[
+        (
+            r#"const a=[1,2,3]; [a.shift(),a.length,a.join(''),a.unshift(8,9),a.join(''),a.unshift(),[].shift()===undefined,[].unshift(1)].join()"#,
+            "1,2,23,4,8923,4,true,1",
+        ),
+        (
+            r#"const a=[,1]; const first=a.shift(); const b=[]; b[3000]=5; b.shift(); b.unshift('x'); first+':'+a.length+':'+b.length+':'+b[0]+':'+b[3000]+':'+(1 in b)"#,
+            "undefined:1:3001:x:5:false",
+        ),
+        (
+            r#"const a=[1,2,,4]; const b=a.reverse(); (a===b)+':'+b.join('-')+':'+(1 in b)+':'+(2 in b)+':'+[].reverse().length"#,
+            "true:4--2-1:false:true:0",
+        ),
+        (
+            r#"const a=[1,[2,[3,[4]]],,[[]]]; [a.flat().length,a.flat(0).length,a.flat(2).length,a.flat(Infinity).join(''),a.flat(NaN).length,a.flat(-1).length,a.flat(undefined).length,a.length].join()"#,
+            "4,3,4,1234,3,3,4,4",
+        ),
+        (
+            r#"[1,2].flatMap((v,i)=>[v,[i]]).length+':'+[1,2,3].flatMap(v=>v===2?[]:v).join()+':'+['a b','c'].flatMap(s=>s.split(' ')).join()"#,
+            "4:1,3:a,b,c",
+        ),
+        (
+            r#"const a=[]; a.push(a); let caught=false; try{a.flat(3).length}catch(e){caught=true} caught+':'+a.flat(3).length"#,
+            "false:1",
+        ),
+    ]);
+}
+
+#[test]
+fn array_methods_stay_within_limits() {
+    let small = Limits {
+        heap_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let run = |code: &str, limits| Sandbox::new(limits).unwrap().eval(code).unwrap_err();
+    let error = run("const a=[];a.push(a);a.flat(Infinity)", Limits::default());
+    assert!(matches!(error, Error::StackLimit), "{error:?}");
+    let error = run(
+        "let a=[];for(let i=0;i<40;i++)a=[a,a];a.flat(Infinity)",
+        Limits::default(),
+    );
+    assert!(matches!(error, Error::InstructionLimit), "{error:?}");
+    for code in [
+        "let a=[1,1];for(let i=0;i<17;i++)a=[a,a];a.flat(Infinity)",
+        "const a=[1];for(;;)a.unshift(...a)",
+    ] {
+        let error = run(code, small);
+        assert!(matches!(error, Error::HeapLimit), "{code}: {error:?}");
     }
 }
