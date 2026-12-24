@@ -49,3 +49,32 @@ fn timeout_closes_worker_and_drop_waits_for_the_running_host_call() {
     cleanup.join().unwrap();
     assert!(started.try_recv().is_err());
 }
+
+#[test]
+fn timers_leave_the_core_idle_most_of_the_time() {
+    let mut worker = Worker::start(
+        Path::new(env!("CARGO_BIN_EXE_stardust-worker")),
+        r#"
+        let runs = 0;
+        definePlugin({
+            start() {
+                const spin = () => {
+                    const start = Date.now();
+                    while (Date.now() - start < 20);
+                    runs++;
+                    setTimeout(spin, 0);
+                };
+                setTimeout(spin, 0);
+            },
+            runs() {return runs}
+        })
+        "#,
+        &json!({}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let runs = worker.call("runs", &[], Duration::from_secs(5)).unwrap();
+    let runs = runs.as_f64().unwrap();
+    assert!((2.0..20.0).contains(&runs), "{runs}");
+}

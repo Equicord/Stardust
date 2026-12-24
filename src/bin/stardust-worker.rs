@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use stardust::{Error, Limits, Plugin, Program, Sandbox, worker::MAX_FRAME};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -13,6 +13,8 @@ mod limits;
 #[cfg(target_os = "linux")]
 #[path = "limits/linux.rs"]
 mod limits;
+
+const TIMER_REST: u32 = 4;
 
 fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Result<()> {
     let Some(old) = previous else { return Ok(()) };
@@ -69,17 +71,24 @@ fn main() -> io::Result<()> {
     limits::install()?;
     let requests = Rc::new(Requests::default());
     let pending = Rc::new(Cell::new(None));
+    let waited = Rc::new(Cell::new(Duration::ZERO));
+    let mut rested = Instant::now();
     let mut plugin: Option<Plugin> = None;
     let mut subscriptions = None;
     let mut previous = None;
     let mut output = io::BufWriter::new(io::stdout());
     loop {
         if let Some(p) = plugin.as_mut()
-            && p.next_timer().is_some_and(|due| due <= Instant::now())
+            && p.next_timer()
+                .is_some_and(|due| due.max(rested) <= Instant::now())
         {
-            p.poll_timers(Instant::now(), Limits::default().timeout)
+            let start = Instant::now();
+            waited.set(Duration::ZERO);
+            p.poll_timers(start, Limits::default().timeout)
                 .map_err(io::Error::other)?;
             publish_settings(p, &mut previous)?;
+            let busy = start.elapsed().saturating_sub(waited.get());
+            rested = Instant::now() + busy * TIMER_REST;
         }
         let line = if let Some(line) = pending.take() {
             line
@@ -102,7 +111,7 @@ fn main() -> io::Result<()> {
                     })?;
                 input.insert(rx)
             };
-            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            match rx.recv_timeout(due.max(rested).saturating_duration_since(Instant::now())) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -160,6 +169,7 @@ fn main() -> io::Result<()> {
                         let prefix = format!(r#"{{"call":{grant},"args":"#);
                         let requests = requests.clone();
                         let pending = pending.clone();
+                        let waited = waited.clone();
                         sandbox.register_json(method, move |args| {
                             {
                                 let mut out = io::BufWriter::new(io::stdout().lock());
@@ -171,7 +181,9 @@ fn main() -> io::Result<()> {
                                     .map_err(|_| Error::Closed)?;
                             }
                             loop {
+                                let start = Instant::now();
                                 let line = requests.recv().ok_or(Error::Closed)?;
+                                waited.set(waited.get() + start.elapsed());
                                 let mut reply: Vec<Value> =
                                     serde_json::from_slice(&line).map_err(|_| Error::Closed)?;
                                 match reply.as_mut_slice() {
