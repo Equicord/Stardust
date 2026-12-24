@@ -119,6 +119,7 @@ struct Heap {
     prototypes: [usize; BUILTINS.len()],
     timers: timers::Timers,
     regexes: std::collections::VecDeque<regexp::Cached>,
+    keys: Vec<Str>,
 }
 
 #[derive(Clone)]
@@ -688,6 +689,21 @@ impl Heap {
         })
     }
 
+    fn key(&mut self, text: &str) -> Str {
+        let &[first, .., last] = text.as_bytes() else {
+            return text.into();
+        };
+        if text.len() > 32 {
+            return text.into();
+        }
+        let index = text.len() * 37 + usize::from(first) * 5 + usize::from(last);
+        let cached = &mut self.keys[index % 256];
+        if *cached != *text {
+            *cached = text.into();
+        }
+        cached.clone()
+    }
+
     fn import(&mut self, value: &Json, depth: usize) -> Result<Value, Error> {
         if depth > 64 {
             return Err(Error::StackLimit);
@@ -717,7 +733,7 @@ impl Heap {
                 for (key, item) in items {
                     let v = self.import(item, depth + 1)?;
                     self.charge(key.len() + payload(&v))?;
-                    fields.push(key.as_str().into(), v, true);
+                    fields.push(self.key(key), v, true);
                 }
                 self.node_mut(id)?.fields = fields;
                 Value::Ref(id)
@@ -1132,6 +1148,7 @@ impl Sandbox {
         let mut heap = Heap {
             remaining: Limits::default().heap_bytes,
             collect_below: usize::MAX,
+            keys: vec!["".into(); 256],
             ..Heap::default()
         };
         let global = heap.alloc(Kind::Global)?;

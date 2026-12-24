@@ -1,4 +1,4 @@
-use super::{Array, Error, FIELD_BYTES, Fields, Heap, ITEM_BYTES, Json, Kind, Value, payload};
+use super::{Array, Error, FIELD_BYTES, Fields, Heap, ITEM_BYTES, Json, Kind, Str, Value, payload};
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 
 impl crate::Plugin {
@@ -76,6 +76,28 @@ impl Input<'_> {
     }
 }
 
+struct Key<'a>(&'a mut Heap);
+
+impl<'de> DeserializeSeed<'de> for Key<'_> {
+    type Value = Str;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Str, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key<'_> {
+    type Value = Str;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("object key")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Str, E> {
+        Ok(self.0.key(text))
+    }
+}
+
 impl<'de> DeserializeSeed<'de> for Input<'_> {
     type Value = Value;
 
@@ -137,12 +159,12 @@ impl<'de> Visitor<'de> for Input<'_> {
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let id = self.heap.alloc(Kind::Object).map_err(|e| self.fail(e))?;
         let mut fields = Fields::default();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = map.next_key_seed(Key(self.heap))? {
             let value = map.next_value_seed(self.child())?;
             self.heap
                 .charge(FIELD_BYTES + key.len() + payload(&value))
                 .map_err(|e| self.fail(e))?;
-            fields.insert(key.into(), value, true);
+            fields.insert(key, value, true);
         }
         fields.sort();
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;

@@ -1,5 +1,6 @@
 use serde_json::json;
 use stardust::{Error, Limits, Plugin, Program, Sandbox};
+use std::time::Duration;
 
 fn plugin(source: &str, limits: Limits) -> Plugin {
     Plugin::load(
@@ -56,5 +57,29 @@ fn raw_events_reject_trailing_tokens_even_without_a_handler() {
             p.dispatch_raw(name, b"true,false", false),
             Err(Error::Closed)
         ));
+    }
+}
+
+#[test]
+fn repeated_and_colliding_keys_survive_import() {
+    let mut plugin = plugin(
+        "definePlugin({gatewayBefore:{E(data){data.sum=0;for(const key of Object.keys(data.map))data.sum+=data.map[key];return data}}})",
+        Limits::default(),
+    );
+    let map: serde_json::Map<String, serde_json::Value> =
+        (0..2000).map(|i| (format!("k{i:04}x"), i.into())).collect();
+    let data = serde_json::json!({ "map": map, "": 1, "é": 2, "again": { "": 3, "é": 4 } });
+    let mut expected = data.clone();
+    expected["sum"] = 1_999_000.into();
+    let raw = serde_json::to_vec(&data).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            plugin.dispatch_raw("E", &raw, true).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            plugin.before("E", &data, Duration::from_secs(2)).unwrap(),
+            Some(expected.clone())
+        );
     }
 }
