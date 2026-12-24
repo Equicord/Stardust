@@ -1,4 +1,6 @@
+use serde_json::json;
 use stardust::{Error, Limits, Plugin, Program, Sandbox, Value};
+use std::time::Duration;
 
 fn check(cases: &[(&str, &str)]) {
     for (code, expected) in cases {
@@ -158,4 +160,30 @@ fn map_contents_survive_collection() {
         assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(5.0));
     }
     assert_eq!(plugin.call("drop", &[]).unwrap(), Value::Number(0.0));
+}
+
+#[test]
+fn state_survives_many_messages_and_garbage_is_reclaimed() {
+    let program = Program::compile(
+        "let count=0,last;const seen=new Map();definePlugin({gatewayBefore:{E(d){
+            count++;const junk=[];for(let i=0;i<200;i++)junk.push({i});
+            const old=last;last={count,junk,before:old&&old.count};seen.set(count%7,last);
+            return {count,before:last.before,size:seen.size,first:seen.get(count%7).junk[199].i};
+        }}})",
+    )
+    .unwrap();
+    let limits = Limits {
+        heap_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let mut plugin = Plugin::load(Sandbox::new(limits).unwrap(), &program).unwrap();
+    for count in 1..500 {
+        let answer = plugin
+            .before("E", &json!({}), Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer["count"], json!(count));
+        assert_eq!(answer["size"], json!(count.min(7)));
+        assert_eq!(answer["first"], json!(199));
+    }
 }

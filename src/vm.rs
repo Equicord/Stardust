@@ -113,6 +113,7 @@ struct Heap {
     tenured: Vec<bool>,
     young: Vec<usize>,
     tenured_bytes: usize,
+    collect_below: usize,
     remaining: usize,
     bind: usize,
     builtins: [usize; BUILTINS.len()],
@@ -807,6 +808,9 @@ impl Heap {
             self.regexes.truncate(self.remaining / regexp::RESERVE);
             return Ok(());
         }
+        if self.remaining > self.collect_below {
+            return Ok(());
+        }
         self.young.clear();
         let mut seen = std::mem::take(&mut self.tenured);
         seen.clear();
@@ -958,6 +962,7 @@ impl Heap {
             self.tenured_bytes = used;
         }
         self.remaining = limit.checked_sub(used).ok_or(Error::HeapLimit)?;
+        self.collect_below = self.remaining.saturating_sub(limit / 256).max(limit / 2);
         self.regexes.truncate(self.remaining / regexp::RESERVE);
         Ok(())
     }
@@ -1100,6 +1105,7 @@ impl Sandbox {
             .heap_bytes
             .checked_add(baseline)
             .ok_or(Error::InvalidLimits)?;
+        vm.heap.collect_below = usize::MAX;
         vm.heap
             .collect(None, &Value::Undefined, vm.limits.heap_bytes)?;
         Ok(vm)
@@ -1108,6 +1114,7 @@ impl Sandbox {
     fn initialize() -> Result<Heap, Error> {
         let mut heap = Heap {
             remaining: Limits::default().heap_bytes,
+            collect_below: usize::MAX,
             ..Heap::default()
         };
         let global = heap.alloc(Kind::Global)?;
@@ -1433,6 +1440,7 @@ impl Sandbox {
             .filter(|(prefix, _)| event.starts_with(prefix))
             .max_by_key(|(prefix, _)| prefix.len())
             .map_or_else(|| Some("*".to_owned()), |(_, target)| target.clone());
+        let end = start.checked_add(timeout).ok_or(Error::InvalidLimits)?;
         let mut answer = None;
         for key in std::iter::once(event).chain(wildcard.as_deref().filter(|key| *key != event)) {
             for shared in [false, true] {
@@ -1457,13 +1465,22 @@ impl Sandbox {
                     &[input, Value::String(event.into())],
                     &mut stack,
                 )?;
-                self.closed = false;
-                let result = self.run(frame, stack, timeout.saturating_sub(start.elapsed()))?;
-                self.closed = true;
+                let result =
+                    self.run_jobs(frame, stack, end, &mut (0..self.limits.instructions), false)?;
                 if group == "gatewayBefore" && !matches!(result, Value::Undefined) {
                     let mut budget = self.heap.remaining;
-                    answer = Some(self.heap.export(&result, 0, &mut budget)?);
+                    let mut data = self.heap.export(&result, 0, &mut budget);
+                    if matches!(data, Err(Error::HeapLimit)) {
+                        self.heap.collect_below = usize::MAX;
+                        self.heap
+                            .collect(self.plugin, &result, self.limits.heap_bytes)?;
+                        budget = self.heap.remaining;
+                        data = self.heap.export(&result, 0, &mut budget);
+                    }
+                    answer = Some(data?);
                 }
+                self.heap
+                    .collect(self.plugin, &Value::Undefined, self.limits.heap_bytes)?;
                 if start.elapsed() >= timeout {
                     return Err(Error::Timeout);
                 }
@@ -1594,6 +1611,24 @@ impl Sandbox {
             .checked_add(timeout)
             .ok_or(Error::InvalidLimits)?;
         self.closed = true;
+        let value = self.run_jobs(frame, stack, end, fuel, await_timers)?;
+        self.heap
+            .collect(self.plugin, &value, self.limits.heap_bytes)?;
+        if Instant::now() >= end {
+            return Err(Error::Timeout);
+        }
+        self.closed = false;
+        Ok(value)
+    }
+
+    fn run_jobs(
+        &mut self,
+        frame: Frame,
+        stack: Vec<Value>,
+        end: Instant,
+        fuel: &mut std::ops::Range<u64>,
+        await_timers: bool,
+    ) -> Result<Value, Error> {
         let mut queue = Queue::default();
         let first = Job {
             frame,
@@ -1660,12 +1695,6 @@ impl Sandbox {
         if !queue.rejected.is_empty() {
             return Err(Error::Script("unhandled promise rejection".into()));
         }
-        self.heap
-            .collect(self.plugin, &value, self.limits.heap_bytes)?;
-        if Instant::now() >= end {
-            return Err(Error::Timeout);
-        }
-        self.closed = false;
         Ok(value)
     }
 
