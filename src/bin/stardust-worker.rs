@@ -13,13 +13,12 @@ mod limits;
 #[cfg(target_os = "linux")]
 #[path = "limits/linux.rs"]
 mod limits;
+#[cfg(target_os = "macos")]
+#[path = "limits/macos.rs"]
+mod limits;
 
 const TIMER_REST: u32 = 4;
-const COMPILE_STACK: usize = if cfg!(target_os = "linux") {
-    16 << 20
-} else {
-    usize::MAX
-};
+const COMPILE_STACK: usize = if cfg!(windows) { usize::MAX } else { 16 << 20 };
 
 fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Result<()> {
     let Some(old) = previous else { return Ok(()) };
@@ -72,7 +71,7 @@ impl Requests {
 }
 
 fn main() -> io::Result<()> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     limits::install()?;
     let requests = Rc::new(Requests::default());
     let pending = Rc::new(Cell::new(None));
