@@ -117,6 +117,7 @@ struct Compiler {
     loops: Vec<Loop>,
     catches: usize,
     cleanups: Vec<Cleanup>,
+    unwinds: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -391,6 +392,10 @@ impl Compiler {
             return Ok(());
         };
         for (i, block) in self.loops.iter_mut().enumerate().skip(target).rev() {
+            self.unwinds += block.handlers + block.scopes;
+            if self.unwinds > 1 << 20 {
+                return Err(unsupported("program size"));
+            }
             self.code.extend((0..block.handlers).map(|_| Op::EndTry));
             self.code.extend((0..block.scopes).map(|_| Op::Leave));
             if i != target {

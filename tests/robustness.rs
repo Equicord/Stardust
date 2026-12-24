@@ -187,3 +187,17 @@ fn parentheses_keep_optional_chain_boundaries_and_receivers() {
         Value::String("true,1,3,3,3,true,9,4".into())
     );
 }
+
+#[test]
+fn scope_exits_cannot_expand_a_program_without_limit() {
+    let source = format!(
+        "while(1){{{}{}{}}}",
+        "{let a;".repeat(55),
+        "break;".repeat(100_000),
+        "}".repeat(55)
+    );
+    assert!(matches!(
+        Program::compile(&source),
+        Err(Error::Unsupported(_))
+    ));
+}
