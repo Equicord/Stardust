@@ -141,40 +141,47 @@ impl Value {
         })
     }
 
-    pub(crate) fn numeric(op: BinaryOperator, x: f64, y: f64) -> Result<Self, Error> {
+    pub(crate) fn arithmetic(op: BinaryOperator, x: f64, y: f64) -> Option<f64> {
         use BinaryOperator::*;
-        Ok(match op {
-            Addition => Self::Number(x + y),
-            Subtraction => Self::Number(x - y),
-            Multiplication => Self::Number(x * y),
-            Division => Self::Number(x / y),
+        Some(match op {
+            Addition => x + y,
+            Subtraction => x - y,
+            Multiplication => x * y,
+            Division => x / y,
             Remainder
                 if f64::from(x as u32).to_bits() == x.to_bits()
                     && f64::from(y as u32) == y
                     && y > 0.0 =>
             {
-                Self::Number((x as u32 % y as u32).into())
+                (x as u32 % y as u32).into()
             }
-            Remainder => Self::Number(x % y),
+            Remainder => x % y,
             BitwiseOR | BitwiseAnd | BitwiseXOR | ShiftLeft | ShiftRight
                 if x.abs() < 2147483648.0 && y.abs() < 2147483648.0 =>
             {
                 let (x, y) = (x as i32, y as i32);
-                Self::Number(f64::from(match op {
+                f64::from(match op {
                     BitwiseOR => x | y,
                     BitwiseAnd => x & y,
                     BitwiseXOR => x ^ y,
                     ShiftLeft => x.wrapping_shl(y as u32),
                     _ => x.wrapping_shr(y as u32),
-                }))
+                })
             }
-            LessThan => Self::Bool(x < y),
-            LessEqualThan => Self::Bool(x <= y),
-            GreaterThan => Self::Bool(x > y),
-            GreaterEqualThan => Self::Bool(x >= y),
-            StrictEquality => Self::Bool(x == y),
-            StrictInequality => Self::Bool(x != y),
-            _ => return Self::Number(x).binary(op, Self::Number(y)),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn compare(op: BinaryOperator, x: f64, y: f64) -> Option<bool> {
+        use BinaryOperator::*;
+        Some(match op {
+            LessThan => x < y,
+            LessEqualThan => x <= y,
+            GreaterThan => x > y,
+            GreaterEqualThan => x >= y,
+            Equality | StrictEquality => x == y,
+            Inequality | StrictInequality => x != y,
+            _ => return None,
         })
     }
 

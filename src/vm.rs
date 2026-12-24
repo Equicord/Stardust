@@ -1998,13 +1998,39 @@ impl Sandbox {
                                 let above = usize::from(matches!(right, Source::Stack));
                                 let used = above + usize::from(matches!(left, Source::Stack));
                                 fuel.start += 2 - used as u64;
-                                let result = if let (Some(x), Some(y)) =
-                                    (number(left, above), number(right, 0))
-                                {
+                                let numbers = number(left, above).zip(number(right, 0));
+                                if numbers.is_some() {
                                     for _ in 0..used {
                                         stack.pop();
                                     }
-                                    Value::numeric(*operator, x, y)?
+                                }
+                                if let Some((x, y)) = numbers
+                                    && let Op::Branch(.., when, to) = op
+                                    && let Some(result) = Value::compare(*operator, x, y)
+                                {
+                                    fuel.start += 1;
+                                    if result == *when {
+                                        pc = *to as usize;
+                                    }
+                                    continue;
+                                }
+                                if let Some((x, y)) = numbers
+                                    && let Op::Compute(.., slot) = op
+                                    && let Some(result) = Value::arithmetic(*operator, x, y)
+                                {
+                                    let Some(slot) = slot else {
+                                        stack.push(Value::Number(result));
+                                        continue;
+                                    };
+                                    fuel.start += 2;
+                                    match &mut stack[frame.base + usize::from(*slot)] {
+                                        Value::Number(old) => *old = result,
+                                        old => *old = Value::Number(result),
+                                    }
+                                    continue;
+                                }
+                                let result = if let Some((x, y)) = numbers {
+                                    Value::Number(x).binary(*operator, Value::Number(y))?
                                 } else {
                                     let mut take = |source: &Source| match source {
                                         Source::Integer(n) => Ok(Value::Number(f64::from(*n))),
