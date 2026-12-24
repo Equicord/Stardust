@@ -1,9 +1,10 @@
+use crate::text::Str;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 #[derive(Debug)]
 pub(crate) struct Bytecode {
     pub functions: Box<[Function]>,
-    pub strings: Box<[std::rc::Rc<str>]>,
+    pub strings: Box<[Str]>,
     pub objects: Box<[Box<[usize]>]>,
 }
 

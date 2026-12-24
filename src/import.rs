@@ -1,4 +1,4 @@
-use super::{Error, FIELD_BYTES, Heap, IndexMap, Json, Kind, Value, payload};
+use super::{Error, FIELD_BYTES, Heap, IndexMap, Json, Kind, Str, Value, payload};
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 
 impl crate::Plugin {
@@ -115,7 +115,7 @@ impl<'de> Visitor<'de> for Input<'_> {
     }
 
     fn visit_str<E>(self, s: &str) -> Result<Value, E> {
-        Ok(Value::String(s.to_owned()))
+        Ok(Value::String(s.into()))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
@@ -146,7 +146,7 @@ impl<'de> Visitor<'de> for Input<'_> {
                 .map_err(|e| self.fail(e))?;
             fields.insert(key.into(), (value, true));
         }
-        fields.sort_keys();
+        fields.sort_unstable_by(|a: &Str, _, b, _| a.as_str().cmp(b.as_str()));
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;
         Ok(Value::Ref(id))
     }

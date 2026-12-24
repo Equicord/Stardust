@@ -1,7 +1,8 @@
-use crate::{Error, Limits, Program, Value, bytecode::Op};
+use crate::{Error, Limits, Program, Str, Value, bytecode::Op};
 use indexmap::IndexMap;
+use oxc_syntax::operator::BinaryOperator;
 use serde_json::Value as Json;
-use std::borrow::Cow;
+
 use std::cell::Cell;
 use std::rc::Rc;
 #[path = "buffers.rs"]
@@ -99,7 +100,7 @@ struct Node {
     watched: Cell<u8>,
     frozen: bool,
     kind: Kind,
-    fields: IndexMap<Rc<str>, (Value, bool)>,
+    fields: IndexMap<Str, (Value, bool)>,
 }
 
 impl Node {
@@ -108,9 +109,17 @@ impl Node {
     }
 }
 
+fn unshared(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.is_unique(),
+        Value::Bytes(b) => Rc::strong_count(b) == 1,
+        _ => true,
+    }
+}
+
 fn payload(value: &Value) -> usize {
     match value {
-        Value::String(s) => s.len(),
+        Value::String(s) => s.capacity(),
         Value::Bytes(b) => b.len(),
         _ => 0,
     }
@@ -241,7 +250,7 @@ impl Heap {
     fn put_key(
         &mut self,
         id: usize,
-        name: impl AsRef<str> + Into<Rc<str>>,
+        name: impl AsRef<str> + Into<Str>,
         value: Value,
         mutable: bool,
     ) -> Result<(), Error> {
@@ -251,12 +260,13 @@ impl Heap {
         if node.frozen || existing.is_some_and(|(_, writable)| !writable) {
             return Err(Error::Script(format!("cannot assign to {key}")));
         }
-        let cost = if existing.is_some() {
-            0
-        } else {
-            FIELD_BYTES + key.len()
+        let (cost, refund) = match existing {
+            Some((old, _)) if unshared(old) => (0, payload(old)),
+            Some(_) => (0, 0),
+            None => (FIELD_BYTES + key.len(), 0),
         };
         self.charge(cost + payload(&value))?;
+        self.remaining += refund;
         let node = self.node_mut(id)?;
         if matches!(node.kind, Kind::Array)
             && let Ok(index) = key.parse::<u32>()
@@ -317,7 +327,7 @@ impl Heap {
         let array = self.alloc(Kind::Array)?;
         self.put(array, "length", Value::Number(keys.len() as f64), false)?;
         for (i, key) in keys.into_iter().enumerate() {
-            self.put(array, &i.to_string(), Value::String(key.to_string()), true)?;
+            self.put(array, &i.to_string(), Value::String(key), true)?;
         }
         Ok(Value::Ref(array))
     }
@@ -394,17 +404,21 @@ impl Heap {
                 .fields
                 .get(key)
                 .map_or(Value::Undefined, |(v, _)| v.clone())),
-            Value::String(s) if key == "length" => {
-                Ok(Value::Number(s.encode_utf16().count() as f64))
-            }
+            Value::String(s) if key == "length" => Ok(Value::Number(s.units() as f64)),
             Value::String(s) => {
                 if let Ok(index) = key.parse::<usize>()
                     && index.to_string() == key
                 {
-                    return match s.encode_utf16().nth(index) {
+                    let unit = if s.is_ascii() {
+                        s.as_bytes().get(index).map(|b| u16::from(*b))
+                    } else {
+                        s.encode_utf16().nth(index)
+                    };
+                    return match unit {
                         Some(unit) => Ok(Value::String(
                             String::from_utf16(&[unit])
-                                .map_err(|_| Error::Unsupported("unpaired surrogate".into()))?,
+                                .map_err(|_| Error::Unsupported("unpaired surrogate".into()))?
+                                .into(),
                         )),
                         None => Ok(Value::Undefined),
                     };
@@ -481,7 +495,7 @@ impl Heap {
                 n.as_f64()
                     .ok_or_else(|| Error::Script("invalid number".into()))?,
             ),
-            Json::String(s) => Value::String(s.clone()),
+            Json::String(s) => Value::String(s.as_str().into()),
             Json::Array(items) => {
                 let id = self.alloc(Kind::Array)?;
                 self.charge(items.len().saturating_mul(FIELD_BYTES))?;
@@ -490,7 +504,7 @@ impl Heap {
                     let v = self.import(item, depth + 1)?;
                     let key = i.to_string();
                     self.charge(key.len() + payload(&v))?;
-                    fields.insert(Rc::from(key), (v, true));
+                    fields.insert(Str::from(key), (v, true));
                 }
                 self.node_mut(id)?.fields = fields;
                 self.put(id, "length", Value::Number(items.len() as f64), false)?;
@@ -503,7 +517,7 @@ impl Heap {
                 for (key, item) in items {
                     let v = self.import(item, depth + 1)?;
                     self.charge(key.len() + payload(&v))?;
-                    fields.insert(Rc::from(key.as_str()), (v, true));
+                    fields.insert(Str::from(key.as_str()), (v, true));
                 }
                 self.node_mut(id)?.fields = fields;
                 Value::Ref(id)
@@ -534,7 +548,7 @@ impl Heap {
                 Json::from(*n as i64)
             }
             Value::Number(n) => Json::from(*n),
-            Value::String(s) => Json::String(s.clone()),
+            Value::String(s) => Json::String(s.to_string()),
             Value::Ref(id) => {
                 let node = self.node(*id)?;
                 if WATCH {
@@ -1080,7 +1094,8 @@ impl Sandbox {
                         Value::Null => None,
                         _ => return Err(Error::Host("invalid event wildcard".into())),
                     };
-                    self.wildcards.push((prefix.to_string(), target));
+                    self.wildcards
+                        .push((prefix.to_string(), target.map(Into::into)));
                 }
             }
         }
@@ -1413,7 +1428,9 @@ impl Sandbox {
                 Kind::Promise(Ok(v)) => v.clone(),
                 Kind::Promise(Err(v)) => {
                     return Err(Error::Script(
-                        v.text().unwrap_or_else(|_| "promise rejected".into()),
+                        v.text()
+                            .unwrap_or_else(|_| "promise rejected".into())
+                            .into(),
                     ));
                 }
                 Kind::Pending(_) => return Err(Error::Script("unresolved promise".into())),
@@ -1507,21 +1524,23 @@ impl Sandbox {
                             Op::Undefined => Value::Undefined,
                             Op::Null => Value::Null,
                             Op::Number(n) => Value::Number(*n),
-                            Op::String(s) => Value::String(program.0.strings[*s].to_string()),
+                            Op::String(s) => {
+                                stack.push(Value::String(program.0.strings[*s].clone()));
+                                continue;
+                            }
                             Op::Bool(b) => Value::Bool(*b),
                             Op::Pop => {
                                 pop(&mut stack)?;
                                 continue;
                             }
-                            Op::Dup(distance) => stack
-                                .get(
-                                    stack
-                                        .len()
-                                        .checked_sub(distance + 1)
-                                        .ok_or(Error::InvalidBytecode)?,
-                                )
-                                .ok_or(Error::InvalidBytecode)?
-                                .clone(),
+                            Op::Dup(distance) => {
+                                let index = stack
+                                    .len()
+                                    .checked_sub(distance + 1)
+                                    .ok_or(Error::InvalidBytecode)?;
+                                stack.push(stack[index].clone());
+                                continue;
+                            }
                             Op::SaveOld => {
                                 let start =
                                     stack.len().checked_sub(3).ok_or(Error::InvalidBytecode)?;
@@ -1531,12 +1550,11 @@ impl Sandbox {
                             }
                             Op::Dup2 => {
                                 let i = stack.len().checked_sub(2).ok_or(Error::InvalidBytecode)?;
-                                self.heap
-                                    .charge(payload(&stack[i]) + payload(&stack[i + 1]))?;
+
                                 stack.extend_from_within(i..);
                                 continue;
                             }
-                            Op::BigInt(n) => Value::BigInt(**n),
+                            Op::BigInt(n) => Value::BigInt(n.clone()),
                             Op::LoadOuter(slot) => {
                                 let parent = if frame.locals == 0 {
                                     frame.scope
@@ -1547,19 +1565,20 @@ impl Sandbox {
                                 } else {
                                     return Err(Error::InvalidBytecode);
                                 };
-                                self.heap
+                                let value = self
+                                    .heap
                                     .node(parent)?
                                     .fields
                                     .get_index(*slot)
                                     .ok_or(Error::InvalidBytecode)?
                                     .1
                                     .0
-                                    .clone()
+                                    .clone();
+                                stack.push(value);
+                                continue;
                             }
                             Op::RegisterLoad(slot) if frame.locals == 0 => {
                                 let value = &stack[frame.base + slot];
-                                let bytes = payload(value);
-                                self.heap.charge(bytes)?;
                                 fuel.next().ok_or(Error::InstructionLimit)?;
                                 if stack.len() >= capacity {
                                     return Err(Error::StackLimit);
@@ -1574,15 +1593,16 @@ impl Sandbox {
                                         continue;
                                     }
                                     Op::StoreLocal(dest) => {
-                                        self.heap.charge(bytes)?;
                                         stack[frame.base + dest] = value.clone();
                                         fuel.next().ok_or(Error::InstructionLimit)?;
                                         pc += 1;
                                         continue;
                                     }
                                     Op::LoadLocal(second) => {
-                                        stack.push(value.clone());
-                                        stack[frame.base + second].clone()
+                                        let value = value.clone();
+                                        stack.push(value);
+                                        stack.push(stack[frame.base + second].clone());
+                                        continue;
                                     }
                                     _ => return Err(Error::InvalidBytecode),
                                 }
@@ -1651,15 +1671,16 @@ impl Sandbox {
                                 if matches!(op, Op::TypeofLocal(_)) {
                                     self.heap.type_of(value)?
                                 } else {
-                                    value.clone()
+                                    stack.push(value.clone());
+                                    continue;
                                 }
                             }
                             Op::StoreLocal(slot) => {
                                 let value = stack.last().ok_or(Error::InvalidBytecode)?;
-                                self.heap.charge(payload(value))?;
                                 if frame.locals == 0 {
                                     stack[frame.base + slot] = value.clone();
                                 } else {
+                                    self.heap.charge(payload(value))?;
                                     let node = self.heap.node_mut(frame.locals)?;
                                     node.fields[*slot].0 = value.clone();
                                 }
@@ -1667,11 +1688,12 @@ impl Sandbox {
                             }
                             Op::Load(key) => {
                                 let key = &program.0.strings[*key];
-                                self.heap
-                                    .lookup(frame.scope, key)?
-                                    .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
-                                    .1
-                                    .clone()
+                                let (_, value) =
+                                    self.heap.lookup(frame.scope, key)?.ok_or_else(|| {
+                                        Error::Script(format!("{key} is not defined"))
+                                    })?;
+                                stack.push(value.clone());
+                                continue;
                             }
                             Op::TypeofName(key) => {
                                 let key = &program.0.strings[*key];
@@ -1717,7 +1739,7 @@ impl Sandbox {
                             Op::Binary(op) => {
                                 let right = pop(&mut stack)?;
                                 let left = pop(&mut stack)?;
-                                if *op == oxc_syntax::operator::BinaryOperator::In {
+                                if *op == BinaryOperator::In {
                                     let Value::Ref(id) = right else {
                                         return Err(Error::Script(
                                             "expected an object after in".into(),
@@ -1731,7 +1753,7 @@ impl Sandbox {
                                                 Value::Undefined
                                             ),
                                     )
-                                } else if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
+                                } else if *op == BinaryOperator::Instanceof {
                                     let Value::Ref(class) = right else {
                                         return Err(Error::Script("expected constructor".into()));
                                     };
@@ -1748,7 +1770,7 @@ impl Sandbox {
                                     }
                                     Value::Bool(result)
                                 } else {
-                                    if *op == oxc_syntax::operator::BinaryOperator::Addition
+                                    if *op == BinaryOperator::Addition
                                         && (matches!(left, Value::Ref(_))
                                             || matches!(right, Value::Ref(_)))
                                     {
@@ -1759,10 +1781,24 @@ impl Sandbox {
                                             &mut Vec::new(),
                                             fuel,
                                         )?;
-                                        Value::String(text)
+                                        Value::String(text.into())
                                     } else {
                                         if payload(&left) + payload(&right) > LARGE_TEXT {
                                             check_at = 0;
+                                        }
+                                        if let Value::String(text) = &left
+                                            && *op == BinaryOperator::Addition
+                                        {
+                                            if let Some(Op::StoreLocal(slot)) = code.get(pc)
+                                                && frame.locals == 0
+                                                && let old = &mut stack[frame.base + slot]
+                                                && matches!(old, Value::String(s) if s.same(text))
+                                            {
+                                                *old = Value::Undefined;
+                                            }
+                                            if text.is_unique() {
+                                                self.heap.remaining += text.capacity();
+                                            }
                                         }
                                         left.binary(*op, right)?
                                     }
@@ -1846,7 +1882,6 @@ impl Sandbox {
                             Op::ShortCircuit(operator, to) => {
                                 use oxc_syntax::operator::LogicalOperator;
                                 let v = stack.last().ok_or(Error::InvalidBytecode)?;
-                                self.heap.charge(payload(v))?;
                                 fuel.next().ok_or(Error::InstructionLimit)?;
                                 if stack.len() >= capacity {
                                     return Err(Error::StackLimit);
@@ -1962,14 +1997,16 @@ impl Sandbox {
                                 value
                             }
                             Op::Get | Op::PrepareMethod | Op::GetNamed(_) | Op::PrepareNamed(_) => {
-                                let key: Cow<'_, str> = match op {
+                                let popped;
+                                let key = match op {
                                     Op::GetNamed(index) | Op::PrepareNamed(index) => {
-                                        let name = &program.0.strings[*index];
-                                        self.heap.charge(name.len())?;
                                         fuel.next().ok_or(Error::InstructionLimit)?;
-                                        Cow::Borrowed(name)
+                                        &program.0.strings[*index]
                                     }
-                                    _ => Cow::Owned(pop(&mut stack)?.into_text()?),
+                                    _ => {
+                                        popped = pop(&mut stack)?.into_text()?;
+                                        &popped
+                                    }
                                 };
                                 let owned;
                                 let receiver =
@@ -1987,10 +2024,10 @@ impl Sandbox {
                                     && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
                                     && !p.0.functions[*index].arrow
                                     && !p.0.functions[*index].is_async
-                                    && !self.heap.node(id)?.fields.contains_key(key.as_ref())
+                                    && !self.heap.node(id)?.fields.contains_key(key.as_str())
                                 {
                                     let proto = self.heap.alloc(Kind::Object)?;
-                                    self.heap.put(id, &key, Value::Ref(proto), true)?;
+                                    self.heap.put(id, key, Value::Ref(proto), true)?;
                                 }
 
                                 let value = if let Value::Ref(id) = *receiver
@@ -2003,7 +2040,7 @@ impl Sandbox {
                                             handler,
                                             &[
                                                 Value::Ref(target),
-                                                Value::String(key.into_owned()),
+                                                Value::String(key.clone()),
                                                 receiver.clone(),
                                             ],
                                             stack.len(),
@@ -2012,9 +2049,9 @@ impl Sandbox {
                                         callers.push(std::mem::replace(&mut frame, next));
                                         continue 'frame;
                                     }
-                                    self.heap.get(&Value::Ref(target), &key)?
+                                    self.heap.get(&Value::Ref(target), key)?
                                 } else {
-                                    self.heap.get(receiver, &key)?
+                                    self.heap.get(receiver, key)?
                                 };
                                 if let Value::Ref(id) = value
                                     && let Kind::Getter(getter) = self.heap.node(id)?.kind
@@ -2064,7 +2101,7 @@ impl Sandbox {
                                             return Err(Error::InstructionLimit);
                                         }
                                         node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==k.as_ref()));
-                                        node.fields.insert(key.into(), (Value::Number(len), false));
+                                        node.fields.insert(key, (Value::Number(len), false));
                                     } else if let Kind::View(view) = self.heap.node(id)?.kind {
                                         if view.name == "DataView" {
                                             return Err(Error::Script(
@@ -2292,7 +2329,7 @@ impl Sandbox {
                                                 remaining = remaining
                                                     .checked_sub(data.len())
                                                     .ok_or(Error::HeapLimit)?;
-                                                *arg = Value::Bytes(data.to_vec());
+                                                *arg = Value::Bytes(data.to_vec().into());
                                             }
                                         }
                                         if Instant::now() >= end {
@@ -2417,7 +2454,7 @@ impl Sandbox {
                                 let message =
                                     value.text().unwrap_or_else(|_| "uncaught exception".into());
                                 thrown = Some(value);
-                                return Err(Error::Script(message));
+                                return Err(Error::Script(message.into()));
                             }
                             Op::Await | Op::Return => {
                                 let mut result = pop(&mut stack)?;
@@ -2498,7 +2535,7 @@ impl Sandbox {
                 if let Some(id) = frame.promise {
                     let reason = thrown
                         .take()
-                        .unwrap_or_else(|| Value::String(message.clone()));
+                        .unwrap_or_else(|| Value::String(message.as_str().into()));
                     let promise = queue.settle(&mut self.heap, id, Err(reason))?;
                     stack.truncate(frame.base);
                     let Some(previous) = callers.pop() else {
@@ -2522,7 +2559,11 @@ impl Sandbox {
             frame.scope = scope;
             frame.pc = pc;
             stack.truncate(base);
-            stack.push(thrown.take().unwrap_or(Value::String(message)));
+            let reason = thrown
+                .take()
+                .unwrap_or_else(|| Value::String(message.into()));
+            self.heap.charge(payload(&reason))?;
+            stack.push(reason);
         }
     }
 }

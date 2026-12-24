@@ -1,9 +1,10 @@
-use crate::Error;
+use crate::{Error, Str};
 use oxc_syntax::{
     number::ToJsString,
     operator::{BinaryOperator, UnaryOperator},
 };
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -11,9 +12,9 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
-    BigInt(i128),
-    String(String),
-    Bytes(Vec<u8>),
+    BigInt(Box<i128>),
+    String(Str),
+    Bytes(Rc<Vec<u8>>),
     Ref(usize),
 }
 
@@ -22,14 +23,14 @@ impl Value {
         match self {
             Self::Undefined | Self::Null => false,
             Self::Bool(value) => *value,
-            Self::BigInt(n) => *n != 0,
+            Self::BigInt(n) => **n != 0,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
             Self::Bytes(_) | Self::Ref(_) => true,
         }
     }
 
-    pub(crate) fn into_text(self) -> Result<String, Error> {
+    pub(crate) fn into_text(self) -> Result<Str, Error> {
         match self {
             Self::String(s) => Ok(s),
             other => other.text(),
@@ -39,17 +40,17 @@ impl Value {
     pub(crate) fn borrowed_text(&self) -> Result<std::borrow::Cow<'_, str>, Error> {
         match self {
             Self::String(s) => Ok(std::borrow::Cow::Borrowed(s)),
-            other => Ok(std::borrow::Cow::Owned(other.text()?)),
+            other => Ok(std::borrow::Cow::Owned(other.text()?.into())),
         }
     }
 
-    pub(crate) fn text(&self) -> Result<String, Error> {
+    pub(crate) fn text(&self) -> Result<Str, Error> {
         Ok(match self {
             Self::Undefined => "undefined".into(),
             Self::Null => "null".into(),
-            Self::Bool(value) => value.to_string(),
-            Self::Number(value) => value.to_js_string(),
-            Self::BigInt(n) => n.to_string(),
+            Self::Bool(value) => value.to_string().into(),
+            Self::Number(value) => value.to_js_string().into(),
+            Self::BigInt(n) => n.to_string().into(),
             Self::String(value) => value.clone(),
             Self::Bytes(_) | Self::Ref(_) => {
                 return Err(Error::Unsupported("object to string".into()));
@@ -109,11 +110,12 @@ impl Value {
             UnaryPlus => Self::Number(self.number()?),
             UnaryNegation if let Self::BigInt(n) = self => Self::BigInt(
                 n.checked_neg()
-                    .ok_or_else(|| Error::Unsupported("BigInt overflow".into()))?,
+                    .ok_or_else(|| Error::Unsupported("BigInt overflow".into()))?
+                    .into(),
             ),
             UnaryNegation => Self::Number(-self.number()?),
             LogicalNot => Self::Bool(!self.truthy()),
-            BitwiseNot if let Self::BigInt(n) = self => Self::BigInt(!n),
+            BitwiseNot if let Self::BigInt(n) = self => Self::BigInt((!*n).into()),
             BitwiseNot => Self::Number((!self.int32()?).into()),
             Void => Self::Undefined,
             Typeof => Self::String(
@@ -165,7 +167,7 @@ impl Value {
             }));
         }
         if let (BigInt(a), BigInt(b)) = (&self, &rhs) {
-            let (a, b) = (*a, *b);
+            let (a, b) = (**a, **b);
             let result = match op {
                 Addition => a.checked_add(b),
                 Subtraction => a.checked_sub(b),
@@ -186,13 +188,19 @@ impl Value {
                 _ => return Err(Error::Unsupported(op.as_str().into())),
             };
             return result
-                .map(BigInt)
+                .map(|n| BigInt(n.into()))
                 .ok_or_else(|| Error::Script("BigInt out of range or division by zero".into()));
         }
         Ok(Number(match op {
             Addition if matches!(self, String(_)) || matches!(rhs, String(_)) => {
                 let mut out = self.into_text()?;
-                out.push_str(&rhs.borrowed_text()?);
+                let rhs = rhs.borrowed_text()?;
+                if !out.is_unique() {
+                    let mut text = std::string::String::with_capacity(out.len() + rhs.len());
+                    text.push_str(&out);
+                    out = text.into();
+                }
+                out.make_mut().push_str(&rhs);
                 return Ok(String(out));
             }
             Addition => self.number()? + rhs.number()?,

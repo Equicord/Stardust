@@ -190,7 +190,7 @@ fn freezes_properties_and_preserves_permission_bits() {
         sandbox()
             .eval("const {p}=Object.freeze({p:1n<<46n}); p|1n")
             .unwrap(),
-        Value::BigInt((1 << 46) | 1)
+        Value::BigInt(((1 << 46) | 1).into())
     );
 }
 

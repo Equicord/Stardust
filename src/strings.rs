@@ -121,7 +121,7 @@ impl Heap {
                     std::mem::swap(&mut start, &mut end);
                 }
                 if start >= end {
-                    return Ok(Value::String(String::new()));
+                    return Ok(Value::String("".into()));
                 }
                 let (a, true) = boundary(s, start) else {
                     return Err(surrogate());
@@ -171,7 +171,7 @@ impl Heap {
                 let fill = if matches!(arg(1), Value::Undefined) {
                     " ".to_owned()
                 } else {
-                    arg(1).text()?
+                    arg(1).text()?.into()
                 };
                 if fill.is_empty() {
                     return Ok(receiver.clone());
@@ -293,7 +293,7 @@ impl Heap {
                             break;
                         }
                         if m.end() != from {
-                            self.append(&array, &Value::String(s[from..m.start()].to_owned()))?;
+                            self.append(&array, &Value::String(s[from..m.start()].into()))?;
                             count += 1;
                             if count == limit {
                                 return Ok(array);
@@ -332,11 +332,11 @@ impl Heap {
                     if sep.is_empty() {
                         for unit in s.encode_utf16().take(limit) {
                             let ch = char::from_u32(unit.into()).ok_or_else(surrogate)?;
-                            self.append(&array, &Value::String(ch.to_string()))?;
+                            self.append(&array, &Value::String(ch.to_string().into()))?;
                         }
                     } else {
                         for part in s.split(sep.as_ref()).take(limit) {
-                            self.append(&array, &Value::String(part.to_owned()))?;
+                            self.append(&array, &Value::String(part.into()))?;
                         }
                     }
                 }
@@ -353,7 +353,7 @@ impl Heap {
                 let replacement = if callback {
                     String::new()
                 } else {
-                    arg(1).text()?
+                    arg(1).text()?.into()
                 };
                 let limit = self.remaining;
                 let mut out = String::new();
@@ -543,6 +543,6 @@ impl Heap {
             }
             _ => return Err(Error::InvalidBytecode),
         };
-        Ok(Value::String(text))
+        Ok(Value::String(text.into()))
     }
 }

@@ -1,3 +1,4 @@
+use crate::text::Str;
 use crate::{
     Error,
     bytecode::{Bytecode, Function, Op},
@@ -33,7 +34,7 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
     })?;
     Ok(Bytecode {
         functions: functions.into(),
-        strings: strings.0.into_iter().map(Into::into).collect(),
+        strings: strings.0.iter().map(|s| Str::from(&**s)).collect(),
         objects: objects.into(),
     })
 }

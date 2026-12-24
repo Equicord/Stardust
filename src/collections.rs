@@ -52,14 +52,14 @@ impl Heap {
             }
             Value::Bytes(bytes) => {
                 spend(fuel, bytes.len())?;
-                for byte in bytes {
+                for byte in bytes.iter() {
                     self.append(target, &Value::Number((*byte).into()))?;
                 }
             }
             Value::String(text) => {
                 for ch in text.chars() {
                     spend(fuel, 1)?;
-                    self.append(target, &Value::String(ch.to_string()))?;
+                    self.append(target, &Value::String(ch.to_string().into()))?;
                 }
             }
             _ => return Err(Error::Script("value is not iterable".into())),
@@ -112,7 +112,12 @@ impl Heap {
                     if ch.len_utf16() != 1 {
                         return Err(Error::Unsupported("surrogate property".into()));
                     }
-                    self.put(*target, &i.to_string(), Value::String(ch.to_string()), true)?;
+                    self.put(
+                        *target,
+                        &i.to_string(),
+                        Value::String(ch.to_string().into()),
+                        true,
+                    )?;
                 }
             }
             _ => {}

@@ -28,11 +28,11 @@ impl Heap {
                     let Some(Value::String(key)) = stack.pop() else {
                         return Err(Error::InvalidBytecode);
                     };
-                    excluded.insert(key);
+                    excluded.insert(String::from(key));
                 }
                 self.node_mut(id)?
                     .fields
-                    .retain(|key, _| !excluded.contains(key.as_ref()));
+                    .retain(|key, _| !excluded.contains(key.as_str()));
                 stack.push(result);
             }
             Op::ArrayRest => {

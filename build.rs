@@ -3,6 +3,9 @@
 mod bytecode;
 #[path = "src/compiler.rs"]
 mod compiler;
+#[allow(dead_code)]
+#[path = "src/text.rs"]
+mod text;
 
 use bytecode::Op;
 use std::{env, fmt::Write, fs, path::PathBuf};

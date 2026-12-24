@@ -90,7 +90,7 @@ impl Heap {
         });
         Ok(Search {
             regex,
-            flags,
+            flags: flags.into(),
             weight,
             exclude,
         })
@@ -99,11 +99,11 @@ impl Heap {
     pub(super) fn regexp(&mut self, args: &[Value]) -> Result<Value, Error> {
         let pattern = match args.first() {
             Some(Value::String(s)) if s.len() > 4096 => return Err(Error::HeapLimit),
-            None | Some(Value::Undefined) => String::new(),
+            None | Some(Value::Undefined) => "".into(),
             Some(value) => value.text()?,
         };
         let flags = match args.get(1) {
-            None | Some(Value::Undefined) => String::new(),
+            None | Some(Value::Undefined) => "".into(),
             Some(Value::String(s)) if s.len() <= 7 => s.clone(),
             _ => return Err(Error::Script("invalid regular expression flags".into())),
         };
@@ -116,7 +116,7 @@ impl Heap {
         let object = self.alloc(Kind::Object)?;
         let test = self.alloc(Kind::RegexTest)?;
         self.put(object, "source", Value::String(pattern), false)?;
-        self.put(object, "flags", Value::String(canonical), false)?;
+        self.put(object, "flags", Value::String(canonical.into()), false)?;
         let exec = self.alloc(Kind::RegexExec)?;
         self.put(object, "exec", Value::Ref(exec), false)?;
         self.put(object, "test", Value::Ref(test), false)?;
@@ -136,7 +136,7 @@ impl Heap {
             return Err(Error::Script("expected regular expression".into()));
         };
         let (regex, _) = self.compile_pattern(&pattern, &flags, input, fuel)?;
-        Ok((regex, flags))
+        Ok((regex, flags.into()))
     }
 
     fn compile_pattern(
@@ -301,7 +301,7 @@ impl Heap {
         for (i, name) in regex.capture_names().enumerate() {
             let value = captures
                 .get(i)
-                .map_or(Value::Undefined, |v| Value::String(v.as_str().to_owned()));
+                .map_or(Value::Undefined, |v| Value::String(v.as_str().into()));
             if let Some(name) = name {
                 if matches!(groups, Value::Undefined) {
                     groups = Value::Ref(self.alloc(Kind::Object)?);
@@ -313,7 +313,7 @@ impl Heap {
             self.put(result, &i.to_string(), value, true)?;
         }
         self.put(result, "groups", groups, true)?;
-        self.put(result, "input", Value::String(input.into_owned()), true)?;
+        self.put(result, "input", Value::String(input.into()), true)?;
         Ok(Value::Ref(result))
     }
 }

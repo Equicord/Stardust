@@ -43,7 +43,7 @@ impl Storage {
             if !args.is_empty() {
                 return Err(Error::Host(format!("expected {read}()")));
             }
-            Ok(Value::String(reader.borrow().clone()))
+            Ok(Value::String(reader.borrow().as_str().into()))
         })?;
         let writer = data.clone();
         vm.register(&format!("host.{write}"), move |args: &[Value]| {
@@ -51,7 +51,7 @@ impl Storage {
                 return Err(Error::Host(format!("expected {write}(json)")));
             };
             Self::validate(json, max_bytes)?;
-            writer.replace(json.clone());
+            writer.replace(json.to_string());
             Ok(Value::Undefined)
         })?;
         Ok(Self(data))

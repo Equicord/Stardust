@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "unregister" => styles.borrow_mut().remove(id).is_some(),
                 _ => return Err(Error::Host("unsupported style action".into())),
             };
-            Ok(Value::String(json!({"ok":ok}).to_string()))
+            Ok(Value::String(json!({"ok":ok}).to_string().into()))
         })?;
         let mut plugin = Plugin::load(sandbox, &program)?;
         for method in ["start", "stop"] {

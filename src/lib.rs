@@ -5,11 +5,13 @@ mod compiler;
 pub mod files;
 pub mod loader;
 mod storage;
+mod text;
 mod value;
 mod vm;
 pub mod worker;
 
 pub use storage::Storage;
+pub use text::Str;
 pub use value::Value;
 pub use vm::Sandbox;
 
@@ -23,8 +25,8 @@ mod cache {
     use crate::bytecode::{Bytecode, Function, Op};
     use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-    fn names(input: &[&str]) -> Box<[std::rc::Rc<str>]> {
-        input.iter().map(|s| std::rc::Rc::from(*s)).collect()
+    fn names(input: &[&str]) -> Box<[crate::Str]> {
+        input.iter().map(|s| crate::Str::from(*s)).collect()
     }
 
     include!(concat!(env!("OUT_DIR"), "/compiled.rs"));
@@ -111,7 +113,7 @@ impl Program {
         bytes += code
             .strings
             .iter()
-            .map(|s| size_of::<Rc<str>>() + 2 * size_of::<usize>() + s.len())
+            .map(|s| size_of::<Str>() + Str::OVERHEAD + s.len())
             .sum::<usize>();
         bytes += code
             .objects

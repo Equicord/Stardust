@@ -196,7 +196,7 @@ impl Heap {
                 }
                 self.bytes(
                     STANDARD
-                        .decode(encoded)
+                        .decode(encoded.as_bytes())
                         .map_err(|_| Error::Script("invalid base64".into()))?,
                 )?
             }
@@ -212,26 +212,25 @@ impl Heap {
                 if fuel.nth(bytes.len() / 16).is_none() {
                     return Err(Error::InstructionLimit);
                 }
-                Value::String(STANDARD.encode(bytes))
+                Value::String(STANDARD.encode(bytes).into())
             }
             "encode" => self.bytes(if matches!(arg, Value::Undefined) {
                 Vec::new()
             } else {
-                arg.text()?.into_bytes()
+                arg.text()?.as_bytes().to_vec()
             })?,
             "decode" => match arg {
                 Value::Ref(id) => {
                     let b = self.byte_slice(*id)?;
                     Value::String(
                         String::from_utf8_lossy(b.strip_prefix(&[239, 187, 191]).unwrap_or(b))
-                            .into_owned(),
+                            .into(),
                     )
                 }
                 Value::Bytes(b) => Value::String(
-                    String::from_utf8_lossy(b.strip_prefix(&[239, 187, 191]).unwrap_or(b))
-                        .into_owned(),
+                    String::from_utf8_lossy(b.strip_prefix(&[239, 187, 191]).unwrap_or(b)).into(),
                 ),
-                Value::Undefined => Value::String(String::new()),
+                Value::Undefined => Value::String("".into()),
                 _ => return Err(Error::Script("expected byte array".into())),
             },
             "toFixed" => {
@@ -256,7 +255,7 @@ impl Heap {
                     let digit = text.pop().ok_or(Error::InvalidBytecode)?;
                     text.push((digit as u8 + 1) as char);
                 }
-                Value::String(text)
+                Value::String(text.into())
             }
             "numberToString" => {
                 let Value::Number(n) = receiver else {
@@ -288,7 +287,7 @@ impl Heap {
                 if *n < 0.0 {
                     digits.push('-');
                 }
-                Value::String(digits.into_iter().rev().collect())
+                Value::String(digits.into_iter().rev().collect::<String>().into())
             }
             "parseInt" => {
                 let input = arg.text()?;
@@ -332,28 +331,29 @@ impl Heap {
                 })
             }
             "Number" => Value::Number(match arg {
-                Value::BigInt(n) => *n as f64,
+                Value::BigInt(n) => **n as f64,
                 _ if args.is_empty() => 0.0,
                 _ => arg.number()?,
             }),
             "String" => Value::String(if args.is_empty() {
-                String::new()
+                "".into()
             } else {
-                self.string_value(arg, fuel)?
+                self.string_value(arg, fuel)?.into()
             }),
             "Boolean" => Value::Bool(arg.truthy()),
             "BigInt" => Value::BigInt(match arg {
-                Value::BigInt(n) => *n,
-                Value::Bool(b) => i128::from(*b),
+                Value::BigInt(n) => n.clone(),
+                Value::Bool(b) => i128::from(*b).into(),
                 Value::Number(n)
                     if n.fract() == 0.0 && *n >= i128::MIN as f64 && *n < i128::MAX as f64 =>
                 {
-                    *n as i128
+                    (*n as i128).into()
                 }
                 Value::String(s) => s
                     .trim()
-                    .parse()
-                    .map_err(|_| Error::Script("invalid BigInt".into()))?,
+                    .parse::<i128>()
+                    .map_err(|_| Error::Script("invalid BigInt".into()))?
+                    .into(),
                 _ => return Err(Error::Script("invalid BigInt".into())),
             }),
             "isArray" => Value::Bool(
@@ -367,7 +367,7 @@ impl Heap {
             "stringify" => {
                 let mut budget = self.remaining;
                 let data = self.export(arg, 0, &mut budget)?;
-                Value::String(data.to_string())
+                Value::String(data.to_string().into())
             }
             _ => return Err(Error::InvalidBytecode),
         })

@@ -163,15 +163,18 @@ impl Heap {
             } else {
                 format!("{year:+07}")
             };
-            return Ok(Value::String(format!(
-                "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                date.month() as u8,
-                date.day(),
-                date.hour(),
-                date.minute(),
-                date.second(),
-                date.millisecond()
-            )));
+            return Ok(Value::String(
+                format!(
+                    "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    date.month() as u8,
+                    date.day(),
+                    date.hour(),
+                    date.minute(),
+                    date.second(),
+                    date.millisecond()
+                )
+                .into(),
+            ));
         }
         let field = method
             .strip_prefix("getUTC")

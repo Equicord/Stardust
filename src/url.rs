@@ -37,9 +37,9 @@ impl Heap {
                 Kind::ParamsValue(_) => "#query",
                 _ => return Err(Error::Script("expected URL or string".into())),
             };
-            return self.get(value, key)?.text();
+            return Ok(self.get(value, key)?.text()?.into());
         }
-        checked(value.text()?)
+        checked(value.text()?.into())
     }
 
     fn url_field(&mut self, id: usize, key: &str, value: Value) -> Result<(), Error> {
@@ -51,7 +51,7 @@ impl Heap {
     }
 
     fn update_query(&mut self, id: usize, entries: &[(String, String)]) -> Result<(), Error> {
-        self.url_field(id, "#query", Value::String(encode(entries)?))?;
+        self.url_field(id, "#query", Value::String(encode(entries)?.into()))?;
         self.url_field(id, "size", Value::Number(entries.len() as f64))
     }
 
@@ -80,7 +80,7 @@ impl Heap {
         ] {
             self.url_field(id, key, Value::String(text.into()))?;
         }
-        self.url_field(id, "origin", Value::String(quirks::origin(url)))
+        self.url_field(id, "origin", Value::String(quirks::origin(url).into()))
     }
 
     pub(super) fn url_set(&mut self, id: usize, key: &str, value: &Value) -> Result<(), Error> {
@@ -146,16 +146,19 @@ impl Heap {
                 let mut entries = Vec::new();
                 let mut bytes = 0;
                 for (key, (value, _)) in &node.fields {
-                    let (k, v) = if matches!(node.kind, Kind::Array) {
+                    let (k, v): (String, String) = if matches!(node.kind, Kind::Array) {
                         if key.as_ref() == "length" {
                             continue;
                         }
                         if self.get(value, "length")? != Value::Number(2.) {
                             return Err(Error::Script("expected key and value".into()));
                         }
-                        (self.get(value, "0")?.text()?, self.get(value, "1")?.text()?)
+                        (
+                            self.get(value, "0")?.text()?.into(),
+                            self.get(value, "1")?.text()?.into(),
+                        )
                     } else {
-                        (key.to_string(), value.text()?)
+                        (key.to_string(), value.text()?.into())
                     };
                     bytes += k.len() + v.len();
                     if bytes > MAX_BYTES {
@@ -221,7 +224,7 @@ impl Heap {
         }
         let text = self.url_text(receiver)?;
         if method == "toString" {
-            return Ok(Value::String(text));
+            return Ok(Value::String(text.into()));
         }
         let Value::Ref(id) = receiver else {
             return Err(Error::Script("expected URLSearchParams".into()));
@@ -243,14 +246,14 @@ impl Heap {
                 return Ok(entries
                     .into_iter()
                     .find(|(k, _)| k == &key)
-                    .map_or(Value::Null, |(_, v)| Value::String(v)));
+                    .map_or(Value::Null, |(_, v)| Value::String(v.into())));
             }
             "getAll" => {
                 let array = self.alloc(Kind::Array)?;
                 let mut len = 0;
                 for (k, v) in entries {
                     if k == key {
-                        self.put(array, &len.to_string(), Value::String(v), true)?;
+                        self.put(array, &len.to_string(), Value::String(v.into()), true)?;
                         len += 1;
                     }
                 }
@@ -299,7 +302,7 @@ impl Heap {
             return Err(Error::HeapLimit);
         }
         if let Some(parent) = parent {
-            self.url_set(parent, "search", &Value::String(encode(&entries)?))?
+            self.url_set(parent, "search", &Value::String(encode(&entries)?.into()))?
         } else {
             self.update_query(*id, &entries)?
         }

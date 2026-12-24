@@ -143,7 +143,7 @@ pub fn install(
                 Request::SaveText {
                     id: request_id(*id)?,
                     suggested_name: suggestion(name)?,
-                    text: text.clone(),
+                    text: text.to_string(),
                 },
             )
         })?;
@@ -161,7 +161,7 @@ pub fn install(
                 Request::SaveBytes {
                     id: request_id(*id)?,
                     suggested_name: suggestion(name)?,
-                    bytes: bytes.clone(),
+                    bytes: bytes.to_vec(),
                 },
             )
         })?;
