@@ -109,6 +109,7 @@ fn rejects_invalid_arguments_and_overflow() {
         r#"host.saveFile(1, 'C:\\foo', '')"#,
         "host.saveFile(1,'a','12345')",
         "host.saveBytes(1,'b',new Uint8Array([1,2,3,4,5]))",
+        "host.saveFile(1, 'a\u{202e}gpj.exe', '')",
         "host.pickFile(-1)",
         "host.pickFile(1.5)",
         "host.pickFile(4294967296)",

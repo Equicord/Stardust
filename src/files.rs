@@ -50,9 +50,11 @@ fn suggestion(name: &str) -> Result<String, Error> {
     if name.is_empty()
         || name.len() > 255
         || name.ends_with(['.', ' '])
-        || name
-            .chars()
-            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || r#"\/:*?"<>|"#.contains(c)
+        })
     {
         return Err(Error::Host("invalid file name".into()));
     }
