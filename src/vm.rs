@@ -33,6 +33,9 @@ type JsonHost = Rc<dyn Fn(&[Json]) -> Result<Json, Error>>;
 type Host = Rc<dyn Fn(&[Value]) -> Result<Value, Error>>;
 const FIELD_BYTES: usize = 128;
 const MAP_BYTES: usize = 512;
+const CHECK_STEPS: u64 = 128;
+const CHECK_BYTES: usize = 64 << 10;
+const LARGE_TEXT: usize = 1024;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -184,7 +187,9 @@ impl Heap {
 
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(Error::HeapLimit)?;
-        self.regexes.truncate(self.remaining / regexp::RESERVE);
+        if self.regexes.len() * regexp::RESERVE > self.remaining {
+            self.regexes.truncate(self.remaining / regexp::RESERVE);
+        }
         Ok(())
     }
 
@@ -1468,985 +1473,1010 @@ impl Sandbox {
                     thrown = Some(value);
                     return Err(Error::Script("promise rejected".into()));
                 }
-                let mut until_check = 0u8;
-                while fuel.next().is_some() {
-                    let stack_bytes = handlers.len() * size_of::<[usize; 4]>()
-                        + (callers.len() + 1) * size_of::<Frame>()
-                        + stack.len() * size_of::<Value>();
-                    if stack_bytes > self.limits.stack_bytes {
-                        return Err(Error::StackLimit);
-                    }
-                    let program = &frame.program;
-                    let op = program.0.functions[frame.function]
-                        .code
-                        .get(frame.pc)
-                        .ok_or(Error::InvalidBytecode)?;
-                    let boundary = matches!(
-                        op,
-                        Op::Call(_)
-                            | Op::Invoke(_)
-                            | Op::CallSpread(_)
-                            | Op::Jump(_)
-                            | Op::JumpTrue(_)
-                            | Op::JumpFalse(_)
-                            | Op::Next(_)
-                            | Op::Return
-                            | Op::Await
-                            | Op::Throw
-                            | Op::Iterate
-                            | Op::Keys
-                            | Op::SpreadArray
-                            | Op::SpreadObject
-                            | Op::ObjectRest(_)
-                            | Op::ArrayRest
-                            | Op::Object(_)
-                            | Op::Array(_)
-                            | Op::Binary(_)
-                    );
-                    if until_check == 0 || boundary {
-                        if Instant::now() >= end {
-                            return Err(Error::Timeout);
+                let mut check_at = 0;
+                let mut check_bytes = self.heap.remaining;
+                'frame: loop {
+                    let program = frame.program.clone();
+                    let code: &[Op] = &program.0.functions[frame.function].code;
+                    let mut pc = frame.pc;
+                    let capacity = self
+                        .limits
+                        .stack_bytes
+                        .checked_sub(
+                            handlers.len() * size_of::<[usize; 4]>()
+                                + (callers.len() + 1) * size_of::<Frame>(),
+                        )
+                        .ok_or(Error::StackLimit)?
+                        / size_of::<Value>();
+                    while fuel.next().is_some() {
+                        if stack.len() > capacity {
+                            return Err(Error::StackLimit);
                         }
-                        until_check = if boundary { 0 } else { 15 };
-                    } else {
-                        until_check -= 1;
-                    }
-                    frame.pc += 1;
-                    let pop = |stack: &mut Vec<Value>| stack.pop().ok_or(Error::InvalidBytecode);
-                    let result = match op {
-                        Op::Undefined => Value::Undefined,
-                        Op::Null => Value::Null,
-                        Op::Number(n) => Value::Number(*n),
-                        Op::String(s) => Value::String(program.0.strings[*s].to_string()),
-                        Op::Bool(b) => Value::Bool(*b),
-                        Op::Pop => {
-                            pop(&mut stack)?;
-                            continue;
+                        if fuel.start >= check_at || self.heap.remaining <= check_bytes {
+                            if Instant::now() >= end {
+                                return Err(Error::Timeout);
+                            }
+                            check_at = fuel.start + CHECK_STEPS;
+                            check_bytes = self.heap.remaining.saturating_sub(CHECK_BYTES);
                         }
-                        Op::Dup(distance) => stack
-                            .get(
-                                stack
-                                    .len()
-                                    .checked_sub(distance + 1)
-                                    .ok_or(Error::InvalidBytecode)?,
-                            )
-                            .ok_or(Error::InvalidBytecode)?
-                            .clone(),
-                        Op::SaveOld => {
-                            let start = stack.len().checked_sub(3).ok_or(Error::InvalidBytecode)?;
-                            let old = stack.last().ok_or(Error::InvalidBytecode)?.clone();
-                            stack.insert(start, old);
-                            continue;
-                        }
-                        Op::Dup2 => {
-                            let i = stack.len().checked_sub(2).ok_or(Error::InvalidBytecode)?;
-                            self.heap
-                                .charge(payload(&stack[i]) + payload(&stack[i + 1]))?;
-                            stack.extend_from_within(i..);
-                            continue;
-                        }
-                        Op::BigInt(n) => Value::BigInt(**n),
-                        Op::LoadOuter(slot) => {
-                            let parent = if frame.locals == 0 {
-                                frame.scope
-                            } else if let Kind::Scope(Some(parent)) =
-                                self.heap.node(frame.locals)?.kind
-                            {
-                                parent
-                            } else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            self.heap
-                                .node(parent)?
-                                .fields
-                                .get_index(*slot)
+                        let op = code.get(pc).ok_or(Error::InvalidBytecode)?;
+                        pc += 1;
+                        let pop =
+                            |stack: &mut Vec<Value>| stack.pop().ok_or(Error::InvalidBytecode);
+                        let result = match op {
+                            Op::Undefined => Value::Undefined,
+                            Op::Null => Value::Null,
+                            Op::Number(n) => Value::Number(*n),
+                            Op::String(s) => Value::String(program.0.strings[*s].to_string()),
+                            Op::Bool(b) => Value::Bool(*b),
+                            Op::Pop => {
+                                pop(&mut stack)?;
+                                continue;
+                            }
+                            Op::Dup(distance) => stack
+                                .get(
+                                    stack
+                                        .len()
+                                        .checked_sub(distance + 1)
+                                        .ok_or(Error::InvalidBytecode)?,
+                                )
                                 .ok_or(Error::InvalidBytecode)?
-                                .1
-                                .0
-                                .clone()
-                        }
-                        Op::RegisterLoad(slot) if frame.locals == 0 => {
-                            let value = &stack[frame.base + slot];
-                            let bytes = payload(value);
-                            self.heap.charge(bytes)?;
-                            fuel.next().ok_or(Error::InstructionLimit)?;
-                            if stack_bytes + size_of::<Value>() > self.limits.stack_bytes {
-                                return Err(Error::StackLimit);
+                                .clone(),
+                            Op::SaveOld => {
+                                let start =
+                                    stack.len().checked_sub(3).ok_or(Error::InvalidBytecode)?;
+                                let old = stack.last().ok_or(Error::InvalidBytecode)?.clone();
+                                stack.insert(start, old);
+                                continue;
                             }
-                            let next = &program.0.functions[frame.function].code[frame.pc];
-                            frame.pc += 1;
-                            until_check = until_check.saturating_sub(1);
-                            match next {
-                                Op::JumpFalse(pc) | Op::JumpTrue(pc) => {
-                                    if Instant::now() >= end {
-                                        return Err(Error::Timeout);
-                                    }
-                                    until_check = 0;
-                                    if value.truthy() == matches!(next, Op::JumpTrue(_)) {
-                                        frame.pc = *pc;
-                                    }
-                                    continue;
-                                }
-                                Op::StoreLocal(dest) => {
-                                    self.heap.charge(bytes)?;
-                                    stack[frame.base + dest] = value.clone();
-                                    fuel.next().ok_or(Error::InstructionLimit)?;
-                                    until_check = until_check.saturating_sub(1);
-                                    frame.pc += 1;
-                                    continue;
-                                }
-                                Op::LoadLocal(second) => {
-                                    stack.push(value.clone());
-                                    stack[frame.base + second].clone()
-                                }
-                                _ => return Err(Error::InvalidBytecode),
+                            Op::Dup2 => {
+                                let i = stack.len().checked_sub(2).ok_or(Error::InvalidBytecode)?;
+                                self.heap
+                                    .charge(payload(&stack[i]) + payload(&stack[i + 1]))?;
+                                stack.extend_from_within(i..);
+                                continue;
                             }
-                        }
-                        Op::RegisterBinary(left, right, dest) => {
-                            if frame.locals != 0 {
-                                self.heap.node(frame.locals)?.fields[*left as usize]
+                            Op::BigInt(n) => Value::BigInt(**n),
+                            Op::LoadOuter(slot) => {
+                                let parent = if frame.locals == 0 {
+                                    frame.scope
+                                } else if let Kind::Scope(Some(parent)) =
+                                    self.heap.node(frame.locals)?.kind
+                                {
+                                    parent
+                                } else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                self.heap
+                                    .node(parent)?
+                                    .fields
+                                    .get_index(*slot)
+                                    .ok_or(Error::InvalidBytecode)?
+                                    .1
                                     .0
                                     .clone()
-                            } else {
-                                let a = &stack[frame.base + *left as usize];
-                                let code = &program.0.functions[frame.function].code;
-                                let b = match right {
-                                    Some(slot) => match stack[frame.base + *slot as usize] {
-                                        Value::Number(y) => Some(y),
-                                        _ => None,
-                                    },
-                                    None => match code[frame.pc] {
-                                        Op::Number(y) => Some(y),
-                                        _ => return Err(Error::InvalidBytecode),
-                                    },
-                                };
-                                if let (Value::Number(x), Some(y)) = (a, b) {
-                                    let Op::Binary(operator) =
-                                        program.0.functions[frame.function].code[frame.pc + 1]
-                                    else {
-                                        return Err(Error::InvalidBytecode);
-                                    };
-                                    for n in 1..=2 {
-                                        fuel.next().ok_or(Error::InstructionLimit)?;
-                                        if stack_bytes + n * size_of::<Value>()
-                                            > self.limits.stack_bytes
-                                        {
-                                            return Err(Error::StackLimit);
+                            }
+                            Op::RegisterLoad(slot) if frame.locals == 0 => {
+                                let value = &stack[frame.base + slot];
+                                let bytes = payload(value);
+                                self.heap.charge(bytes)?;
+                                fuel.next().ok_or(Error::InstructionLimit)?;
+                                if stack.len() >= capacity {
+                                    return Err(Error::StackLimit);
+                                }
+                                let next = &code[pc];
+                                pc += 1;
+                                match next {
+                                    Op::JumpFalse(to) | Op::JumpTrue(to) => {
+                                        if value.truthy() == matches!(next, Op::JumpTrue(_)) {
+                                            pc = *to;
                                         }
-                                    }
-                                    frame.pc += 2;
-                                    let result =
-                                        Value::Number(*x).binary(operator, Value::Number(y))?;
-                                    if let Some(slot) = dest {
-                                        fuel.nth(1).ok_or(Error::InstructionLimit)?;
-                                        stack[frame.base + *slot as usize] = result;
-                                        frame.pc += 2;
                                         continue;
                                     }
-                                    if let Some(next @ (Op::JumpFalse(pc) | Op::JumpTrue(pc))) =
-                                        code.get(frame.pc)
-                                    {
+                                    Op::StoreLocal(dest) => {
+                                        self.heap.charge(bytes)?;
+                                        stack[frame.base + dest] = value.clone();
                                         fuel.next().ok_or(Error::InstructionLimit)?;
+                                        pc += 1;
+                                        continue;
+                                    }
+                                    Op::LoadLocal(second) => {
+                                        stack.push(value.clone());
+                                        stack[frame.base + second].clone()
+                                    }
+                                    _ => return Err(Error::InvalidBytecode),
+                                }
+                            }
+                            Op::RegisterBinary(left, right, dest) => {
+                                if frame.locals != 0 {
+                                    self.heap.node(frame.locals)?.fields[*left as usize]
+                                        .0
+                                        .clone()
+                                } else {
+                                    let a = &stack[frame.base + *left as usize];
+                                    let b = match right {
+                                        Some(slot) => match stack[frame.base + *slot as usize] {
+                                            Value::Number(y) => Some(y),
+                                            _ => None,
+                                        },
+                                        None => match code[pc] {
+                                            Op::Number(y) => Some(y),
+                                            _ => return Err(Error::InvalidBytecode),
+                                        },
+                                    };
+                                    if let (Value::Number(x), Some(y)) = (a, b) {
+                                        let Op::Binary(operator) = code[pc + 1] else {
+                                            return Err(Error::InvalidBytecode);
+                                        };
+                                        fuel.nth(1).ok_or(Error::InstructionLimit)?;
+                                        if stack.len() + 2 > capacity {
+                                            return Err(Error::StackLimit);
+                                        }
+                                        pc += 2;
+                                        let result =
+                                            Value::Number(*x).binary(operator, Value::Number(y))?;
+                                        if let Some(slot) = dest {
+                                            fuel.nth(1).ok_or(Error::InstructionLimit)?;
+                                            stack[frame.base + *slot as usize] = result;
+                                            pc += 2;
+                                            continue;
+                                        }
+                                        if let Some(next @ (Op::JumpFalse(to) | Op::JumpTrue(to))) =
+                                            code.get(pc)
+                                        {
+                                            fuel.next().ok_or(Error::InstructionLimit)?;
+                                            pc = if result.truthy()
+                                                == matches!(next, Op::JumpTrue(_))
+                                            {
+                                                *to
+                                            } else {
+                                                pc + 1
+                                            };
+                                            continue;
+                                        }
+                                        result
+                                    } else {
+                                        a.clone()
+                                    }
+                                }
+                            }
+                            Op::LoadLocal(slot)
+                            | Op::RegisterLoad(slot)
+                            | Op::TypeofLocal(slot) => {
+                                let value = if frame.locals == 0 {
+                                    &stack[frame.base + slot]
+                                } else {
+                                    &self.heap.node(frame.locals)?.fields[*slot].0
+                                };
+                                if matches!(op, Op::TypeofLocal(_)) {
+                                    self.heap.type_of(value)?
+                                } else {
+                                    value.clone()
+                                }
+                            }
+                            Op::StoreLocal(slot) => {
+                                let value = stack.last().ok_or(Error::InvalidBytecode)?;
+                                self.heap.charge(payload(value))?;
+                                if frame.locals == 0 {
+                                    stack[frame.base + slot] = value.clone();
+                                } else {
+                                    let node = self.heap.node_mut(frame.locals)?;
+                                    node.fields[*slot].0 = value.clone();
+                                }
+                                continue;
+                            }
+                            Op::Load(key) => {
+                                let key = &program.0.strings[*key];
+                                self.heap
+                                    .lookup(frame.scope, key)?
+                                    .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
+                                    .1
+                                    .clone()
+                            }
+                            Op::TypeofName(key) => {
+                                let key = &program.0.strings[*key];
+                                let v = self
+                                    .heap
+                                    .lookup(frame.scope, key)?
+                                    .map_or(&Value::Undefined, |(_, v)| v);
+                                self.heap.type_of(v)?
+                            }
+                            Op::Lexical(..) if frame.locals == 0 && frame.function != 0 => continue,
+                            Op::Lexical(key, mutable) | Op::Declare(key, mutable) => {
+                                let key = &program.0.strings[*key];
+                                let v = pop(&mut stack)?;
+                                self.heap.put_key(frame.scope, key.clone(), v, *mutable)?;
+                                continue;
+                            }
+                            Op::Store(key) => {
+                                let key = &program.0.strings[*key];
+                                let (scope, _) =
+                                    self.heap.lookup(frame.scope, key)?.ok_or_else(|| {
+                                        Error::Script(format!("{key} is not defined"))
+                                    })?;
+                                self.heap.put_key(
+                                    scope,
+                                    key.clone(),
+                                    stack.last().ok_or(Error::InvalidBytecode)?.clone(),
+                                    true,
+                                )?;
+                                continue;
+                            }
+                            Op::Enter => {
+                                frame.scope = self.heap.alloc(Kind::Scope(Some(frame.scope)))?;
+                                continue;
+                            }
+                            Op::Leave => {
+                                let Kind::Scope(Some(parent)) = self.heap.node(frame.scope)?.kind
+                                else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                frame.scope = parent;
+                                continue;
+                            }
+                            Op::Binary(op) => {
+                                let right = pop(&mut stack)?;
+                                let left = pop(&mut stack)?;
+                                if *op == oxc_syntax::operator::BinaryOperator::In {
+                                    let Value::Ref(id) = right else {
+                                        return Err(Error::Script(
+                                            "expected an object after in".into(),
+                                        ));
+                                    };
+                                    let key = left.into_text()?;
+                                    Value::Bool(
+                                        self.heap.node(id)?.fields.contains_key(key.as_str())
+                                            || !matches!(
+                                                self.heap.get(&right, &key)?,
+                                                Value::Undefined
+                                            ),
+                                    )
+                                } else if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
+                                    let Value::Ref(class) = right else {
+                                        return Err(Error::Script("expected constructor".into()));
+                                    };
+                                    let mut result = false;
+                                    if let Value::Ref(id) = left
+                                        && let Kind::Instance(actual) = self.heap.node(id)?.kind
+                                    {
+                                        result = actual == class
+                                            || (matches!(
+                                                self.heap.node(actual)?.kind,
+                                                Kind::Class(_, _, true)
+                                            ) && self.heap.get(&Value::Ref(0), "Error")?
+                                                == right);
+                                    }
+                                    Value::Bool(result)
+                                } else {
+                                    if *op == oxc_syntax::operator::BinaryOperator::Addition
+                                        && (matches!(left, Value::Ref(_))
+                                            || matches!(right, Value::Ref(_)))
+                                    {
+                                        let mut text = self.heap.string_value(&left, fuel)?;
+                                        self.heap.append_string(
+                                            &right,
+                                            &mut text,
+                                            &mut Vec::new(),
+                                            fuel,
+                                        )?;
+                                        Value::String(text)
+                                    } else {
+                                        if payload(&left) + payload(&right) > LARGE_TEXT {
+                                            check_at = 0;
+                                        }
+                                        left.binary(*op, right)?
+                                    }
+                                }
+                            }
+                            Op::Unary(op) => {
+                                let value = pop(&mut stack)?;
+                                if op.is_typeof() {
+                                    self.heap.type_of(&value)?
+                                } else {
+                                    if payload(&value) > LARGE_TEXT {
+                                        check_at = 0;
+                                    }
+                                    value.unary(*op)?
+                                }
+                            }
+                            Op::Keys => match pop(&mut stack)? {
+                                Value::Ref(id) => self.heap.keys(id)?,
+                                Value::Null | Value::Undefined => {
+                                    let empty = self.heap.alloc(Kind::Object)?;
+                                    self.heap.keys(empty)?
+                                }
+                                _ => {
+                                    return Err(Error::Unsupported("primitive enumeration".into()));
+                                }
+                            },
+                            Op::Iterate => {
+                                let source = pop(&mut stack)?;
+                                if let Value::Ref(id) = source
+                                    && matches!(self.heap.node(id)?.kind, Kind::Object)
+                                    && let Value::Ref(registry) =
+                                        self.heap.get(&Value::Ref(0), "collectionIterators")?
+                                    && let Kind::WeakMap(entries) = &self.heap.node(registry)?.kind
+                                    && let Some(Value::Ref(method)) = entries.get(&id)
+                                {
+                                    let next = self.frame(*method, source, &[], stack.len())?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
+                                if matches!(source, Value::String(_)) {
+                                    let array = self.heap.import(&serde_json::json!([]), 0)?;
+                                    self.heap.spread_array(&array, &source, fuel)?;
+                                    array
+                                } else {
+                                    source
+                                }
+                            }
+                            Op::Next(end) => {
+                                let [.., source, Value::Number(index)] = stack.as_mut_slice()
+                                else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                if !matches!(source, Value::Bytes(_))
+                                    && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
+                                {
+                                    return Err(Error::Unsupported("non-array iteration".into()));
+                                }
+                                let Value::Number(len) = self.heap.get(source, "length")? else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                if *index >= len {
+                                    pc = *end;
+                                    continue;
+                                }
+                                let value = self.heap.get(source, &index.to_string())?;
+                                *index += 1.0;
+                                value
+                            }
+                            Op::Jump(to) => {
+                                pc = *to;
+                                continue;
+                            }
+                            Op::JumpFalse(to) | Op::JumpTrue(to) => {
+                                let v = pop(&mut stack)?;
+                                if v.truthy() == matches!(op, Op::JumpTrue(_)) {
+                                    pc = *to;
+                                }
+                                continue;
+                            }
+                            Op::ShortCircuit(operator, to) => {
+                                use oxc_syntax::operator::LogicalOperator;
+                                let v = stack.last().ok_or(Error::InvalidBytecode)?;
+                                self.heap.charge(payload(v))?;
+                                fuel.next().ok_or(Error::InstructionLimit)?;
+                                if stack.len() >= capacity {
+                                    return Err(Error::StackLimit);
+                                }
+                                let jump = match operator {
+                                    LogicalOperator::And => !v.truthy(),
+                                    LogicalOperator::Or => v.truthy(),
+                                    LogicalOperator::Coalesce => {
+                                        !matches!(v, Value::Null | Value::Undefined)
+                                    }
+                                };
+                                if jump {
+                                    pc = *to;
+                                } else {
+                                    fuel.next().ok_or(Error::InstructionLimit)?;
+                                    stack.pop();
+                                }
+                                continue;
+                            }
+                            Op::Class(error) => {
+                                let (Value::Ref(ctor), Value::Ref(methods)) =
+                                    (pop(&mut stack)?, pop(&mut stack)?)
+                                else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                Value::Ref(self.heap.alloc(Kind::Class(ctor, methods, *error))?)
+                            }
+                            Op::FinishNew => {
+                                let returned = pop(&mut stack)?;
+                                let receiver = pop(&mut stack)?;
+                                if matches!(returned, Value::Ref(_))
+                                    || matches!(receiver, Value::Undefined)
+                                {
+                                    returned
+                                } else {
+                                    receiver
+                                }
+                            }
+                            Op::Construct(builtin) => {
+                                let Value::Ref(id) = pop(&mut stack)? else {
+                                    return Err(Error::Script("expected constructor".into()));
+                                };
+                                if let Kind::Class(ctor, ..) = self.heap.node(id)?.kind {
+                                    let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
+                                    stack.extend([instance.clone(), instance]);
+                                    Value::Ref(ctor)
+                                } else if !*builtin
+                                    && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
+                                    && !p.0.functions[*index].arrow
+                                    && !p.0.functions[*index].is_async
+                                {
+                                    let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
+                                    stack.extend([instance.clone(), instance]);
+                                    Value::Ref(id)
+                                } else if *builtin
+                                    || matches!(
+                                        self.heap.node(id)?.kind,
+                                        Kind::Builtin(
+                                            "Uint8Array"
+                                                | "Uint16Array"
+                                                | "Uint32Array"
+                                                | "Int32Array"
+                                                | "DataView"
+                                                | "ArrayBuffer"
+                                        )
+                                    )
+                                {
+                                    stack.extend([Value::Undefined, Value::Undefined]);
+                                    Value::Ref(id)
+                                } else {
+                                    return Err(Error::Unsupported("constructor".into()));
+                                }
+                            }
+                            Op::Closure(index) => Value::Ref(self.heap.alloc(Kind::Closure(
+                                program.clone(),
+                                *index,
+                                frame.scope,
+                            ))?),
+                            Op::Object(keys) => {
+                                let keys = &program.0.objects[*keys];
+                                let id = self.heap.alloc(Kind::Object)?;
+                                let start = stack
+                                    .len()
+                                    .checked_sub(keys.len())
+                                    .ok_or(Error::InvalidBytecode)?;
+                                for (k, v) in keys.iter().zip(stack.drain(start..)) {
+                                    self.heap.put_key(
+                                        id,
+                                        program.0.strings[*k].clone(),
+                                        v,
+                                        true,
+                                    )?;
+                                }
+                                Value::Ref(id)
+                            }
+                            Op::Array(len) => {
+                                let id = self.heap.alloc(Kind::Array)?;
+                                let start = stack
+                                    .len()
+                                    .checked_sub(*len)
+                                    .ok_or(Error::InvalidBytecode)?;
+                                for (i, v) in stack.drain(start..).enumerate() {
+                                    self.heap.put(id, &i.to_string(), v, true)?;
+                                }
+                                self.heap
+                                    .put(id, "length", Value::Number(*len as f64), false)?;
+                                Value::Ref(id)
+                            }
+                            Op::DropReference => {
+                                let value = pop(&mut stack)?;
+                                pop(&mut stack)?;
+                                pop(&mut stack)?;
+                                value
+                            }
+                            Op::Get | Op::PrepareMethod | Op::GetNamed(_) | Op::PrepareNamed(_) => {
+                                let key: Cow<'_, str> = match op {
+                                    Op::GetNamed(index) | Op::PrepareNamed(index) => {
+                                        let name = &program.0.strings[*index];
+                                        self.heap.charge(name.len())?;
+                                        fuel.next().ok_or(Error::InstructionLimit)?;
+                                        Cow::Borrowed(name)
+                                    }
+                                    _ => Cow::Owned(pop(&mut stack)?.into_text()?),
+                                };
+                                let owned;
+                                let receiver =
+                                    if matches!(op, Op::PrepareMethod | Op::PrepareNamed(_)) {
+                                        stack.last().ok_or(Error::InvalidBytecode)?
+                                    } else {
+                                        owned = pop(&mut stack)?;
+                                        &owned
+                                    };
+                                if payload(receiver) > LARGE_TEXT {
+                                    check_at = 0;
+                                }
+                                if key == "prototype"
+                                    && let Value::Ref(id) = *receiver
+                                    && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
+                                    && !p.0.functions[*index].arrow
+                                    && !p.0.functions[*index].is_async
+                                    && !self.heap.node(id)?.fields.contains_key(key.as_ref())
+                                {
+                                    let proto = self.heap.alloc(Kind::Object)?;
+                                    self.heap.put(id, &key, Value::Ref(proto), true)?;
+                                }
+
+                                let value = if let Value::Ref(id) = *receiver
+                                    && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
+                                {
+                                    let handler = Value::Ref(traps);
+                                    if let Value::Ref(func) = self.heap.get(&handler, "get")? {
+                                        let next = self.frame(
+                                            func,
+                                            handler,
+                                            &[
+                                                Value::Ref(target),
+                                                Value::String(key.into_owned()),
+                                                receiver.clone(),
+                                            ],
+                                            stack.len(),
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    self.heap.get(&Value::Ref(target), &key)?
+                                } else {
+                                    self.heap.get(receiver, &key)?
+                                };
+                                if let Value::Ref(id) = value
+                                    && let Kind::Getter(getter) = self.heap.node(id)?.kind
+                                {
+                                    let next =
+                                        self.frame(getter, receiver.clone(), &[], stack.len())?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
+                                value
+                            }
+                            Op::Getter | Op::Set => {
+                                let value = pop(&mut stack)?;
+                                let key = pop(&mut stack)?.into_text()?;
+                                let Value::Ref(id) = pop(&mut stack)? else {
+                                    return Err(Error::Script("expected object".into()));
+                                };
+                                if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
+                                    return Err(Error::Unsupported("proxy write".into()));
+                                }
+                                if matches!(op, Op::Getter) {
+                                    let Value::Ref(func) = value else {
+                                        return Err(Error::InvalidBytecode);
+                                    };
+                                    let getter = self.heap.alloc(Kind::Getter(func))?;
+                                    self.heap.put(id, &key, Value::Ref(getter), false)?;
+                                } else {
+                                    if key == "length"
+                                        && matches!(self.heap.node(id)?.kind, Kind::Array)
+                                    {
+                                        let len = value.number()?;
+                                        if len.fract() != 0.
+                                            || !(0.0..=u32::MAX as f64).contains(&len)
+                                        {
+                                            return Err(Error::Script(
+                                                "invalid array length".into(),
+                                            ));
+                                        }
+                                        let node = self.heap.node_mut(id)?;
+                                        if node.frozen {
+                                            return Err(Error::Script(
+                                                "cannot assign to length".into(),
+                                            ));
+                                        }
+                                        if fuel.nth(node.fields.len()).is_none() {
+                                            return Err(Error::InstructionLimit);
+                                        }
+                                        node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==k.as_ref()));
+                                        node.fields.insert(key.into(), (Value::Number(len), false));
+                                    } else if let Kind::View(view) = self.heap.node(id)?.kind {
+                                        if view.name == "DataView" {
+                                            return Err(Error::Script(
+                                                "invalid view property".into(),
+                                            ));
+                                        }
+                                        let i = key.parse::<usize>().map_err(|_| {
+                                            Error::Script("invalid array index".into())
+                                        })?;
+                                        view.set(&mut self.heap, i, &value)?;
+                                    } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
+                                        self.heap.url_set(id, &key, &value)?;
+                                    } else {
+                                        self.heap.put(id, &key, value.clone(), true)?;
+                                    }
+                                }
+                                value
+                            }
+
+                            Op::ArrayHole => {
+                                let Some(Value::Ref(id)) = stack.last() else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                let node = self.heap.node_mut(*id)?;
+                                let Some((Value::Number(len), _)) = node.fields.get_mut("length")
+                                else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                if *len >= u32::MAX as f64 {
+                                    return Err(Error::Script("invalid array length".into()));
+                                }
+                                *len += 1.;
+                                continue;
+                            }
+                            Op::SpreadObject | Op::SpreadArray | Op::Append => {
+                                let source = pop(&mut stack)?;
+                                let target = stack.last().ok_or(Error::InvalidBytecode)?;
+                                match op {
+                                    Op::SpreadObject => {
+                                        self.heap.spread_object(target, &source, fuel)?
+                                    }
+                                    Op::SpreadArray => {
+                                        self.heap.spread_array(target, &source, fuel)?
+                                    }
+                                    _ => self.heap.append(target, &source)?,
+                                }
+                                continue;
+                            }
+                            Op::KeepKey | Op::ObjectRest(_) | Op::ArrayRest => {
+                                self.heap.rest(op, &mut stack, fuel)?;
+                                continue;
+                            }
+                            Op::Call(_) | Op::Invoke(_) | Op::CallSpread(_) => {
+                                if let Op::Call(count) | Op::Invoke(count) = *op
+                                    && let Some(target) = stack.len().checked_sub(count + 1)
+                                    && let Value::Ref(id) = stack[target]
+                                    && let Kind::Closure(callee, index, parent) =
+                                        &self.heap.node(id)?.kind
+                                    && let function = &callee.0.functions[*index]
+                                    && function.stack_locals
+                                {
+                                    let base = target
+                                        .checked_sub(usize::from(matches!(op, Op::Invoke(_))))
+                                        .ok_or(Error::InvalidBytecode)?;
+                                    let first = base + usize::from(function.bind_this);
+                                    let end = first + function.params.len() + function.vars.len();
+                                    if end > self.limits.stack_bytes / size_of::<Value>() {
+                                        return Err(Error::StackLimit);
+                                    }
+                                    if function.bind_this && base == target {
+                                        stack[base] = Value::Undefined;
+                                    }
+                                    stack.truncate(target + 1 + function.params.len());
+                                    stack.drain(first..target + 1);
+                                    stack.resize(end, Value::Undefined);
+                                    let next = Frame {
+                                        promise: None,
+                                        program: callee.clone(),
+                                        function: *index,
+                                        pc: 0,
+                                        scope: *parent,
+                                        locals: 0,
+                                        base,
+                                    };
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
+                                self.heap.arguments(op, &mut stack, &mut args, fuel)?;
+                                if args.len() > self.limits.stack_bytes / size_of::<Value>() {
+                                    return Err(Error::StackLimit);
+                                }
+                                let target = pop(&mut stack)?;
+                                let (callee, mut receiver) =
+                                    if matches!(op, Op::Invoke(_) | Op::CallSpread(true)) {
+                                        (target, pop(&mut stack)?)
+                                    } else {
+                                        (target, Value::Undefined)
+                                    };
+                                let Value::Ref(mut id) = callee else {
+                                    return Err(Error::Script("not a function".into()));
+                                };
+                                while let Kind::Bound(bound) = &self.heap.node(id)?.kind {
+                                    if fuel.nth(args.len()).is_none() {
+                                        return Err(Error::InstructionLimit);
+                                    }
+                                    if (args.len() + bound.2.len()) * size_of::<Value>()
+                                        > self.limits.stack_bytes
+                                    {
+                                        return Err(Error::StackLimit);
+                                    }
+                                    let (target, context, mut prefix) = *bound.clone();
+                                    self.heap.charge(
+                                        payload(&context)
+                                            + prefix
+                                                .iter()
+                                                .map(|v| payload(v) + size_of::<Value>())
+                                                .sum::<usize>(),
+                                    )?;
+                                    prefix.append(&mut args);
+                                    args = prefix;
+                                    receiver = context;
+                                    id = target;
+                                }
+                                if payload(&receiver) + args.iter().map(payload).sum::<usize>()
+                                    > LARGE_TEXT
+                                    || matches!(args.first(), Some(Value::Ref(_)))
+                                {
+                                    check_at = 0;
+                                }
+                                match &self.heap.node(id)?.kind {
+                                    Kind::Timer(repeat) => self.heap.timer(*repeat, &args)?,
+                                    Kind::Bind => {
+                                        let Value::Ref(target) = receiver else {
+                                            return Err(Error::Script(
+                                                "bind requires a function".into(),
+                                            ));
+                                        };
+                                        let mut args = std::mem::take(&mut args).into_iter();
+                                        let context = args.next().unwrap_or(Value::Undefined);
+                                        let prefix: Vec<_> = args.collect();
+                                        self.heap.charge(prefix.len() * size_of::<Value>())?;
+                                        Value::Ref(self.heap.alloc(Kind::Bound(Box::new((
+                                            target, context, prefix,
+                                        ))))?)
+                                    }
+                                    Kind::Url => self.heap.url(&args)?,
+                                    Kind::SearchParams => self.heap.search_params(&args)?,
+                                    Kind::UrlMethod(method) => {
+                                        self.heap.url_method(method, &receiver, &args)?
+                                    }
+                                    Kind::Date => {
+                                        if !self.heap.node(id)?.fields.contains_key("prototype") {
+                                            let prototype = self.heap.date_prototype()?;
+                                            self.heap.put(id, "prototype", prototype, false)?;
+                                        }
+                                        self.heap.date(&args)?
+                                    }
+                                    Kind::DateMethod(method) => {
+                                        self.heap.date_method(method, &receiver, &args)?
+                                    }
+                                    Kind::RegExp => self.heap.regexp(&args)?,
+                                    Kind::RegexTest | Kind::RegexExec => self.heap.regex_match(
+                                        &receiver,
+                                        &args,
+                                        fuel,
+                                        matches!(self.heap.node(id)?.kind, Kind::RegexExec),
+                                    )?,
+                                    Kind::JsonHost(callback) => {
+                                        let mut budget = self.heap.remaining;
+                                        let input = args
+                                            .iter()
+                                            .map(|v| self.heap.export(v, 0, &mut budget))
+                                            .collect::<Result<Vec<_>, _>>()?;
                                         if Instant::now() >= end {
                                             return Err(Error::Timeout);
                                         }
-                                        until_check = 0;
-                                        frame.pc =
-                                            if result.truthy() == matches!(next, Op::JumpTrue(_)) {
-                                                *pc
-                                            } else {
-                                                frame.pc + 1
+                                        let output = callback(&input);
+                                        if Instant::now() >= end {
+                                            return Err(Error::Timeout);
+                                        }
+                                        let output = output?;
+                                        self.heap.import(&output, 0)?
+                                    }
+                                    Kind::StringMethod(method) => {
+                                        let replace = matches!(*method, "replace" | "replaceAll");
+                                        let result = self
+                                            .heap
+                                            .string_method(method, &receiver, &args, fuel)?;
+                                        if replace && matches!(result, Value::Ref(_)) {
+                                            let Value::Ref(apply) = self
+                                                .heap
+                                                .get(&Value::Ref(0), "applyReplacements")?
+                                            else {
+                                                return Err(Error::InvalidBytecode);
                                             };
-                                        continue;
+                                            let next = self.frame(
+                                                apply,
+                                                Value::Undefined,
+                                                &[result, args[1].clone()],
+                                                stack.len(),
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        result
                                     }
-                                    result
-                                } else {
-                                    a.clone()
-                                }
-                            }
-                        }
-                        Op::LoadLocal(slot) | Op::RegisterLoad(slot) | Op::TypeofLocal(slot) => {
-                            let value = if frame.locals == 0 {
-                                &stack[frame.base + slot]
-                            } else {
-                                &self.heap.node(frame.locals)?.fields[*slot].0
-                            };
-                            if matches!(op, Op::TypeofLocal(_)) {
-                                self.heap.type_of(value)?
-                            } else {
-                                value.clone()
-                            }
-                        }
-                        Op::StoreLocal(slot) => {
-                            let value = stack.last().ok_or(Error::InvalidBytecode)?;
-                            self.heap.charge(payload(value))?;
-                            if frame.locals == 0 {
-                                stack[frame.base + slot] = value.clone();
-                            } else {
-                                let node = self.heap.node_mut(frame.locals)?;
-                                node.fields[*slot].0 = value.clone();
-                            }
-                            continue;
-                        }
-                        Op::Load(key) => {
-                            let key = &program.0.strings[*key];
-                            self.heap
-                                .lookup(frame.scope, key)?
-                                .ok_or_else(|| Error::Script(format!("{key} is not defined")))?
-                                .1
-                                .clone()
-                        }
-                        Op::TypeofName(key) => {
-                            let key = &program.0.strings[*key];
-                            let v = self
-                                .heap
-                                .lookup(frame.scope, key)?
-                                .map_or(&Value::Undefined, |(_, v)| v);
-                            self.heap.type_of(v)?
-                        }
-                        Op::Lexical(..) if frame.locals == 0 && frame.function != 0 => continue,
-                        Op::Lexical(key, mutable) | Op::Declare(key, mutable) => {
-                            let key = &program.0.strings[*key];
-                            let v = pop(&mut stack)?;
-                            self.heap.put_key(frame.scope, key.clone(), v, *mutable)?;
-                            continue;
-                        }
-                        Op::Store(key) => {
-                            let key = &program.0.strings[*key];
-                            let (scope, _) = self
-                                .heap
-                                .lookup(frame.scope, key)?
-                                .ok_or_else(|| Error::Script(format!("{key} is not defined")))?;
-                            self.heap.put_key(
-                                scope,
-                                key.clone(),
-                                stack.last().ok_or(Error::InvalidBytecode)?.clone(),
-                                true,
-                            )?;
-                            continue;
-                        }
-                        Op::Enter => {
-                            frame.scope = self.heap.alloc(Kind::Scope(Some(frame.scope)))?;
-                            continue;
-                        }
-                        Op::Leave => {
-                            let Kind::Scope(Some(parent)) = self.heap.node(frame.scope)?.kind
-                            else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            frame.scope = parent;
-                            continue;
-                        }
-                        Op::Binary(op) => {
-                            let right = pop(&mut stack)?;
-                            let left = pop(&mut stack)?;
-                            if *op == oxc_syntax::operator::BinaryOperator::In {
-                                let Value::Ref(id) = right else {
-                                    return Err(Error::Script(
-                                        "expected an object after in".into(),
-                                    ));
-                                };
-                                let key = left.into_text()?;
-                                Value::Bool(
-                                    self.heap.node(id)?.fields.contains_key(key.as_str())
-                                        || !matches!(
-                                            self.heap.get(&right, &key)?,
-                                            Value::Undefined
-                                        ),
-                                )
-                            } else if *op == oxc_syntax::operator::BinaryOperator::Instanceof {
-                                let Value::Ref(class) = right else {
-                                    return Err(Error::Script("expected constructor".into()));
-                                };
-                                let mut result = false;
-                                if let Value::Ref(id) = left
-                                    && let Kind::Instance(actual) = self.heap.node(id)?.kind
-                                {
-                                    result = actual == class
-                                        || (matches!(
-                                            self.heap.node(actual)?.kind,
-                                            Kind::Class(_, _, true)
-                                        ) && self.heap.get(&Value::Ref(0), "Error")? == right);
-                                }
-                                Value::Bool(result)
-                            } else {
-                                if *op == oxc_syntax::operator::BinaryOperator::Addition
-                                    && (matches!(left, Value::Ref(_))
-                                        || matches!(right, Value::Ref(_)))
-                                {
-                                    let mut text = self.heap.string_value(&left, fuel)?;
-                                    self.heap.append_string(
-                                        &right,
-                                        &mut text,
-                                        &mut Vec::new(),
-                                        fuel,
-                                    )?;
-                                    Value::String(text)
-                                } else {
-                                    left.binary(*op, right)?
-                                }
-                            }
-                        }
-                        Op::Unary(op) => {
-                            let value = pop(&mut stack)?;
-                            if op.is_typeof() {
-                                self.heap.type_of(&value)?
-                            } else {
-                                value.unary(*op)?
-                            }
-                        }
-                        Op::Keys => match pop(&mut stack)? {
-                            Value::Ref(id) => self.heap.keys(id)?,
-                            Value::Null | Value::Undefined => {
-                                let empty = self.heap.alloc(Kind::Object)?;
-                                self.heap.keys(empty)?
-                            }
-                            _ => return Err(Error::Unsupported("primitive enumeration".into())),
-                        },
-                        Op::Iterate => {
-                            let source = pop(&mut stack)?;
-                            if let Value::Ref(id) = source
-                                && matches!(self.heap.node(id)?.kind, Kind::Object)
-                                && let Value::Ref(registry) =
-                                    self.heap.get(&Value::Ref(0), "collectionIterators")?
-                                && let Kind::WeakMap(entries) = &self.heap.node(registry)?.kind
-                                && let Some(Value::Ref(method)) = entries.get(&id)
-                            {
-                                let next = self.frame(*method, source, &[], stack.len())?;
-                                callers.push(std::mem::replace(&mut frame, next));
-                                continue;
-                            }
-                            if matches!(source, Value::String(_)) {
-                                let array = self.heap.import(&serde_json::json!([]), 0)?;
-                                self.heap.spread_array(&array, &source, fuel)?;
-                                array
-                            } else {
-                                source
-                            }
-                        }
-                        Op::Next(end) => {
-                            let [.., source, Value::Number(index)] = stack.as_mut_slice() else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            if !matches!(source, Value::Bytes(_))
-                                && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
-                            {
-                                return Err(Error::Unsupported("non-array iteration".into()));
-                            }
-                            let Value::Number(len) = self.heap.get(source, "length")? else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            if *index >= len {
-                                frame.pc = *end;
-                                continue;
-                            }
-                            let value = self.heap.get(source, &index.to_string())?;
-                            *index += 1.0;
-                            value
-                        }
-                        Op::Jump(pc) => {
-                            frame.pc = *pc;
-                            continue;
-                        }
-                        Op::JumpFalse(pc) | Op::JumpTrue(pc) => {
-                            let v = pop(&mut stack)?;
-                            if v.truthy() == matches!(op, Op::JumpTrue(_)) {
-                                frame.pc = *pc;
-                            }
-                            continue;
-                        }
-                        Op::ShortCircuit(operator, pc) => {
-                            use oxc_syntax::operator::LogicalOperator;
-                            let v = stack.last().ok_or(Error::InvalidBytecode)?;
-                            self.heap.charge(payload(v))?;
-                            fuel.next().ok_or(Error::InstructionLimit)?;
-                            if stack_bytes + size_of::<Value>() > self.limits.stack_bytes {
-                                return Err(Error::StackLimit);
-                            }
-                            let jump = match operator {
-                                LogicalOperator::And => !v.truthy(),
-                                LogicalOperator::Or => v.truthy(),
-                                LogicalOperator::Coalesce => {
-                                    !matches!(v, Value::Null | Value::Undefined)
-                                }
-                            };
-                            if jump {
-                                frame.pc = *pc;
-                            } else {
-                                fuel.next().ok_or(Error::InstructionLimit)?;
-                                stack.pop();
-                            }
-                            continue;
-                        }
-                        Op::Class(error) => {
-                            let (Value::Ref(ctor), Value::Ref(methods)) =
-                                (pop(&mut stack)?, pop(&mut stack)?)
-                            else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            Value::Ref(self.heap.alloc(Kind::Class(ctor, methods, *error))?)
-                        }
-                        Op::FinishNew => {
-                            let returned = pop(&mut stack)?;
-                            let receiver = pop(&mut stack)?;
-                            if matches!(returned, Value::Ref(_))
-                                || matches!(receiver, Value::Undefined)
-                            {
-                                returned
-                            } else {
-                                receiver
-                            }
-                        }
-                        Op::Construct(builtin) => {
-                            let Value::Ref(id) = pop(&mut stack)? else {
-                                return Err(Error::Script("expected constructor".into()));
-                            };
-                            if let Kind::Class(ctor, ..) = self.heap.node(id)?.kind {
-                                let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
-                                stack.extend([instance.clone(), instance]);
-                                Value::Ref(ctor)
-                            } else if !*builtin
-                                && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                && !p.0.functions[*index].arrow
-                                && !p.0.functions[*index].is_async
-                            {
-                                let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
-                                stack.extend([instance.clone(), instance]);
-                                Value::Ref(id)
-                            } else if *builtin
-                                || matches!(
-                                    self.heap.node(id)?.kind,
-                                    Kind::Builtin(
-                                        "Uint8Array"
-                                            | "Uint16Array"
-                                            | "Uint32Array"
-                                            | "Int32Array"
-                                            | "DataView"
-                                            | "ArrayBuffer"
-                                    )
-                                )
-                            {
-                                stack.extend([Value::Undefined, Value::Undefined]);
-                                Value::Ref(id)
-                            } else {
-                                return Err(Error::Unsupported("constructor".into()));
-                            }
-                        }
-                        Op::Closure(index) => Value::Ref(self.heap.alloc(Kind::Closure(
-                            program.clone(),
-                            *index,
-                            frame.scope,
-                        ))?),
-                        Op::Object(keys) => {
-                            let keys = &program.0.objects[*keys];
-                            let id = self.heap.alloc(Kind::Object)?;
-                            let start = stack
-                                .len()
-                                .checked_sub(keys.len())
-                                .ok_or(Error::InvalidBytecode)?;
-                            for (k, v) in keys.iter().zip(stack.drain(start..)) {
-                                self.heap
-                                    .put_key(id, program.0.strings[*k].clone(), v, true)?;
-                            }
-                            Value::Ref(id)
-                        }
-                        Op::Array(len) => {
-                            let id = self.heap.alloc(Kind::Array)?;
-                            let start = stack
-                                .len()
-                                .checked_sub(*len)
-                                .ok_or(Error::InvalidBytecode)?;
-                            for (i, v) in stack.drain(start..).enumerate() {
-                                self.heap.put(id, &i.to_string(), v, true)?;
-                            }
-                            self.heap
-                                .put(id, "length", Value::Number(*len as f64), false)?;
-                            Value::Ref(id)
-                        }
-                        Op::DropReference => {
-                            let value = pop(&mut stack)?;
-                            pop(&mut stack)?;
-                            pop(&mut stack)?;
-                            value
-                        }
-                        Op::Get | Op::PrepareMethod | Op::GetNamed(_) | Op::PrepareNamed(_) => {
-                            let key: Cow<'_, str> = match op {
-                                Op::GetNamed(index) | Op::PrepareNamed(index) => {
-                                    let name = &program.0.strings[*index];
-                                    self.heap.charge(name.len())?;
-                                    fuel.next().ok_or(Error::InstructionLimit)?;
-                                    Cow::Borrowed(name)
-                                }
-                                _ => Cow::Owned(pop(&mut stack)?.into_text()?),
-                            };
-                            let owned;
-                            let receiver = if matches!(op, Op::PrepareMethod | Op::PrepareNamed(_))
-                            {
-                                stack.last().ok_or(Error::InvalidBytecode)?
-                            } else {
-                                owned = pop(&mut stack)?;
-                                &owned
-                            };
-                            if key == "prototype"
-                                && let Value::Ref(id) = *receiver
-                                && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                && !p.0.functions[*index].arrow
-                                && !p.0.functions[*index].is_async
-                                && !self.heap.node(id)?.fields.contains_key(key.as_ref())
-                            {
-                                let proto = self.heap.alloc(Kind::Object)?;
-                                self.heap.put(id, &key, Value::Ref(proto), true)?;
-                            }
-
-                            let value = if let Value::Ref(id) = *receiver
-                                && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
-                            {
-                                let handler = Value::Ref(traps);
-                                if let Value::Ref(func) = self.heap.get(&handler, "get")? {
-                                    let next = self.frame(
-                                        func,
-                                        handler,
-                                        &[
-                                            Value::Ref(target),
-                                            Value::String(key.into_owned()),
-                                            receiver.clone(),
-                                        ],
-                                        stack.len(),
-                                    )?;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue;
-                                }
-                                self.heap.get(&Value::Ref(target), &key)?
-                            } else {
-                                self.heap.get(receiver, &key)?
-                            };
-                            if let Value::Ref(id) = value
-                                && let Kind::Getter(getter) = self.heap.node(id)?.kind
-                            {
-                                let next =
-                                    self.frame(getter, receiver.clone(), &[], stack.len())?;
-                                callers.push(std::mem::replace(&mut frame, next));
-                                continue;
-                            }
-                            value
-                        }
-                        Op::Getter | Op::Set => {
-                            let value = pop(&mut stack)?;
-                            let key = pop(&mut stack)?.into_text()?;
-                            let Value::Ref(id) = pop(&mut stack)? else {
-                                return Err(Error::Script("expected object".into()));
-                            };
-                            if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
-                                return Err(Error::Unsupported("proxy write".into()));
-                            }
-                            if matches!(op, Op::Getter) {
-                                let Value::Ref(func) = value else {
-                                    return Err(Error::InvalidBytecode);
-                                };
-                                let getter = self.heap.alloc(Kind::Getter(func))?;
-                                self.heap.put(id, &key, Value::Ref(getter), false)?;
-                            } else {
-                                if key == "length"
-                                    && matches!(self.heap.node(id)?.kind, Kind::Array)
-                                {
-                                    let len = value.number()?;
-                                    if len.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&len)
-                                    {
-                                        return Err(Error::Script("invalid array length".into()));
+                                    Kind::Builtin(method) => {
+                                        self.heap.builtin(method, &receiver, &args, fuel)?
                                     }
-                                    let node = self.heap.node_mut(id)?;
-                                    if node.frozen {
-                                        return Err(Error::Script(
-                                            "cannot assign to length".into(),
-                                        ));
+                                    Kind::Host(callback) => {
+                                        let mut remaining = self.heap.remaining;
+                                        for arg in &mut args {
+                                            if let Value::Ref(id) = arg
+                                                && matches!(
+                                                    self.heap.node(*id)?.kind,
+                                                    Kind::View(buffers::View {
+                                                        name: "Uint8Array",
+                                                        ..
+                                                    })
+                                                )
+                                            {
+                                                let data = self.heap.byte_slice(*id)?;
+                                                remaining = remaining
+                                                    .checked_sub(data.len())
+                                                    .ok_or(Error::HeapLimit)?;
+                                                *arg = Value::Bytes(data.to_vec());
+                                            }
+                                        }
+                                        if Instant::now() >= end {
+                                            return Err(Error::Timeout);
+                                        }
+                                        let value = callback(&args);
+                                        if Instant::now() >= end {
+                                            return Err(Error::Timeout);
+                                        }
+                                        let value = value?;
+                                        args.clear();
+                                        if matches!(value, Value::Ref(_)) {
+                                            return Err(Error::Host(
+                                                "cannot import object references".into(),
+                                            ));
+                                        }
+                                        value
                                     }
-                                    if fuel.nth(node.fields.len()).is_none() {
-                                        return Err(Error::InstructionLimit);
+                                    Kind::Keys => {
+                                        let Some(Value::Ref(obj)) = args.first() else {
+                                            return Err(Error::Script("expected object".into()));
+                                        };
+                                        self.heap.keys(*obj)?
                                     }
-                                    node.fields.retain(|k,_|!matches!(k.parse::<u32>(),Ok(i) if i<u32::MAX && i>=len as u32 && i.to_string()==k.as_ref()));
-                                    node.fields.insert(key.into(), (Value::Number(len), false));
-                                } else if let Kind::View(view) = self.heap.node(id)?.kind {
-                                    if view.name == "DataView" {
-                                        return Err(Error::Script("invalid view property".into()));
+                                    Kind::Freeze => {
+                                        if let Some(Value::Ref(id)) = args.first() {
+                                            self.heap.node_mut(*id)?.frozen = true;
+                                        }
+                                        args.drain(..).next().unwrap_or(Value::Undefined)
                                     }
-                                    let i = key
-                                        .parse::<usize>()
-                                        .map_err(|_| Error::Script("invalid array index".into()))?;
-                                    view.set(&mut self.heap, i, &value)?;
-                                } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
-                                    self.heap.url_set(id, &key, &value)?;
-                                } else {
-                                    self.heap.put(id, &key, value.clone(), true)?;
-                                }
-                            }
-                            value
-                        }
-
-                        Op::ArrayHole => {
-                            let Some(Value::Ref(id)) = stack.last() else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            let node = self.heap.node_mut(*id)?;
-                            let Some((Value::Number(len), _)) = node.fields.get_mut("length")
-                            else {
-                                return Err(Error::InvalidBytecode);
-                            };
-                            if *len >= u32::MAX as f64 {
-                                return Err(Error::Script("invalid array length".into()));
-                            }
-                            *len += 1.;
-                            continue;
-                        }
-                        Op::SpreadObject | Op::SpreadArray | Op::Append => {
-                            let source = pop(&mut stack)?;
-                            let target = stack.last().ok_or(Error::InvalidBytecode)?;
-                            match op {
-                                Op::SpreadObject => {
-                                    self.heap.spread_object(target, &source, fuel)?
-                                }
-                                Op::SpreadArray => self.heap.spread_array(target, &source, fuel)?,
-                                _ => self.heap.append(target, &source)?,
-                            }
-                            continue;
-                        }
-                        Op::KeepKey | Op::ObjectRest(_) | Op::ArrayRest => {
-                            self.heap.rest(op, &mut stack, fuel)?;
-                            continue;
-                        }
-                        Op::Call(_) | Op::Invoke(_) | Op::CallSpread(_) => {
-                            if let Op::Call(count) | Op::Invoke(count) = *op
-                                && let Some(target) = stack.len().checked_sub(count + 1)
-                                && let Value::Ref(id) = stack[target]
-                                && let Kind::Closure(callee, index, parent) =
-                                    &self.heap.node(id)?.kind
-                                && let function = &callee.0.functions[*index]
-                                && function.stack_locals
-                            {
-                                let base = target
-                                    .checked_sub(usize::from(matches!(op, Op::Invoke(_))))
-                                    .ok_or(Error::InvalidBytecode)?;
-                                let first = base + usize::from(function.bind_this);
-                                let end = first + function.params.len() + function.vars.len();
-                                if end > self.limits.stack_bytes / size_of::<Value>() {
-                                    return Err(Error::StackLimit);
-                                }
-                                if function.bind_this && base == target {
-                                    stack[base] = Value::Undefined;
-                                }
-                                stack.truncate(target + 1 + function.params.len());
-                                stack.drain(first..target + 1);
-                                stack.resize(end, Value::Undefined);
-                                let next = Frame {
-                                    promise: None,
-                                    program: callee.clone(),
-                                    function: *index,
-                                    pc: 0,
-                                    scope: *parent,
-                                    locals: 0,
-                                    base,
-                                };
-                                callers.push(std::mem::replace(&mut frame, next));
-                                continue;
-                            }
-                            self.heap.arguments(op, &mut stack, &mut args, fuel)?;
-                            if args.len() > self.limits.stack_bytes / size_of::<Value>() {
-                                return Err(Error::StackLimit);
-                            }
-                            let target = pop(&mut stack)?;
-                            let (callee, mut receiver) =
-                                if matches!(op, Op::Invoke(_) | Op::CallSpread(true)) {
-                                    (target, pop(&mut stack)?)
-                                } else {
-                                    (target, Value::Undefined)
-                                };
-                            let Value::Ref(mut id) = callee else {
-                                return Err(Error::Script("not a function".into()));
-                            };
-                            while let Kind::Bound(bound) = &self.heap.node(id)?.kind {
-                                if fuel.nth(args.len()).is_none() {
-                                    return Err(Error::InstructionLimit);
-                                }
-                                if (args.len() + bound.2.len()) * size_of::<Value>()
-                                    > self.limits.stack_bytes
-                                {
-                                    return Err(Error::StackLimit);
-                                }
-                                let (target, context, mut prefix) = *bound.clone();
-                                self.heap.charge(
-                                    payload(&context)
-                                        + prefix
-                                            .iter()
-                                            .map(|v| payload(v) + size_of::<Value>())
-                                            .sum::<usize>(),
-                                )?;
-                                prefix.append(&mut args);
-                                args = prefix;
-                                receiver = context;
-                                id = target;
-                            }
-                            match &self.heap.node(id)?.kind {
-                                Kind::Timer(repeat) => self.heap.timer(*repeat, &args)?,
-                                Kind::Bind => {
-                                    let Value::Ref(target) = receiver else {
-                                        return Err(Error::Script(
-                                            "bind requires a function".into(),
-                                        ));
-                                    };
-                                    let mut args = std::mem::take(&mut args).into_iter();
-                                    let context = args.next().unwrap_or(Value::Undefined);
-                                    let prefix: Vec<_> = args.collect();
-                                    self.heap.charge(prefix.len() * size_of::<Value>())?;
-                                    Value::Ref(
-                                        self.heap.alloc(Kind::Bound(Box::new((
-                                            target, context, prefix,
-                                        ))))?,
-                                    )
-                                }
-                                Kind::Url => self.heap.url(&args)?,
-                                Kind::SearchParams => self.heap.search_params(&args)?,
-                                Kind::UrlMethod(method) => {
-                                    self.heap.url_method(method, &receiver, &args)?
-                                }
-                                Kind::Date => {
-                                    if !self.heap.node(id)?.fields.contains_key("prototype") {
-                                        let prototype = self.heap.date_prototype()?;
-                                        self.heap.put(id, "prototype", prototype, false)?;
-                                    }
-                                    self.heap.date(&args)?
-                                }
-                                Kind::DateMethod(method) => {
-                                    self.heap.date_method(method, &receiver, &args)?
-                                }
-                                Kind::RegExp => self.heap.regexp(&args)?,
-                                Kind::RegexTest | Kind::RegexExec => self.heap.regex_match(
-                                    &receiver,
-                                    &args,
-                                    fuel,
-                                    matches!(self.heap.node(id)?.kind, Kind::RegexExec),
-                                )?,
-                                Kind::JsonHost(callback) => {
-                                    let mut budget = self.heap.remaining;
-                                    let input = args
-                                        .iter()
-                                        .map(|v| self.heap.export(v, 0, &mut budget))
-                                        .collect::<Result<Vec<_>, _>>()?;
-                                    if Instant::now() >= end {
-                                        return Err(Error::Timeout);
-                                    }
-                                    let output = callback(&input);
-                                    if Instant::now() >= end {
-                                        return Err(Error::Timeout);
-                                    }
-                                    let output = output?;
-                                    self.heap.import(&output, 0)?
-                                }
-                                Kind::StringMethod(method) => {
-                                    let replace = matches!(*method, "replace" | "replaceAll");
-                                    let result =
-                                        self.heap.string_method(method, &receiver, &args, fuel)?;
-                                    if replace && matches!(result, Value::Ref(_)) {
-                                        let Value::Ref(apply) =
-                                            self.heap.get(&Value::Ref(0), "applyReplacements")?
+                                    Kind::NewPromise => {
+                                        let Some(executor) = args.first() else {
+                                            return Err(Error::Script(
+                                                "expected a promise executor".into(),
+                                            ));
+                                        };
+                                        if self.heap.type_of(executor)?
+                                            != Value::String("function".into())
+                                        {
+                                            return Err(Error::Script(
+                                                "expected a promise executor".into(),
+                                            ));
+                                        }
+                                        let Value::Ref(run) =
+                                            self.heap.get(&Value::Ref(0), "runExecutor")?
                                         else {
                                             return Err(Error::InvalidBytecode);
                                         };
+                                        let pending = self.heap.alloc(Kind::Pending(Vec::new()))?;
+                                        let fulfill =
+                                            self.heap.alloc(Kind::Settle(pending, true))?;
+                                        let reject =
+                                            self.heap.alloc(Kind::Settle(pending, false))?;
                                         let next = self.frame(
-                                            apply,
+                                            run,
                                             Value::Undefined,
-                                            &[result, args[1].clone()],
+                                            &[
+                                                executor.clone(),
+                                                Value::Ref(pending),
+                                                Value::Ref(fulfill),
+                                                Value::Ref(reject),
+                                            ],
                                             stack.len(),
                                         )?;
+                                        frame.pc = pc;
                                         callers.push(std::mem::replace(&mut frame, next));
-                                        continue;
+                                        continue 'frame;
                                     }
-                                    result
-                                }
-                                Kind::Builtin(method) => {
-                                    self.heap.builtin(method, &receiver, &args, fuel)?
-                                }
-                                Kind::Host(callback) => {
-                                    let mut remaining = self.heap.remaining;
-                                    for arg in &mut args {
-                                        if let Value::Ref(id) = arg
-                                            && matches!(
-                                                self.heap.node(*id)?.kind,
-                                                Kind::View(buffers::View {
-                                                    name: "Uint8Array",
-                                                    ..
-                                                })
+                                    Kind::Settle(pending, success) => {
+                                        let pending = *pending;
+                                        if matches!(self.heap.node(pending)?.kind, Kind::Pending(_))
+                                        {
+                                            let value =
+                                                args.drain(..).next().unwrap_or(Value::Undefined);
+                                            let result =
+                                                if *success { Ok(value) } else { Err(value) };
+                                            queue.settle(&mut self.heap, pending, result)?;
+                                        }
+                                        Value::Undefined
+                                    }
+                                    Kind::DefinePlugin => {
+                                        let [Value::Ref(object)] = args.as_slice() else {
+                                            return Err(Error::Script(
+                                                "expected plugin object".into(),
+                                            ));
+                                        };
+                                        if self.plugin.is_some()
+                                            || !matches!(
+                                                self.heap.node(*object)?.kind,
+                                                Kind::Object
                                             )
                                         {
-                                            let data = self.heap.byte_slice(*id)?;
-                                            remaining = remaining
-                                                .checked_sub(data.len())
-                                                .ok_or(Error::HeapLimit)?;
-                                            *arg = Value::Bytes(data.to_vec());
+                                            return Err(Error::Script(
+                                                "invalid plugin registration".into(),
+                                            ));
                                         }
+                                        self.plugin = Some(*object);
+                                        Value::Ref(*object)
                                     }
-                                    if Instant::now() >= end {
-                                        return Err(Error::Timeout);
+                                    Kind::Closure(..) => {
+                                        let next = self.frame(id, receiver, &args, stack.len())?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
                                     }
-                                    let value = callback(&args);
-                                    if Instant::now() >= end {
-                                        return Err(Error::Timeout);
-                                    }
-                                    let value = value?;
-                                    args.clear();
-                                    if matches!(value, Value::Ref(_)) {
-                                        return Err(Error::Host(
-                                            "cannot import object references".into(),
-                                        ));
-                                    }
-                                    value
-                                }
-                                Kind::Keys => {
-                                    let Some(Value::Ref(obj)) = args.first() else {
-                                        return Err(Error::Script("expected object".into()));
-                                    };
-                                    self.heap.keys(*obj)?
-                                }
-                                Kind::Freeze => {
-                                    if let Some(Value::Ref(id)) = args.first() {
-                                        self.heap.node_mut(*id)?.frozen = true;
-                                    }
-                                    args.drain(..).next().unwrap_or(Value::Undefined)
-                                }
-                                Kind::NewPromise => {
-                                    let Some(executor) = args.first() else {
-                                        return Err(Error::Script(
-                                            "expected a promise executor".into(),
-                                        ));
-                                    };
-                                    if self.heap.type_of(executor)?
-                                        != Value::String("function".into())
-                                    {
-                                        return Err(Error::Script(
-                                            "expected a promise executor".into(),
-                                        ));
-                                    }
-                                    let Value::Ref(run) =
-                                        self.heap.get(&Value::Ref(0), "runExecutor")?
-                                    else {
-                                        return Err(Error::InvalidBytecode);
-                                    };
-                                    let pending = self.heap.alloc(Kind::Pending(Vec::new()))?;
-                                    let fulfill = self.heap.alloc(Kind::Settle(pending, true))?;
-                                    let reject = self.heap.alloc(Kind::Settle(pending, false))?;
-                                    let next = self.frame(
-                                        run,
-                                        Value::Undefined,
-                                        &[
-                                            executor.clone(),
-                                            Value::Ref(pending),
-                                            Value::Ref(fulfill),
-                                            Value::Ref(reject),
-                                        ],
-                                        stack.len(),
-                                    )?;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue;
-                                }
-                                Kind::Settle(pending, success) => {
-                                    let pending = *pending;
-                                    if matches!(self.heap.node(pending)?.kind, Kind::Pending(_)) {
-                                        let value =
-                                            args.drain(..).next().unwrap_or(Value::Undefined);
-                                        let result = if *success { Ok(value) } else { Err(value) };
-                                        queue.settle(&mut self.heap, pending, result)?;
-                                    }
-                                    Value::Undefined
-                                }
-                                Kind::DefinePlugin => {
-                                    let [Value::Ref(object)] = args.as_slice() else {
-                                        return Err(Error::Script("expected plugin object".into()));
-                                    };
-                                    if self.plugin.is_some()
-                                        || !matches!(self.heap.node(*object)?.kind, Kind::Object)
-                                    {
-                                        return Err(Error::Script(
-                                            "invalid plugin registration".into(),
-                                        ));
-                                    }
-                                    self.plugin = Some(*object);
-                                    Value::Ref(*object)
-                                }
-                                Kind::Closure(..) => {
-                                    let next = self.frame(id, receiver, &args, stack.len())?;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue;
-                                }
 
-                                _ => return Err(Error::Script("not a function".into())),
+                                    _ => return Err(Error::Script("not a function".into())),
+                                }
                             }
-                        }
-                        Op::Try(pc) => {
-                            handlers.push((callers.len(), frame.scope, stack.len(), *pc));
-                            continue;
-                        }
-                        Op::EndTry => {
-                            handlers.pop().ok_or(Error::InvalidBytecode)?;
-                            continue;
-                        }
-                        Op::Throw => {
-                            let value = pop(&mut stack)?;
-                            let message =
-                                value.text().unwrap_or_else(|_| "uncaught exception".into());
-                            thrown = Some(value);
-                            return Err(Error::Script(message));
-                        }
-                        Op::Await | Op::Return => {
-                            let mut result = pop(&mut stack)?;
-                            let depth = callers.len();
-                            let start = handlers.partition_point(|h| h.0 < depth);
-                            if let Some(promise) = frame.promise {
-                                let adopting = matches!(op, Op::Return)
-                                    && matches!(&result,Value::Ref(id) if matches!(self.heap.node(*id)?.kind,Kind::Promise(_) | Kind::Pending(_)));
-                                if adopting && result == Value::Ref(promise) {
-                                    return Err(Error::Script(
-                                        "promise cannot resolve to itself".into(),
+                            Op::Try(to) => {
+                                handlers.push((callers.len(), frame.scope, stack.len(), *to));
+                                frame.pc = pc;
+                                continue 'frame;
+                            }
+                            Op::EndTry => {
+                                handlers.pop().ok_or(Error::InvalidBytecode)?;
+                                frame.pc = pc;
+                                continue 'frame;
+                            }
+                            Op::Throw => {
+                                let value = pop(&mut stack)?;
+                                let message =
+                                    value.text().unwrap_or_else(|_| "uncaught exception".into());
+                                thrown = Some(value);
+                                return Err(Error::Script(message));
+                            }
+                            Op::Await | Op::Return => {
+                                let mut result = pop(&mut stack)?;
+                                let depth = callers.len();
+                                let start = handlers.partition_point(|h| h.0 < depth);
+                                if let Some(promise) = frame.promise {
+                                    let adopting = matches!(op, Op::Return)
+                                        && matches!(&result,Value::Ref(id) if matches!(self.heap.node(*id)?.kind,Kind::Promise(_) | Kind::Pending(_)));
+                                    if adopting && result == Value::Ref(promise) {
+                                        return Err(Error::Script(
+                                            "promise cannot resolve to itself".into(),
+                                        ));
+                                    }
+                                    if matches!(op, Op::Await) || adopting {
+                                        let mut saved = frame.clone();
+                                        saved.pc = pc;
+                                        if adopting {
+                                            saved.pc -= 1;
+                                            handlers.truncate(start);
+                                        }
+                                        let mut catches = handlers.split_off(start);
+                                        for h in &mut catches {
+                                            h.0 = 0;
+                                            h.2 -= frame.base;
+                                        }
+                                        saved.base = 0;
+                                        let job = Job {
+                                            frame: saved,
+                                            stack: stack.split_off(frame.base),
+                                            handlers: catches,
+                                            awaited: result,
+                                        };
+                                        queue.suspend(&mut self.heap, job)?;
+                                        result = Value::Ref(promise);
+                                    } else {
+                                        result =
+                                            queue.settle(&mut self.heap, promise, Ok(result))?;
+                                    }
+                                } else if matches!(op, Op::Await) {
+                                    return Err(Error::Unsupported(
+                                        "await outside async function".into(),
                                     ));
                                 }
-                                if matches!(op, Op::Await) || adopting {
-                                    let mut saved = frame.clone();
-                                    if adopting {
-                                        saved.pc -= 1;
-                                        handlers.truncate(start);
-                                    }
-                                    let mut catches = handlers.split_off(start);
-                                    for h in &mut catches {
-                                        h.0 = 0;
-                                        h.2 -= frame.base;
-                                    }
-                                    saved.base = 0;
-                                    let job = Job {
-                                        frame: saved,
-                                        stack: stack.split_off(frame.base),
-                                        handlers: catches,
-                                        awaited: result,
-                                    };
-                                    queue.suspend(&mut self.heap, job)?;
-                                    result = Value::Ref(promise);
-                                } else {
-                                    result = queue.settle(&mut self.heap, promise, Ok(result))?;
-                                }
-                            } else if matches!(op, Op::Await) {
-                                return Err(Error::Unsupported(
-                                    "await outside async function".into(),
-                                ));
+                                stack.truncate(frame.base);
+                                handlers.truncate(start);
+                                let Some(previous) = callers.pop() else {
+                                    return Ok(result);
+                                };
+                                frame = previous;
+                                self.heap.charge(payload(&result))?;
+                                stack.push(result);
+                                continue 'frame;
                             }
-                            stack.truncate(frame.base);
-                            handlers.truncate(start);
-                            let Some(previous) = callers.pop() else {
-                                return Ok(result);
-                            };
-                            frame = previous;
-                            result
-                        }
-                    };
-                    self.heap.charge(payload(&result))?;
-                    stack.push(result);
+                        };
+                        self.heap.charge(payload(&result))?;
+                        stack.push(result);
+                    }
+                    return Err(Error::InstructionLimit);
                 }
-                Err(Error::InstructionLimit)
             })();
             let Err(Error::Script(message)) = outcome else {
                 let cap = (self.limits.stack_bytes / 4).min(8192);
