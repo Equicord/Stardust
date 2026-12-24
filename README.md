@@ -53,7 +53,7 @@ Remove-Item Env:STARDUST_PRECOMPILE
 
 ```powershell
 $env:STARDUST_DIR = (Get-Location).Path
-cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features
+cargo build --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features --features stardust
 ```
 
 The loader looks for `stardust-worker.exe` in the Equicord home directory.
@@ -87,7 +87,7 @@ Run the native loader tests in a scratch profile. The lifecycle test enables all
 $env:STARDUST_DIR = (Get-Location).Path
 $env:STARDUST_TEST_WORKER = (Resolve-Path target/debug/stardust-worker.exe).Path
 $env:EQUICORD_HOME = (New-Item -ItemType Directory "target/test-$([guid]::NewGuid())").FullName
-cargo test --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features -- bridge::engine:: --include-ignored --test-threads=1
+cargo test --locked --manifest-path ../Equicord-2/Cargo.toml -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --include-ignored --test-threads=1
 ```
 
 [GPL-3.0-or-later](LICENSE)
