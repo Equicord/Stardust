@@ -23,6 +23,10 @@ base64 = "0.22"
 
 [target."cfg(windows)".dependencies]
 win-custody = "0.1.7"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(profiling)"] }
 
 [build-dependencies]
 oxc_allocator = "0.160"

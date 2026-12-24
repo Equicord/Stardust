@@ -747,6 +747,7 @@ dependencies = [
  "time",
  "url",
  "win-custody",
+ "windows-sys",
 ]
 
 [[package]]

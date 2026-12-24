@@ -11,7 +11,7 @@ $encoding = $OutputEncoding
 Push-Location "$PSScriptRoot/.."
 try {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$dir\raw"
+    $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$dir\raw$([char]31)--cfg=profiling"
     $env:LLVM_PROFILE_FILE = "$run/%m-%p.profraw"
     cargo build --release --locked --target $target --target-dir $dir --bin stardust-worker --example equicord
     if ($LASTEXITCODE) { throw "Instrumented build failed" }
