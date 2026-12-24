@@ -10,14 +10,21 @@ pub(crate) struct Bytecode {
 
 #[derive(Debug)]
 pub(crate) struct Function {
-    pub vars: Vec<usize>,
+    pub globals: Vec<usize>,
+    pub params: usize,
+    pub registers: usize,
     pub arrow: bool,
     pub bind_this: bool,
-    pub stack_locals: bool,
     pub is_async: bool,
-    pub rest: Option<usize>,
-    pub params: Vec<usize>,
+    pub rest: bool,
     pub code: std::borrow::Cow<'static, [Op]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Source {
+    Stack,
+    Local(u16),
+    Integer(i16),
 }
 
 #[derive(Clone, Debug)]
@@ -47,18 +54,26 @@ pub(crate) enum Op {
     BigInt(Box<i128>),
     Load(usize),
     LoadLocal(usize),
-    RegisterLoad(usize),
-    RegisterBinary(u16, Option<u16>, Option<u16>),
-    LoadOuter(usize),
+    LoadScope(u16, u16, u32),
     StoreLocal(usize),
+    StoreScope(u16, u16, u32),
+    InitLocal(usize),
+    InitScope(usize),
     TypeofLocal(usize),
     TypeofName(usize),
     Declare(usize, bool),
-    Lexical(usize, bool),
     Store(usize),
-    Enter,
+    Undeclared(usize),
+    Constant(usize),
+    Enter(usize),
     Leave,
+    Unwind,
+    Copy,
     Binary(BinaryOperator),
+    Compute(BinaryOperator, Source, Source, Option<u16>),
+    Branch(BinaryOperator, Source, Source, bool, u32),
+    BranchLocal(u16, bool, u32),
+    Increment(usize, bool),
     Unary(UnaryOperator),
     Keys,
     Iterate,

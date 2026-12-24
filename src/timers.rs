@@ -148,11 +148,13 @@ impl Sandbox {
                 continue;
             };
             self.closed = true;
-            let frame = self.frame(run, Value::Undefined, &args, 0)?;
+            let mut stack = std::mem::take(&mut self.scratch.stack);
+            let frame = self.frame(run, Value::Undefined, &args, &mut stack)?;
             self.closed = false;
             self.heap.timers.now = Some(now);
             let result = self.run_with_fuel(
                 frame,
+                stack,
                 timeout.saturating_sub(start.elapsed()),
                 &mut fuel,
                 false,

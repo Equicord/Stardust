@@ -3,6 +3,8 @@
 mod bytecode;
 #[path = "src/compiler.rs"]
 mod compiler;
+#[path = "src/resolve.rs"]
+mod resolve;
 #[allow(dead_code)]
 #[path = "src/text.rs"]
 mod text;
@@ -55,7 +57,6 @@ fn main() {
         }
         generated.push_str("]), functions: Box::new([\n");
         for f in code.functions.iter() {
-            let rest = format!("{:?}", f.rest);
             let owned = f.code.iter().any(|op| matches!(op, Op::BigInt(_)));
             let start = if owned {
                 "vec!["
@@ -64,14 +65,22 @@ fn main() {
             };
             writeln!(
                 generated,
-                "Function {{ vars: vec!{:?}, params: vec!{:?}, arrow: {}, bind_this: {},
-                stack_locals: {}, is_async: {}, rest: {rest}, code: {{{start}",
-                f.vars, f.params, f.arrow, f.bind_this, f.stack_locals, f.is_async
+                "Function {{ globals: vec!{:?}, params: {}, registers: {}, arrow: {},
+                bind_this: {}, is_async: {}, rest: {}, code: {{{start}",
+                f.globals, f.params, f.registers, f.arrow, f.bind_this, f.is_async, f.rest
             )
             .unwrap();
             for op in f.code.iter() {
                 match op {
                     Op::Binary(b) => writeln!(generated, "Op::Binary(BinaryOperator::{b:?}),"),
+                    Op::Compute(b, left, right, to) => writeln!(
+                        generated,
+                        "Op::Compute(BinaryOperator::{b:?},Source::{left:?},Source::{right:?},{to:?}),"
+                    ),
+                    Op::Branch(b, left, right, when, to) => writeln!(
+                        generated,
+                        "Op::Branch(BinaryOperator::{b:?},Source::{left:?},Source::{right:?},{when},{to}),"
+                    ),
                     Op::Unary(u) => writeln!(generated, "Op::Unary(UnaryOperator::{u:?}),"),
                     Op::ShortCircuit(l, pc) => {
                         writeln!(generated, "Op::ShortCircuit(LogicalOperator::{l:?},{pc}),")

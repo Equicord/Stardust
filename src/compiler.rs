@@ -2,6 +2,7 @@ use crate::text::Str;
 use crate::{
     Error,
     bytecode::{Bytecode, Function, Op},
+    resolve::{Draft, resolve},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self, Expression as E, Statement as S};
@@ -53,16 +54,7 @@ fn compile_source(source: &str) -> Result<Parts> {
         return Err(Error::Syntax(error.to_string()));
     }
     let mut c = Compiler::default();
-    c.functions.push(Function {
-        vars: vec![],
-        params: vec![],
-        arrow: false,
-        bind_this: false,
-        stack_locals: false,
-        rest: None,
-        is_async: false,
-        code: vec![].into(),
-    });
+    c.functions.push(Draft::default());
     let mut body = &parsed.program.body[..];
     let last = if let Some((S::ExpressionStatement(stmt), rest)) = body.split_last() {
         body = rest;
@@ -88,9 +80,10 @@ fn compile_source(source: &str) -> Result<Parts> {
         c.code.push(Op::Undefined);
     }
     c.code.push(Op::Return);
-    c.functions[0].code = c.code.into();
+    c.functions[0].code = c.code;
     c.functions[0].vars = c.vars.into_iter().map(|s| c.strings.intern(s)).collect();
-    Ok((c.functions, c.strings, c.objects))
+    let functions = resolve(c.functions, c.strings.0.get_index_of("@switch"))?;
+    Ok((functions, c.strings, c.objects))
 }
 
 #[derive(Default)]
@@ -112,7 +105,7 @@ struct Compiler {
     vars: BTreeSet<String>,
     var_binding: bool,
     uses_this: bool,
-    functions: Vec<Function>,
+    functions: Vec<Draft>,
     code: Vec<Op>,
     depth: usize,
     loops: Vec<Loop>,
@@ -283,15 +276,7 @@ impl Compiler {
             } else {
                 self.code.push(Op::Undefined);
             }
-            if decl.kind.is_lexical()
-                && let ast::BindingPattern::BindingIdentifier(id) = &d.id
-            {
-                self.code.push(Op::Lexical(
-                    self.strings.intern(id.name.as_str()),
-                    !decl.kind.is_const(),
-                ));
-                continue;
-            }
+
             self.var_binding = decl.kind.is_var();
             self.binding(&d.id, !decl.kind.is_const())?;
             self.var_binding = false;
@@ -341,24 +326,6 @@ impl Compiler {
         Ok(block.breaks)
     }
 
-    fn next_iteration(&mut self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        self.code.extend(
-            names
-                .iter()
-                .map(|name| Op::Load(self.strings.intern(name.as_str()))),
-        );
-        self.code.extend([Op::Leave, Op::Enter]);
-        self.code.extend(
-            names
-                .iter()
-                .rev()
-                .map(|name| Op::Declare(self.strings.intern(name.as_str()), true)),
-        );
-    }
-
     fn exit(&mut self, exit: Exit) -> Result<()> {
         let target = match exit {
             Exit::Return => None,
@@ -398,9 +365,9 @@ impl Compiler {
                 return Err(unsupported("program size"));
             }
             self.code.extend((0..block.handlers).map(|_| Op::EndTry));
-            self.code.extend((0..block.scopes).map(|_| Op::Leave));
+            self.code.extend((0..block.scopes).map(|_| Op::Unwind));
             if i != target {
-                self.code.push(Op::Leave);
+                self.code.push(Op::Unwind);
             } else if exit == Exit::Break {
                 block.breaks.push(self.code.len());
             } else {
@@ -437,7 +404,7 @@ impl Compiler {
                 self.statements(&s.body)?
             }
             S::BlockStatement(s) => {
-                self.code.push(Op::Enter);
+                self.code.push(Op::Enter(0));
                 if let Some(l) = self.loops.last_mut() {
                     l.scopes += 1;
                 }
@@ -509,19 +476,12 @@ impl Compiler {
                 }
             }
             S::ForStatement(s) => {
-                self.code.push(Op::Enter);
-                let mut names = Vec::new();
+                self.code.push(Op::Enter(0));
+                let mut per_iteration = false;
                 if let Some(init) = &s.init {
                     if let ast::ForStatementInit::VariableDeclaration(d) = init {
                         self.variables(d)?;
-                        if d.kind == ast::VariableDeclarationKind::Let {
-                            for item in &d.declarations {
-                                for id in item.id.get_binding_identifiers() {
-                                    names.push(id.name.to_string());
-                                }
-                            }
-                            self.next_iteration(&names);
-                        }
+                        per_iteration = d.kind == ast::VariableDeclarationKind::Let;
                     } else {
                         self.expr(
                             init.as_expression()
@@ -529,6 +489,9 @@ impl Compiler {
                         )?;
                         self.code.push(Op::Pop);
                     }
+                }
+                if per_iteration {
+                    self.code.push(Op::Copy);
                 }
                 let start = self.code.len();
                 let end = if let Some(e) = &s.test {
@@ -538,7 +501,9 @@ impl Compiler {
                     None
                 };
                 let breaks = self.loop_body(&s.body)?;
-                self.next_iteration(&names);
+                if per_iteration {
+                    self.code.push(Op::Copy);
+                }
                 if let Some(e) = &s.update {
                     self.expr(e)?;
                     self.code.push(Op::Pop);
@@ -565,7 +530,7 @@ impl Compiler {
                         l.scopes += 1;
                     }
                     self.code.extend([
-                        Op::Enter,
+                        Op::Enter(0),
                         Op::Undefined,
                         Op::Declare(self.strings.intern(tag), true),
                     ]);
@@ -574,7 +539,7 @@ impl Compiler {
                 let catch = s.handler.as_ref().map(|_| self.jump(Op::Try(0)));
                 let count = usize::from(catch.is_some());
                 self.catches += count;
-                self.code.push(Op::Enter);
+                self.code.push(Op::Enter(0));
                 if let Some(l) = self.loops.last_mut() {
                     l.handlers += count;
                     l.scopes += 1;
@@ -590,7 +555,7 @@ impl Compiler {
                     self.code.push(Op::EndTry);
                     let end = self.jump(Op::Jump(0));
                     self.patch(catch);
-                    self.code.push(Op::Enter);
+                    self.code.push(Op::Enter(0));
                     if let Some(param) = &handler.param {
                         self.binding(&param.pattern, true)?;
                     } else {
@@ -616,7 +581,7 @@ impl Compiler {
                     self.patch(entry);
                     self.code.extend([
                         Op::Declare(self.strings.intern("@completion"), false),
-                        Op::Enter,
+                        Op::Enter(0),
                     ]);
                     if let Some(l) = self.loops.last_mut() {
                         l.scopes += 1;
@@ -674,12 +639,12 @@ impl Compiler {
                 }
                 self.code.push(Op::Number(0.0));
                 let start = self.jump(Op::Next(0));
-                self.code.push(Op::Enter);
+                self.code.push(Op::Enter(0));
                 self.var_binding = decl.kind.is_var();
                 self.binding(&decl.declarations[0].id, !decl.kind.is_const())?;
                 self.var_binding = false;
                 let breaks = self.loop_body(body)?;
-                self.code.extend([Op::Leave, Op::Jump(start)]);
+                self.code.extend([Op::Unwind, Op::Jump(start)]);
                 for branch in breaks {
                     self.patch(branch);
                 }
@@ -702,7 +667,7 @@ impl Compiler {
             S::SwitchStatement(s) => {
                 self.expr(&s.discriminant)?;
                 self.code.extend([
-                    Op::Enter,
+                    Op::Enter(0),
                     Op::Declare(self.strings.intern("@switch"), false),
                 ]);
                 self.loops.push(Loop {
@@ -857,6 +822,9 @@ impl Compiler {
         } else {
             None
         };
+        if !self.code.is_empty() {
+            self.code.push(Op::Enter(0));
+        }
         if let Some(class) = class {
             if class.heritage.is_some() {
                 let Some((S::ExpressionStatement(stmt), tail)) = body.split_first() else {
@@ -923,117 +891,17 @@ impl Compiler {
         self.var_binding = var_binding;
         let bind_this = !arrow && self.uses_this;
         self.uses_this = outer_this || (arrow && self.uses_this);
-        let mut code = std::mem::replace(&mut self.code, outer);
-        let vars: Vec<_> = std::mem::replace(&mut self.vars, vars)
-            .into_iter()
-            .collect();
-        let mut stack_locals = !is_async && rest.is_none();
-        let mut slots = HashMap::new();
-        for name in bind_this
-            .then_some("this")
-            .into_iter()
-            .chain(params.iter().chain(&rest).chain(&vars).map(String::as_str))
-        {
-            let index = slots.len();
-            if slots.entry(name).or_insert((index, name != "this")).0 != index {
-                stack_locals = false;
-            }
-        }
-        let mut direct = true;
-        for op in &code {
-            match op {
-                Op::Lexical(name, _) if slots.contains_key(self.strings.0[*name].as_ref()) => {
-                    direct = false;
-                    stack_locals = false;
-                }
-                Op::Declare(..) | Op::Enter => {
-                    direct = false;
-                    stack_locals = false;
-                }
-                Op::Closure(_) | Op::Await => stack_locals = false,
-                _ => {}
-            }
-        }
-        if !direct {
-            for op in &code {
-                if let Op::Declare(name, _) | Op::Lexical(name, _) = op {
-                    slots.remove(self.strings.0[*name].as_ref());
-                }
-            }
-        }
-        for op in &mut code {
-            if direct && let Op::Lexical(name, mutable) = *op {
-                let index = slots.len();
-                slots.insert(self.strings.0[name].as_ref(), (index, mutable));
-            }
-            if direct && let Op::Closure(child) = *op {
-                let inner = self.functions[child].code.to_mut();
-                if !inner
-                    .iter()
-                    .any(|op| matches!(op, Op::Enter | Op::Declare(..) | Op::Lexical(..)))
-                {
-                    for read in inner {
-                        if let Op::Load(name) = *read
-                            && let Some(&(slot, _)) = slots.get(self.strings.0[name].as_ref())
-                        {
-                            *read = Op::LoadOuter(slot);
-                        }
-                    }
-                }
-            }
-            let (Op::Load(name) | Op::TypeofName(name) | Op::Store(name)) = *op else {
-                continue;
-            };
-            let Some(&(slot, mutable)) = slots.get(self.strings.0[name].as_ref()) else {
-                continue;
-            };
-            *op = match op {
-                Op::Load(_) => Op::LoadLocal(slot),
-                Op::TypeofName(_) => Op::TypeofLocal(slot),
-                Op::Store(_) if mutable => Op::StoreLocal(slot),
-                _ => {
-                    stack_locals = false;
-                    continue;
-                }
-            };
-        }
-        if stack_locals && slots.len() <= u16::MAX as usize {
-            for pc in 0..code.len() {
-                let Op::LoadLocal(left) = code[pc] else {
-                    continue;
-                };
-                code[pc] = match &code[pc + 1..] {
-                    [Op::JumpFalse(_) | Op::JumpTrue(_), ..]
-                    | [Op::StoreLocal(_), Op::Pop, ..]
-                    | [Op::LoadLocal(_), Op::Call(_) | Op::Invoke(_), ..] => Op::RegisterLoad(left),
-                    [right, Op::Binary(operator), rest @ ..]
-                        if !matches!(operator, B::In | B::Instanceof) =>
-                    {
-                        let right = match right {
-                            Op::LoadLocal(slot) => Some(*slot as u16),
-                            Op::Number(_) => None,
-                            _ => continue,
-                        };
-                        let dest = match rest {
-                            [Op::StoreLocal(slot), Op::Pop, ..] => Some(*slot as u16),
-                            _ => None,
-                        };
-                        Op::RegisterBinary(left as u16, right, dest)
-                    }
-                    _ => continue,
-                };
-            }
-        }
+        let code = std::mem::replace(&mut self.code, outer);
+        let vars = std::mem::replace(&mut self.vars, vars);
         self.code.push(Op::Closure(self.functions.len()));
-        self.functions.push(Function {
+        self.functions.push(Draft {
             vars: vars.into_iter().map(|s| self.strings.intern(s)).collect(),
+            this: bind_this.then(|| self.strings.intern("this")),
             params: params.into_iter().map(|s| self.strings.intern(s)).collect(),
-            arrow,
-            bind_this,
-            stack_locals,
-            is_async,
             rest: rest.map(|s| self.strings.intern(s)),
-            code: code.into(),
+            arrow,
+            is_async,
+            code,
         });
         self.depth -= 1;
         Ok(())

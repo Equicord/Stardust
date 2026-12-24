@@ -133,6 +133,22 @@ impl Value {
         })
     }
 
+    pub(crate) fn numeric(op: BinaryOperator, x: f64, y: f64) -> Result<Self, Error> {
+        use BinaryOperator::*;
+        Ok(match op {
+            Addition => Self::Number(x + y),
+            Subtraction => Self::Number(x - y),
+            Multiplication => Self::Number(x * y),
+            LessThan => Self::Bool(x < y),
+            LessEqualThan => Self::Bool(x <= y),
+            GreaterThan => Self::Bool(x > y),
+            GreaterEqualThan => Self::Bool(x >= y),
+            StrictEquality => Self::Bool(x == y),
+            StrictInequality => Self::Bool(x != y),
+            _ => return Self::Number(x).binary(op, Self::Number(y)),
+        })
+    }
+
     pub(crate) fn binary(self, op: BinaryOperator, rhs: Self) -> Result<Self, Error> {
         use BinaryOperator::*;
         use Value::*;

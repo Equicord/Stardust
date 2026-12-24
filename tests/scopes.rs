@@ -238,3 +238,105 @@ fn register_loads_keep_fallbacks_and_jump_targets() {
         Value::Number(42.)
     );
 }
+
+#[test]
+fn closures_capture_each_loop_iteration() {
+    for (source, expected) in [
+        (
+            "const f=[];for(let i=0;i<3;i++)f.push(()=>i);f.map(g=>g()).join()",
+            "0,1,2",
+        ),
+        (
+            "const f=[];for(let i=0;i<4;i++){if(i===1)continue;f.push(()=>i);i+=0}f.map(g=>g()).join()",
+            "0,2,3",
+        ),
+        (
+            "function r(){const f=[];for(let i=0;i<3;i++){f.push(()=>i++)}f[0]();return f.map(g=>g())}r().join()",
+            "1,1,2",
+        ),
+        (
+            "function r(){const f=[];for(const x of [1,2,3,4]){const y=x*2;if(x===2)continue;if(x===4)break;f.push(()=>x+y)}const z=9;return [...f.map(g=>g()),(()=>z)()]}r().join()",
+            "3,9,9",
+        ),
+        (
+            "function r(){let out=[];for(const a of [1,2]){let k=a;const f=()=>k;for(const b of [3,4]){const h=()=>b+k;if(b===4)break;out.push(h())}out.push(f())}return out}r().join()",
+            "4,1,5,2",
+        ),
+        (
+            "function r(){let out=[];for(let i=0;i<3;i++){switch(i){case 1:{const q=i;out.push((()=>q)());continue}default:let w=i;out.push((()=>w+10)())}out.push(i)}return out}r().join()",
+            "10,0,1,12,2",
+        ),
+    ] {
+        assert_eq!(eval(source), Value::String(expected.into()), "{source}");
+    }
+}
+
+#[test]
+fn variables_cannot_be_read_before_their_declaration() {
+    for source in [
+        "function f(){x;let x=1}f()",
+        "function f(){x=2;let x=1}f()",
+        "function f(){let x=x+1}f()",
+        "function f(){typeof x;let x=1}f()",
+        "function f(){const g=()=>x;g();let x=1}f()",
+        "function f(){const g=()=>{x=2};g();let x=1}f()",
+        "function f(n){switch(n){case 0:let x=1;break;case 1:return x}}f(1)",
+        "function f(n){switch(n){case 0:let x=1;break;case 1:x=3}}f(1)",
+        "const x=1;function f(){{x;const x=2}}f()",
+    ] {
+        let error = Sandbox::new(Limits::default())
+            .unwrap()
+            .eval(source)
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Script(m) if m == "x is not defined"),
+            "{source}: {error:?}"
+        );
+    }
+    for source in [
+        "function f(){const x=1;x=2}f()",
+        "function f(){const x=1;(()=>{x=2})()}f()",
+        "function f(){for(const x=0;x<2;x++);}f()",
+    ] {
+        let error = Sandbox::new(Limits::default())
+            .unwrap()
+            .eval(source)
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Script(m) if m == "cannot assign to x"),
+            "{source}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn registers_survive_await_try_and_getters() {
+    for (source, expected) in [
+        (
+            "async function f(a,...r){let s=a;for(let i=0;i<r.length;i++){const v=await r[i];s+=v;try{if(i===1)throw i;s+='.'}catch(e){s+=await e}finally{s+='!'}}const g=()=>s+a;return g()}f('a','b','c',Promise.resolve('d'))",
+            "ab.!c1!d.!a",
+        ),
+        (
+            "function f(a,a){let b=a;{let b=a+1;{let c=b;a=c}}return [a,b].join()}f(1,2)",
+            "3,2",
+        ),
+        (
+            "function f(x){const o={get v(){return x},m(){return this.v+x}};x=o.m();return o.v}f('a')",
+            "aa",
+        ),
+        (
+            "function f(){let s='';for(const x of ['a','b','c']){try{if(x==='b')continue;s+=x;if(x==='c')return s+x}finally{s+='-'}}}f()",
+            "a--cc",
+        ),
+        (
+            "function f(s){const t=s;s+='x';s+=s;s=t+s;return s+t}f('a')",
+            "aaxaxa",
+        ),
+        (
+            "function f(a=1,{b}={b:a+1},[c]=[b+1]){let d=a+b+c;var a;return [a,b,c,d,()=>d].slice(0,4).join()}f()",
+            "1,2,3,6",
+        ),
+    ] {
+        assert_eq!(eval(source), Value::String(expected.into()), "{source}");
+    }
+}

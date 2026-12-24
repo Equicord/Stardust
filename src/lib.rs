@@ -4,6 +4,7 @@ mod bytecode;
 mod compiler;
 pub mod files;
 pub mod loader;
+mod resolve;
 mod storage;
 mod text;
 mod value;
@@ -22,7 +23,7 @@ use std::{
 };
 
 mod cache {
-    use crate::bytecode::{Bytecode, Function, Op};
+    use crate::bytecode::{Bytecode, Function, Op, Source};
     use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
     fn names(input: &[&str]) -> Box<[crate::Str]> {
@@ -125,8 +126,8 @@ impl Program {
                 std::borrow::Cow::Borrowed(code) => code.len(),
                 std::borrow::Cow::Owned(code) => code.capacity(),
             };
-            bytes += instructions * size_of::<Op>()
-                + (function.params.capacity() + function.vars.capacity()) * size_of::<usize>();
+            bytes +=
+                instructions * size_of::<Op>() + function.globals.capacity() * size_of::<usize>();
             for op in function.code.iter() {
                 if matches!(op, Op::BigInt(_)) {
                     bytes += size_of::<i128>();
