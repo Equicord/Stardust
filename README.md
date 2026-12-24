@@ -13,7 +13,15 @@ cargo test --locked
 
 The [loader example](examples/loader.rs) starts one worker process per plugin. Each plugin has its own heap, instruction budget and deadline. File access requires explicit permission from the host.
 
-Compile untrusted source in a worker, not with `Program::compile` in your own process. Deeply nested source close to the 1 MiB limit can use about 700 MiB of stack. On Windows, the worker cannot write files, start processes or use more than 256 MiB of memory. On Linux, it cannot open files, start processes or use the network, and the memory limit starts after compilation. Other platforms have no such limits.
+Compile untrusted source in a worker, not with `Program::compile` in your own process. Deeply nested source close to the 1 MiB limit can use about 700 MiB of stack. The worker closes if its source is nested too deeply.
+
+| Platform | Worker limits |
+| --- | --- |
+| Windows | No access to your files or the network, no new processes, 256 MiB of memory. It can still read Windows and Program Files. The first start adds an app container profile named `Stardust.Worker`. |
+| Linux | No access to files or the network, no new processes, 256 MiB of memory. |
+| macOS | No access to files or the network, no new processes. Memory is not limited. Not yet tested on a Mac. |
+
+Other platforms have no such limits.
 
 From Rust, use `Worker::call` for JSON or `Worker::call_bytes` for binary data. Both wait for promises within the call deadline. Cancelling a call through `Worker::cancellation_handle()` closes the worker.
 
