@@ -216,3 +216,19 @@ fn json_conversion_is_charged_to_the_heap() {
         Value::String(r#"caught{"a":true,"b":[1,null,"x"]}"#.into())
     );
 }
+
+#[test]
+fn replaced_extra_hooks_run_after_the_plugin_hook() {
+    let bundle = Program::compile(
+        "globalThis.extraHooks={gatewayBefore:{X(){return 'old'}}};
+        definePlugin({gatewayBefore:{X(){globalThis.extraHooks={gatewayBefore:{X(){return 'new'}}}}}})",
+    )
+    .unwrap();
+    let mut plugin = Plugin::load(sandbox(), &bundle).unwrap();
+    assert_eq!(
+        plugin
+            .before("X", &json!({}), Duration::from_secs(1))
+            .unwrap(),
+        Some(json!("new"))
+    );
+}

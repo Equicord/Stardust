@@ -1183,7 +1183,6 @@ impl Sandbox {
         if timeout.is_zero() {
             return Err(Error::Timeout);
         }
-        let extra = self.heap.property(&Value::Ref(0), "extraHooks")?;
         let wildcard = self
             .wildcards
             .iter()
@@ -1192,8 +1191,13 @@ impl Sandbox {
             .map_or_else(|| Some("*".to_owned()), |(_, target)| target.clone());
         let mut answer = None;
         for key in std::iter::once(event).chain(wildcard.as_deref().filter(|key| *key != event)) {
-            for owner in [receiver, &extra] {
-                let hooks = self.heap.property(owner, group)?;
+            for shared in [false, true] {
+                let owner = if shared {
+                    self.heap.property(&Value::Ref(0), "extraHooks")?
+                } else {
+                    receiver.clone()
+                };
+                let hooks = self.heap.property(&owner, group)?;
                 let Value::Ref(id) = self.heap.property(&hooks, key)? else {
                     continue;
                 };
