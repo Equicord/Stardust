@@ -4,7 +4,7 @@ use crate::{
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self, Expression as E, Statement as S};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use oxc_syntax::operator::{
     BinaryOperator as B, LogicalOperator as L, UnaryOperator as U, UpdateOperator,
@@ -18,8 +18,36 @@ fn unsupported(feature: &str) -> Error {
 }
 
 pub(crate) fn compile(source: &str) -> Result<Bytecode> {
+    // Oxc recurses without a limit and needs up to 5 KiB of stack per source byte.
+    let stack = source
+        .len()
+        .saturating_mul(16 << 10)
+        .saturating_add(4 << 20);
+    let (functions, strings, objects) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn_scoped(scope, || compile_source(source))
+            .map_err(|_| unsupported("source size"))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })?;
+    Ok(Bytecode {
+        functions: functions.into(),
+        strings: strings.0.into_iter().map(Into::into).collect(),
+        objects: objects.into(),
+    })
+}
+
+type Parts = (Vec<Function>, Strings, Vec<Box<[usize]>>);
+
+fn compile_source(source: &str) -> Result<Parts> {
     let arena = Allocator::default();
-    let parsed = Parser::new(&arena, source, SourceType::script()).parse();
+    let parsed = Parser::new(&arena, source, SourceType::script())
+        .with_options(ParseOptions {
+            preserve_parens: false,
+            ..ParseOptions::default()
+        })
+        .parse();
     if let Some(error) = parsed.diagnostics.first() {
         return Err(Error::Syntax(error.to_string()));
     }
@@ -61,15 +89,11 @@ pub(crate) fn compile(source: &str) -> Result<Bytecode> {
     c.code.push(Op::Return);
     c.functions[0].code = c.code.into();
     c.functions[0].vars = c.vars.into_iter().map(|s| c.strings.intern(s)).collect();
-    Ok(Bytecode {
-        functions: c.functions.into(),
-        strings: c.strings.0.into_iter().collect(),
-        objects: c.objects.into(),
-    })
+    Ok((c.functions, c.strings, c.objects))
 }
 
 #[derive(Default)]
-struct Strings(indexmap::IndexSet<std::rc::Rc<str>>);
+struct Strings(indexmap::IndexSet<Box<str>>);
 
 impl Strings {
     fn intern(&mut self, text: impl AsRef<str>) -> usize {
@@ -1066,8 +1090,6 @@ impl Compiler {
             let op = self.arguments(&call.arguments, bound)?;
             self.code.push(op);
             false
-        } else if let E::ParenthesizedExpression(group) = expr {
-            self.access(&group.expression, as_callee, exits)?
         } else if matches!(expr, E::ChainExpression(_)) {
             return Err(unsupported("chain element"));
         } else {
@@ -1512,7 +1534,6 @@ impl Compiler {
                             None,
                         )?,
                     },
-                    E::ParenthesizedExpression(v) => self.expr(&v.expression)?,
                     E::LogicalExpression(v) => {
                         self.expr(&v.left)?;
                         let end = self.logical_rhs(v.operator, &v.right)?;

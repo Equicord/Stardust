@@ -98,7 +98,7 @@ fn source_and_nesting_limits_leave_the_vm_usable() {
         Err(Error::HeapLimit)
     ));
     for depth in [64, 80, 96] {
-        let source = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let source = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
         assert!(matches!(vm.eval(&source), Err(Error::Unsupported(_))));
     }
     assert_eq!(vm.eval("21*2").unwrap(), Value::Number(42.));
@@ -166,4 +166,24 @@ fn retained_data_exhausts_a_fixed_budget() {
         }
     }
     panic!("retained buffers exceeded the guest heap");
+}
+
+#[test]
+fn deeply_nested_source_is_rejected_without_overflowing_the_stack() {
+    for unit in ["(", "[", "!", "a=>", "`${", "if(a);else ", "[("] {
+        let source = unit.repeat(20_000);
+        assert!(Program::compile(&source).is_err(), "{unit}");
+    }
+    let source = format!("{}42{}", "(".repeat(20_000), ")".repeat(20_000));
+    assert_eq!(sandbox().eval(&source).unwrap(), Value::Number(42.));
+}
+
+#[test]
+fn parentheses_keep_optional_chain_boundaries_and_receivers() {
+    let mut vm = sandbox();
+    assert_eq!(
+        vm.eval("const o={n:3,f(){return this?.n}}; let t=0; try { (o.x?.y).z } catch(e) { t=1 } [o.x?.y.z===undefined,t,(o.f)(),(o?.f)(),(((o))).n,(0,o.f)()===undefined,(1+2)*3,(-2)**2].join()")
+            .unwrap(),
+        Value::String("true,1,3,3,3,true,9,4".into())
+    );
 }
