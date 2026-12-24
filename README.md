@@ -24,11 +24,11 @@ Run these PowerShell commands from Stardust with Equicord-2 in `../Equicord-2` a
 ```powershell
 $plugins = "../Equicord-2/dist/plugins"
 $prelude = "../Equicord-2/crates/equicord-loader/src/bridge/stardust/prelude.js"
-'{"t":"USER_SETTINGS_UPDATE","d":{"animate_emoji":false}}' |
-    cargo run --locked --example loader -- target/debug/stardust-worker.exe $prelude "$plugins/alwaysAnimate.js"
+'{"t":"READY","d":{"user":{"flags":16}}}' |
+    cargo run --locked --example loader -- target/debug/stardust-worker.exe $prelude "$plugins/experiments.js"
 ```
 
-AlwaysAnimate changes `animate_emoji` to `true`. The loader reads one JSON packet per line and prints the resulting packet or `null` if a plugin drops it.
+Experiments changes `flags` to `17`. The loader reads one JSON packet per line and prints the resulting packet or `null` if a plugin drops it.
 
 ### Profile-guided builds
 
@@ -40,7 +40,7 @@ Stardust precompiles its built-ins. To embed plugin source and bytecode too, set
 
 ```powershell
 $env:STARDUST_PRECOMPILE = @(
-    "../Equicord-2/dist/plugins/alwaysAnimate.js"
+    "../Equicord-2/dist/plugins/experiments.js"
     "../Equicord-2/dist/plugins/imageLink.js"
 ) -join [IO.Path]::PathSeparator
 cargo build --locked --release --bin stardust-worker

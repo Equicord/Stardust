@@ -22,11 +22,11 @@ try {
     $prelude = ("fetch", "prelude", "optional" | ForEach-Object {
         Get-Content "$bridge/$_.js" -Raw -Encoding utf8
     }) -join "`n"
-    foreach ($name in "alwaysAnimate", "experiments", "imageLink") {
+    foreach ($name in "iLoveSpam", "experiments", "imageLink") {
         $source = Get-Content "$Equicord/dist/plugins/$name.js" -Raw -Encoding utf8
         $load = ConvertTo-Json -Compress -Depth 5 -InputObject @("load", $source, @(@{}, @(), $prelude))
         $event = switch ($name) {
-            "alwaysAnimate" { '["before","USER_SETTINGS_UPDATE",{"animate_emoji":false,"animate_stickers":2}]' }
+            "iLoveSpam" { '["before","USER_UPDATE",{"flags":1048580,"public_flags":1048576}]' }
             "experiments" { '["before","READY",{"user":{"flags":16}}]' }
             "imageLink" { '["before","MESSAGE_CREATE",{"content":"https://example.invalid/image.png","embeds":[{"type":"image","url":"https://example.invalid/image.png"}],"attachments":[],"author":{"id":"1"}}]' }
         }

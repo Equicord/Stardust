@@ -22,7 +22,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut retried = 0;
     let mut total = 0;
     let mut checks=[
-        ("alwaysAnimate", "USER_SETTINGS_UPDATE", json!({"animate_emoji":false,"animate_stickers":2}),json!({"animate_emoji":true,"animate_stickers":0})),
         ("experiments","READY", json!({"user":{"flags":16}}),json!({"user":{"flags":17}})),
         ("iLoveSpam","USER_UPDATE", json!({"flags":1048580,"public_flags":1048576}),json!({"flags":4,"public_flags":0})),
         ("disableCameras","READY",json!({"user":{"id":"me"},"guilds":[{"voice_states":[{"user_id":"me","self_video":true},{"user_id":"other","self_video":true}]}]}),json!({"user":{"id":"me"},"guilds":[{"voice_states":[{"user_id":"me","self_video":true},{"user_id":"other","self_video":false}]}]})),
