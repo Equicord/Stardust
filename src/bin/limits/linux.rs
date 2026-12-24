@@ -7,9 +7,29 @@ use std::{collections::BTreeMap, io};
 const MEMORY_LIMIT: libc::rlim_t = 256 << 20;
 
 pub(super) fn install() -> io::Result<()> {
-    let argument = |index, operator, value| {
-        SeccompCondition::new(index, SeccompCmpArgLen::Qword, operator, value)
-            .and_then(|condition| SeccompRule::new(vec![condition]))
+    // Every other glibc arena reserves 64 MiB, which counts towards the limit.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+    let limit = libc::rlimit {
+        rlim_cur: MEMORY_LIMIT,
+        rlim_max: MEMORY_LIMIT,
+    };
+    if unsafe {
+        libc::setrlimit(libc::RLIMIT_AS, &limit) != 0
+            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+    } {
+        return Err(io::Error::last_os_error());
+    }
+    let rule = |conditions: Vec<(u8, SeccompCmpOp, u64)>| {
+        conditions
+            .into_iter()
+            .map(|(index, operator, value)| {
+                SeccompCondition::new(index, SeccompCmpArgLen::Qword, operator, value)
+            })
+            .collect::<Result<_, _>>()
+            .and_then(SeccompRule::new)
             .map_err(io::Error::other)
     };
     let threads = libc::CLONE_THREAD as u64;
@@ -51,9 +71,15 @@ pub(super) fn install() -> io::Result<()> {
     );
     allowed.insert(
         libc::SYS_clone,
-        vec![argument(0, SeccompCmpOp::MaskedEq(threads), threads)?],
+        vec![rule(vec![(0, SeccompCmpOp::MaskedEq(threads), threads)])?],
     );
-    allowed.insert(libc::SYS_prlimit64, vec![argument(0, SeccompCmpOp::Eq, 0)?]);
+    allowed.insert(
+        libc::SYS_prlimit64,
+        vec![rule(vec![
+            (0, SeccompCmpOp::Eq, 0),
+            (2, SeccompCmpOp::Eq, 0),
+        ])?],
+    );
     let filter: BpfProgram = SeccompFilter::new(
         allowed,
         SeccompAction::Errno(libc::ENOSYS as u32),
@@ -67,22 +93,10 @@ pub(super) fn install() -> io::Result<()> {
     seccompiler::apply_filter(&filter).map_err(io::Error::other)
 }
 
-pub(super) fn cap_memory() -> io::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: MEMORY_LIMIT,
-        rlim_max: MEMORY_LIMIT,
-    };
-    match unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 #[test]
 fn restrictions_block_files_network_processes_and_memory() {
     if std::env::var_os("STARDUST_LIMIT_TEST").is_some() {
         install().unwrap();
-        cap_memory().unwrap();
         let exe = std::env::args_os().next().unwrap();
         assert!(std::fs::File::open(&exe).is_err());
         assert!(std::net::UdpSocket::bind("127.0.0.1:0").is_err());
@@ -92,6 +106,45 @@ fn restrictions_block_files_network_processes_and_memory() {
                 .try_reserve_exact(MEMORY_LIMIT as usize)
                 .is_err()
         );
+        for (flags, seal) in [
+            (libc::MAP_PRIVATE, false),
+            (libc::MAP_PRIVATE, true),
+            (libc::MAP_PRIVATE | libc::MAP_GROWSDOWN, false),
+            (libc::MAP_SHARED, false),
+        ] {
+            let size = 16 << 20;
+            let blocks: Vec<_> = (0..MEMORY_LIMIT as usize / size)
+                .map_while(|_| unsafe {
+                    let block = libc::mmap(
+                        std::ptr::null_mut(),
+                        size,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        flags | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    if seal && block != libc::MAP_FAILED {
+                        assert_eq!(libc::mprotect(block, size, libc::PROT_READ), 0);
+                    }
+                    (block != libc::MAP_FAILED).then_some(block)
+                })
+                .collect();
+            assert!(
+                blocks.len() < MEMORY_LIMIT as usize / size,
+                "{flags} {seal}"
+            );
+            for block in blocks {
+                assert_eq!(unsafe { libc::munmap(block, size) }, 0);
+            }
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
+        assert_eq!(limit.rlim_max, MEMORY_LIMIT);
+        assert_ne!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
         std::thread::spawn(|| ()).join().unwrap();
     } else {
         assert!(

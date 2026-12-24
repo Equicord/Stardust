@@ -40,7 +40,7 @@ fn main() {
     let mut generated =
         String::from("pub(super) fn precompiled(source: &str) -> Option<Bytecode> {\n");
     for source in sources {
-        let code = match compiler::compile(&source) {
+        let code = match compiler::compile(&source, usize::MAX) {
             Ok(code) => code,
             Err(Error::Syntax(reason) | Error::Unsupported(reason)) => panic!("{reason}"),
             Err(Error::InvalidBytecode) => panic!("invalid bytecode"),

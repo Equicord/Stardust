@@ -221,3 +221,90 @@ fn overlapping_subscriptions_keep_first_active_order() {
     worker.after("MOVE", &json!({}), TIMEOUT).unwrap();
     assert!(!worker.subscriptions_changed);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::zombie_processes)]
+fn hostile_source_stays_within_the_memory_limit() {
+    use std::{
+        io::{Read, Write},
+        os::unix::process::ExitStatusExt,
+        process::{Command, ExitStatus, Stdio},
+    };
+    let size = (1 << 20) - 64;
+    let mut sources: Vec<_> = [
+        "(",
+        "[",
+        "!",
+        "- ",
+        "a=>",
+        "`${",
+        "{",
+        "a(",
+        "a?a:",
+        "if(a);else ",
+        "x={a:",
+        "()=>{",
+    ]
+    .iter()
+    .map(|unit| unit.repeat(size / unit.len()))
+    .collect();
+    for (open, close) in [
+        ("(", ")"),
+        ("[", "]"),
+        ("{", "}"),
+        ("()=>{", "}"),
+        ("`${", "}`"),
+    ] {
+        let depth = size / (open.len() + close.len());
+        sources.push(format!("{}1{}", open.repeat(depth), close.repeat(depth)));
+    }
+    sources.push(format!("x=[{}]", "a=>a,".repeat(size / 5)));
+    for source in sources {
+        let mut child = Command::new(WORKER)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut frame = serde_json::to_vec(&json!(["load", source, [{}, [], ""]])).unwrap();
+        frame.push(b'\n');
+        child.stdin.take().unwrap().write_all(&frame).unwrap();
+        let mut reply = String::new();
+        let mut output = child.stdout.take().unwrap();
+        output.read_to_string(&mut reply).unwrap();
+        let mut status = 0;
+        let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+        let pid = child.id() as i32;
+        assert_eq!(unsafe { libc::wait4(pid, &mut status, 0, &mut usage) }, pid);
+        let form = &source[..12];
+        assert!(
+            usage.ru_maxrss <= 256 << 10,
+            "{form} used {} KiB",
+            usage.ru_maxrss
+        );
+        if reply.is_empty() {
+            assert!(!ExitStatus::from_raw(status).success(), "{form}");
+        } else {
+            assert!(reply.starts_with(r#"{"error":"#), "{form} {reply}");
+        }
+    }
+}
+
+#[test]
+fn large_source_loads() {
+    let mut source = String::new();
+    while source.len() < 1_000_000 {
+        source += &format!(
+            "function f{}(a,b){{const o={{a,b,list:[a,b]}};if(a>b)return o.list.map(v=>v*2+`${{a}}`.length);return o.a}}\n",
+            source.len()
+        );
+    }
+    source += "definePlugin({gatewayBefore:{READY(d){return {n:f0(d.n,2)}}}})";
+    let mut worker = Worker::start(Path::new(WORKER), &source, &json!({}), TIMEOUT).unwrap();
+    assert_eq!(
+        worker.before("READY", &json!({"n":1}), TIMEOUT).unwrap(),
+        Some(json!({"n":1}))
+    );
+}

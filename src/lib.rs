@@ -42,7 +42,7 @@ mod cache {
         }
         for source in sources {
             let cached = precompiled(&source).unwrap();
-            let compiled = crate::compiler::compile(&source).unwrap();
+            let compiled = crate::compiler::compile(&source, usize::MAX).unwrap();
             assert_eq!(format!("{cached:?}"), format!("{compiled:?}"));
         }
         assert!(precompiled(&format!("{builtins}\n")).is_none());
@@ -101,12 +101,16 @@ pub struct Program(Rc<bytecode::Bytecode>, usize);
 
 impl Program {
     pub fn compile(source: &str) -> Result<Self, Error> {
+        Self::compile_with_stack(source, usize::MAX)
+    }
+
+    pub fn compile_with_stack(source: &str, max_stack: usize) -> Result<Self, Error> {
         if source.len() > 1024 * 1024 {
             return Err(Error::HeapLimit);
         }
         let code = match cache::precompiled(source) {
             Some(code) => code,
-            None => compiler::compile(source)?,
+            None => compiler::compile(source, max_stack)?,
         };
         let functions = &code.functions;
         let mut bytes = functions.len() * size_of::<Function>();

@@ -15,6 +15,11 @@ mod limits;
 mod limits;
 
 const TIMER_REST: u32 = 4;
+const COMPILE_STACK: usize = if cfg!(target_os = "linux") {
+    16 << 20
+} else {
+    usize::MAX
+};
 
 fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Result<()> {
     let Some(old) = previous else { return Ok(()) };
@@ -162,7 +167,8 @@ fn main() -> io::Result<()> {
                     let mut sandbox =
                         Sandbox::new(Limits::default())?.with_registration_budget(4_000_000);
                     if !prelude.is_empty() {
-                        sandbox = sandbox.with_prelude(&Program::compile(prelude)?);
+                        sandbox = sandbox
+                            .with_prelude(&Program::compile_with_stack(prelude, COMPILE_STACK)?);
                     }
                     for grant in grants {
                         let method = grant.as_str().ok_or(Error::Closed)?;
@@ -209,9 +215,7 @@ fn main() -> io::Result<()> {
                             }
                         })?;
                     }
-                    let program = Program::compile(source)?;
-                    #[cfg(target_os = "linux")]
-                    limits::cap_memory().map_err(|e| Error::Host(e.to_string()))?;
+                    let program = Program::compile_with_stack(source, COMPILE_STACK)?;
                     let mut loaded =
                         Plugin::load_with_settings(sandbox, &program, settings, &json!({}))?;
                     if cmd == "loadWatchingSettings" {

@@ -19,12 +19,13 @@ fn unsupported(feature: &str) -> Error {
     Error::Unsupported(feature.into())
 }
 
-pub(crate) fn compile(source: &str) -> Result<Bytecode> {
+pub(crate) fn compile(source: &str, max_stack: usize) -> Result<Bytecode> {
     // Oxc recurses without a limit and needs up to 5 KiB of stack per source byte.
     let stack = source
         .len()
         .saturating_mul(16 << 10)
-        .saturating_add(4 << 20);
+        .saturating_add(4 << 20)
+        .min(max_stack);
     let (functions, strings, objects) = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(stack)
