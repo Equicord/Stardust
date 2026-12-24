@@ -10,6 +10,9 @@ use std::{
 
 #[cfg(windows)]
 mod limits;
+#[cfg(target_os = "linux")]
+#[path = "limits/linux.rs"]
+mod limits;
 
 fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Result<()> {
     let Some(old) = previous else { return Ok(()) };
@@ -62,7 +65,7 @@ impl Requests {
 }
 
 fn main() -> io::Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     limits::install()?;
     let requests = Rc::new(Requests::default());
     let pending = Rc::new(Cell::new(None));
@@ -194,12 +197,11 @@ fn main() -> io::Result<()> {
                             }
                         })?;
                     }
-                    let mut loaded = Plugin::load_with_settings(
-                        sandbox,
-                        &Program::compile(source)?,
-                        settings,
-                        &json!({}),
-                    )?;
+                    let program = Program::compile(source)?;
+                    #[cfg(target_os = "linux")]
+                    limits::cap_memory().map_err(|e| Error::Host(e.to_string()))?;
+                    let mut loaded =
+                        Plugin::load_with_settings(sandbox, &program, settings, &json!({}))?;
                     if cmd == "loadWatchingSettings" {
                         let mut baseline = loaded.settings_defaults()?;
                         if let (Some(defaults), Some(current)) =
