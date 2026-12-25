@@ -18,6 +18,8 @@ mod buffers;
 mod collections;
 #[path = "date.rs"]
 mod date;
+#[path = "errors.rs"]
+mod errors;
 #[path = "extra.rs"]
 mod extra;
 #[path = "fields.rs"]
@@ -70,8 +72,23 @@ const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 512;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
-const BUILTINS: [&str; 8] = [
-    "Array", "String", "Number", "Promise", "Date", "Map", "Set", "Function",
+const BUILTINS: [&str; 16] = [
+    "Array",
+    "String",
+    "Number",
+    "Promise",
+    "Date",
+    "Map",
+    "Set",
+    "Function",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+    "AggregateError",
 ];
 const ARRAY: usize = 0;
 const STRING: usize = 1;
@@ -81,6 +98,7 @@ const DATE: usize = 4;
 const MAP: usize = 5;
 const SET: usize = 6;
 const FUNCTION: usize = 7;
+const ERROR: usize = 8;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -89,7 +107,7 @@ enum Kind {
     Global,
     Env(usize, Vec<Option<Value>>),
     Object,
-    Class(usize, usize),
+    Class(usize, usize, usize),
     Instance(usize),
     Array(Array),
     Closure(Program, usize, usize),
@@ -255,6 +273,9 @@ impl Heap {
                 }
                 Kind::Object | Kind::Map(_) if !self.node(*id)?.fields.contains("toString") => {
                     "[object Object]".into()
+                }
+                Kind::Instance(_) if self.descends(*id, self.prototypes[ERROR])? => {
+                    return self.append_error(*id, out, parents, fuel);
                 }
                 _ => value.text()?,
             }
@@ -920,8 +941,8 @@ impl Heap {
             if let Kind::Instance(class) = node.kind {
                 todo.push(class)
             }
-            if let Kind::Class(ctor, methods) = node.kind {
-                todo.extend([ctor, methods])
+            if let Kind::Class(ctor, methods, parent) = node.kind {
+                todo.extend([ctor, methods, parent])
             }
             if let Kind::Native(_, Some(id)) | Kind::Loop(_, _, Some(id)) = node.kind {
                 todo.push(id);
@@ -1192,6 +1213,7 @@ impl Sandbox {
         };
         let global = heap.alloc(Kind::Global)?;
         heap.function_prototype()?;
+        heap.errors()?;
         let object = heap.alloc(Kind::Object)?;
         let freeze = heap.alloc(Kind::Freeze)?;
         heap.put(global, "Object", Value::Ref(object), false)?;
@@ -1798,11 +1820,8 @@ impl Sandbox {
             match &self.heap.node(id)?.kind {
                 Kind::Promise(Ok(v)) => v.clone(),
                 Kind::Promise(Err(v)) => {
-                    return Err(Error::Script(
-                        v.text()
-                            .unwrap_or_else(|_| "promise rejected".into())
-                            .into(),
-                    ));
+                    let text = self.heap.thrown_text(v, "promise rejected");
+                    return Err(Error::Script(text.into()));
                 }
                 Kind::Pending(_) => return Err(Error::Script("unresolved promise".into())),
                 _ => result,
@@ -2374,13 +2393,24 @@ impl Sandbox {
                                 }
                                 continue;
                             }
-                            Op::Class(error) => {
+                            Op::Heritage => {
+                                let parent = stack.last().ok_or(Error::InvalidBytecode)?;
+                                self.heap.heritage(parent)?
+                            }
+                            Op::Class(derived) => {
+                                let parent = match derived {
+                                    true => match pop(&mut stack)? {
+                                        Value::Ref(parent) => Some(parent),
+                                        _ => return Err(Error::InvalidBytecode),
+                                    },
+                                    false => None,
+                                };
                                 let (Value::Ref(ctor), Value::Ref(methods)) =
                                     (pop(&mut stack)?, pop(&mut stack)?)
                                 else {
                                     return Err(Error::InvalidBytecode);
                                 };
-                                self.heap.class(ctor, methods, *error)?
+                                self.heap.class(ctor, methods, parent)?
                             }
                             Op::FinishNew => {
                                 let returned = pop(&mut stack)?;
@@ -3127,11 +3157,8 @@ impl Sandbox {
                                 continue 'frame;
                             }
                             Op::Throw => {
-                                let value = pop(&mut stack)?;
-                                let message =
-                                    value.text().unwrap_or_else(|_| "uncaught exception".into());
-                                thrown = Some(value);
-                                return Err(Error::Script(message.into()));
+                                thrown = Some(pop(&mut stack)?);
+                                return Err(Error::Script(String::new()));
                             }
                             Op::Await | Op::Return => {
                                 let mut result = pop(&mut stack)?;
@@ -3220,7 +3247,9 @@ impl Sandbox {
                     }
                 }
             })();
-            let Err(Error::Script(message)) = outcome else {
+            let Err(error @ (Error::Script(_) | Error::Unsupported(_) | Error::StackLimit)) =
+                outcome
+            else {
                 let cap = (self.limits.stack_bytes / 4).min(8192);
                 fn recycle<T>(slot: &mut Vec<T>, mut buffer: Vec<T>, cap: usize) {
                     if buffer.capacity() > slot.capacity()
@@ -3238,9 +3267,10 @@ impl Sandbox {
             };
             while handlers.last().is_none_or(|h| h.0 < callers.len()) {
                 if let Some(id) = frame.promise {
-                    let reason = thrown
-                        .take()
-                        .unwrap_or_else(|| Value::String(message.as_str().into()));
+                    let reason = match thrown.take() {
+                        Some(reason) => reason,
+                        None => self.heap.caught(&error)?,
+                    };
                     let promise = queue.settle(&mut self.heap, id, Err(reason))?;
                     stack.truncate(frame.base);
                     let Some(previous) = callers.pop() else {
@@ -3251,22 +3281,26 @@ impl Sandbox {
                     continue 'execute;
                 }
                 let Some(previous) = callers.pop() else {
-                    return Err(Error::Script(message));
+                    return Err(match thrown {
+                        Some(value) => Error::Script(
+                            self.heap.thrown_text(&value, "uncaught exception").into(),
+                        ),
+                        None => error,
+                    });
                 };
                 frame = previous;
             }
-            let Some((depth, scope, base, pc)) = handlers.pop() else {
-                return Err(Error::Script(message));
-            };
+            let (depth, scope, base, pc) = handlers.pop().ok_or(Error::InvalidBytecode)?;
             while callers.len() > depth {
                 frame = callers.pop().ok_or(Error::InvalidBytecode)?;
             }
             frame.scope = scope;
             frame.pc = pc;
             stack.truncate(base);
-            let reason = thrown
-                .take()
-                .unwrap_or_else(|| Value::String(message.into()));
+            let reason = match thrown.take() {
+                Some(reason) => reason,
+                None => self.heap.caught(&error)?,
+            };
             self.heap.charge(payload(&reason))?;
             stack.push(reason);
         }

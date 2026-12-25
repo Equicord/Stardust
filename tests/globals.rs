@@ -128,12 +128,12 @@ fn builtins_can_be_replaced() {
         ),
         ("Object.keys(globalThis).length+''", "0"),
         (
-            "Object.defineProperty(globalThis,'x',{value:1}); let e=''; try{x=2}catch(error){e=error} e",
-            "cannot assign to x",
+            "Object.defineProperty(globalThis,'x',{value:1}); let e=''; try{x=2}catch(error){e=String(error)} e",
+            "TypeError: cannot assign to x",
         ),
         (
             "let e=''; for (const f of [()=>{undefined=1},()=>{NaN=1},()=>{Infinity=1}]) try{f()}catch(error){e+=error+';'} e",
-            "cannot assign to undefined;cannot assign to NaN;cannot assign to Infinity;",
+            "TypeError: cannot assign to undefined;TypeError: cannot assign to NaN;TypeError: cannot assign to Infinity;",
         ),
     ]);
 }
@@ -213,7 +213,7 @@ fn plugins_redefine_what_a_prelude_replaced() {
 fn the_host_keeps_reading_its_own_settings() {
     let vm = Sandbox::new(Limits::default()).unwrap();
     let bundle = Program::compile(
-        "const real=pluginSettings; real.current.x=2; pluginSettings={current:{x:99}}; let caught=''; try{real.current={x:98}}catch(e){caught=e} const define=definePlugin; definePlugin=1; define({read(){return caught}})",
+        "const real=pluginSettings; real.current.x=2; pluginSettings={current:{x:99}}; let caught=''; try{real.current={x:98}}catch(e){caught=String(e)} const define=definePlugin; definePlugin=1; define({read(){return caught}})",
     )
     .unwrap();
     let mut plugin = Plugin::load_with_settings(vm, &bundle, &json!({"x": 1}), &json!({})).unwrap();
@@ -224,7 +224,7 @@ fn the_host_keeps_reading_its_own_settings() {
     );
     assert_eq!(
         plugin.call("read", &[]).unwrap(),
-        Value::String("cannot assign to current".into())
+        Value::String("TypeError: cannot assign to current".into())
     );
 }
 

@@ -114,8 +114,8 @@ fn array_elements_become_holes() {
         ),
         ("const a=[3,1,2]; delete a[0]; a.sort(); a.join()", "1,2,"),
         (
-            "let e=''; try{ delete [].length }catch(error){e=error} e",
-            "cannot delete length",
+            "let e=''; try{ delete [].length }catch(error){e=String(error)} e",
+            "TypeError: cannot delete length",
         ),
     ]);
 }
@@ -125,23 +125,23 @@ fn locked_properties_stay() {
     check(&[
         (
             "const o=Object.freeze({a:1}), a=Object.freeze([1]); let e=''; for (const f of [()=>delete o.a,()=>delete a[0],()=>delete a.length]) try{f()}catch(error){e+=error+';'} e+(delete o.b)+(delete a[4])+o.a+a[0]",
-            "cannot delete a;cannot delete 0;cannot delete length;truetrue11",
+            "TypeError: cannot delete a;TypeError: cannot delete 0;TypeError: cannot delete length;truetrue11",
         ),
         (
             "const o={}; Object.defineProperty(o,'a',{value:1}); Object.defineProperty(o,'b',{value:2,configurable:true}); let e=''; try{delete o.a}catch(error){e=error} e+(delete o.b)+o.a+o.b",
-            "cannot delete atrue1undefined",
+            "TypeError: cannot delete atrue1undefined",
         ),
         (
             "let e=''; for (const f of [()=>delete globalThis.undefined,()=>delete Object.keys,()=>delete Array.prototype.map,()=>delete (()=>1).bind]) try{f(); e+='ok;'}catch(error){e+=error+';'} e+[1].map(x=>x+1).join()+Object.keys({z:1})",
-            "cannot delete undefined;cannot delete keys;cannot delete map;ok;2z",
+            "TypeError: cannot delete undefined;TypeError: cannot delete keys;TypeError: cannot delete map;ok;2z",
         ),
         (
             "function F(){} F.prototype.x=1; let e=''; try{delete F.prototype}catch(error){e=error} e+new F().x",
-            "cannot delete prototype1",
+            "TypeError: cannot delete prototype1",
         ),
         (
             "let e=''; for (const f of [()=>delete 'abc'[1],()=>delete 'abc'.length,()=>delete 'abc'[3],()=>delete (5).x,()=>delete true.y]) try{f(); e+='ok;'}catch(error){e+=error+';'} e",
-            "cannot delete 1;cannot delete length;ok;ok;ok;",
+            "TypeError: cannot delete 1;TypeError: cannot delete length;ok;ok;ok;",
         ),
     ]);
 }
@@ -159,15 +159,15 @@ fn collections_and_typed_arrays_keep_their_contents() {
         ),
         (
             "const u=new Uint8Array([1,2]); let e=''; try{delete u[1]}catch(error){e=error} e+(delete u[2])+(delete u['x'])+u[1]",
-            "cannot delete 1truetrue2",
+            "TypeError: cannot delete 1truetrue2",
         ),
         (
             "const u=new URL('https://a.b/c'); let e=''; try{delete u.href}catch(error){e=error} e+u.href",
-            "cannot delete hrefhttps://a.b/c",
+            "TypeError: cannot delete hrefhttps://a.b/c",
         ),
         (
             "const r=/a/g; let e=''; try{delete r.lastIndex}catch(error){e=error} e+r.test('a')+r.lastIndex",
-            "cannot delete lastIndextrue1",
+            "TypeError: cannot delete lastIndextrue1",
         ),
     ]);
 }
@@ -185,11 +185,11 @@ fn proxies_run_the_delete_trap() {
         ),
         (
             "const t={a:1}; let e=''; for (const result of [false,0,undefined,'']) { const p=new Proxy(t,{deleteProperty:()=>result}); try{delete p.a}catch(error){e+=error+';'} } e+t.a",
-            "cannot delete a;cannot delete a;cannot delete a;cannot delete a;1",
+            "TypeError: cannot delete a;TypeError: cannot delete a;TypeError: cannot delete a;TypeError: cannot delete a;1",
         ),
         (
             "let e=''; try{delete new Proxy(Object.freeze({a:1}),{}).a}catch(error){e+=error} try{delete new Proxy({a:1},{deleteProperty:5}).a}catch(error){e+=error} try{delete new Proxy({a:1},{deleteProperty(){throw 'mine'}}).a}catch(error){e+=error} e",
-            "cannot delete aproxy trap deleteProperty is not a functionmine",
+            "TypeError: cannot delete aTypeError: proxy trap deleteProperty is not a functionmine",
         ),
         (
             "const log=[]; const h=new Proxy({},{get(t,k){log.push(k); return (target,key)=>{delete target[key]; return 1}}}); const t={a:1}; delete new Proxy(t,h).a; log.join()+JSON.stringify(t)",

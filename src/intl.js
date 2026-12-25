@@ -2,24 +2,24 @@ function checkLocale(locale) {
     if (locale === undefined) return;
     if (Array.isArray(locale)) {
         for (const item of locale) {
-            if (item !== "en-US" && item !== "en") throw "unsupported locale";
+            if (item !== "en-US" && item !== "en") throw new RangeError("unsupported locale");
         }
         return;
     }
-    if (locale !== "en-US" && locale !== "en") throw "unsupported locale";
+    if (locale !== "en-US" && locale !== "en") throw new RangeError("unsupported locale");
 }
 
 function checkOptions(options) {
     if (options === undefined) return {};
     if (options === null || typeof options !== "object" && typeof options !== "function") {
-        throw "expected options object";
+        throw new TypeError("expected options object");
     }
     return options;
 }
 
 function digitOption(value) {
     const n = Math.floor(Number(value));
-    if (!Number.isFinite(n) || n < 0 || n > 20) throw "invalid fraction digits";
+    if (!Number.isFinite(n) || n < 0 || n > 20) throw new RangeError("invalid fraction digits");
     return n;
 }
 
@@ -32,15 +32,15 @@ const Intl = Object.freeze({
         for (const key of Object.keys(given)) {
             const value = given[key];
             if (value === undefined) continue;
-            if (!allowed.includes(key)) throw "unsupported number format options";
+            if (!allowed.includes(key)) throw new RangeError("unsupported number format options");
             opts[key] = value;
         }
         if (opts.useGrouping !== undefined && typeof opts.useGrouping !== "boolean") {
-            throw "unsupported number format options";
+            throw new RangeError("unsupported number format options");
         }
         const min = opts.minimumFractionDigits === undefined ? 0 : digitOption(opts.minimumFractionDigits);
         const max = opts.maximumFractionDigits === undefined ? Math.max(min, 3) : digitOption(opts.maximumFractionDigits);
-        if (min > max) throw "invalid fraction digits";
+        if (min > max) throw new RangeError("invalid fraction digits");
         const grouping = opts.useGrouping !== false;
         return {
             format(value) {
@@ -49,7 +49,7 @@ const Intl = Object.freeze({
                 if (!Number.isFinite(n)) return n < 0 ? "-∞" : "∞";
                 const neg = n < 0 || Object.is(n, -0);
                 const abs = neg ? -n : n;
-                if (abs >= 1e21) throw "number out of range";
+                if (abs >= 1e21) throw new RangeError("number out of range");
                 const fixed = abs.toFixed(max);
                 const dot = fixed.indexOf(".");
                 const whole = dot < 0 ? fixed : fixed.slice(0, dot);
@@ -84,20 +84,20 @@ const Intl = Object.freeze({
         for (const key of Object.keys(given)) {
             const value = given[key];
             if (value === undefined) continue;
-            if (!allowed[key]?.includes(value)) throw "unsupported date format option: " + key;
+            if (!allowed[key]?.includes(value)) throw new RangeError("unsupported date format option: " + key);
             opts[key] = value;
         }
         const date = opts.year || opts.month || opts.day;
-        if (date && !(opts.year && opts.month && opts.day)) throw "incomplete date format";
-        if (opts.weekday && opts.month !== "long") throw "unsupported weekday format";
-        if (!!opts.hour !== !!opts.minute) throw "incomplete time format";
-        if (opts.second && !opts.hour) throw "incomplete time format";
+        if (date && !(opts.year && opts.month && opts.day)) throw new RangeError("incomplete date format");
+        if (opts.weekday && opts.month !== "long") throw new RangeError("unsupported weekday format");
+        if (!!opts.hour !== !!opts.minute) throw new RangeError("incomplete time format");
+        if (opts.second && !opts.hour) throw new RangeError("incomplete time format");
         function digits(n, two) {
             return two && n < 10 ? "0" + n : String(n);
         }
         function formatToParts(value) {
             const d = value === undefined ? new Date() : new Date(value);
-            if (!Number.isFinite(d.getTime())) throw "invalid date";
+            if (!Number.isFinite(d.getTime())) throw new RangeError("invalid date");
             const parts = [];
             function add(type, text) {
                 parts.push({ type, value: text });
@@ -197,6 +197,6 @@ Date.prototype.toLocaleTimeString = function (locale, options) {
     return formatDate(this, locale, options, false, true);
 };
 Number.prototype.toLocaleString = function (locale, options) {
-    if (typeof this !== "number") throw "expected a number";
+    if (typeof this !== "number") throw new TypeError("expected a number");
     return numberFormat(locale, options).format(this);
 };

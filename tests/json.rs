@@ -39,7 +39,7 @@ fn stringify_drops_what_json_cannot_hold() {
             "{\n \"1\": [],\n \"2\": 1,\n \"b\": 1,\n \"a\": {}\n}",
         ),
         (
-            "let e=''; try{JSON.stringify({a:1n})}catch(x){e=x} e",
+            "let e=''; try{JSON.stringify({a:1n})}catch(x){e=x.message} e",
             "cannot convert BigInt to JSON",
         ),
     ]);
@@ -111,7 +111,7 @@ fn cycles_and_depth_can_be_caught() {
     let deep = "JSON is nested too deeply";
     check(&[
         (
-            "const o={}; o.o=[o]; let e; try{JSON.stringify(o)}catch(x){e=x} e",
+            "const o={}; o.o=[o]; let e; try{JSON.stringify(o)}catch(x){e=x.message} e",
             circular,
         ),
         (
@@ -119,11 +119,11 @@ fn cycles_and_depth_can_be_caught() {
             circular,
         ),
         (
-            "const big='x'.repeat(1<<16), o={big}; o.o={a:{o}}; let e; try{JSON.stringify(o)}catch(x){e=x} e",
+            "const big='x'.repeat(1<<16), o={big}; o.o={a:{o}}; let e; try{JSON.stringify(o)}catch(x){e=x.message} e",
             circular,
         ),
         (
-            "let o=1; for(let i=0;i<70;i++)o=[o]; let e; try{JSON.stringify(o)}catch(x){e=x} e",
+            "let o=1; for(let i=0;i<70;i++)o=[o]; let e; try{JSON.stringify(o)}catch(x){e=x.message} e",
             deep,
         ),
         (
@@ -135,7 +135,7 @@ fn cycles_and_depth_can_be_caught() {
             deep,
         ),
         (
-            "let e; try{JSON.parse('['.repeat(70)+']'.repeat(70))}catch(x){e=x} e",
+            "let e; try{JSON.parse('['.repeat(70)+']'.repeat(70))}catch(x){e=x.message} e",
             deep,
         ),
         (

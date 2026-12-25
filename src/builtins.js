@@ -15,7 +15,7 @@ const runExecutor = function (executor, promise, fulfill, reject) {
             if (done) return;
             done = true;
             if (value === promise) {
-                reject("promise cannot resolve to itself");
+                reject(new TypeError("promise cannot resolve to itself"));
                 return;
             }
             try {
@@ -164,10 +164,6 @@ const parseJson = function (root, revive) {
 };
 const typeofGlobal = name => typeof globalThis[name];
 
-function Error(message) {
-    return { name: "Error", message: message === undefined ? "" : "" + message };
-}
-
 Array.prototype = Object.freeze({
     slice(start = 0, end = this.length) {
         const length = this.length;
@@ -203,7 +199,7 @@ Array.prototype = Object.freeze({
         return out;
     },
     reduce(fn, ...seed) {
-        if (!seed.length && !this.length) throw new Error("empty reduction");
+        if (!seed.length && !this.length) throw new TypeError("empty reduction");
         let value = seed.length ? seed[0] : this[0];
         const end = this.length;
         for (let i=seed.length ? 0 : 1; i<end; i++) value=fn(value,this[i],i,this);

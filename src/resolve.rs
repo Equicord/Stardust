@@ -112,7 +112,7 @@ pub(crate) fn resolve(
                 bindings.insert(
                     *name,
                     Binding {
-                        mutable: Some(*name) != draft.this,
+                        mutable: true,
                         register: Some(index),
                         ..Binding::default()
                     },

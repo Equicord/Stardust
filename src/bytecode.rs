@@ -116,6 +116,7 @@ pub(crate) enum Op {
     JumpTrue(usize),
     ShortCircuit(LogicalOperator, usize),
     Closure(usize),
+    Heritage,
     Class(bool),
     Construct,
     FinishNew,

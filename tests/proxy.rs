@@ -21,7 +21,7 @@ fn set_trap_controls_writes_and_returns_assigned_value() {
         ),
         (
             "const t={a:1}; let e=''; for(const res of [false,0,'',null,undefined,NaN]) { const p=new Proxy(t,{set:()=>res}); try{p.a=2}catch(err){e+=err+';'} } e+t.a",
-            "cannot assign to a;cannot assign to a;cannot assign to a;cannot assign to a;cannot assign to a;cannot assign to a;1",
+            "TypeError: cannot assign to a;TypeError: cannot assign to a;TypeError: cannot assign to a;TypeError: cannot assign to a;TypeError: cannot assign to a;TypeError: cannot assign to a;1",
         ),
         (
             "const t={n:2}; const p=new Proxy(t,{set(target,k,v){target[k]=v; return 1}}); const a=(p.n+=3); const b=p.n++; const c=(p.m??=9); [a,b,c,t.n,t.m].join()",
@@ -29,7 +29,7 @@ fn set_trap_controls_writes_and_returns_assigned_value() {
         ),
         (
             "const t={a:1,set x(v){this.seen=v},get ro(){return 1}}; const p=new Proxy(t,{}); p.a=7; const r=(p.x=4); let e=''; try{p.ro=2}catch(err){e+=err} try{new Proxy(Object.freeze({a:1}),{}).a=2}catch(err){e+='|'+err} [r,t.a,t.seen,e].join()",
-            "4,7,4,cannot assign to ro|cannot assign to a",
+            "4,7,4,TypeError: cannot assign to ro|TypeError: cannot assign to a",
         ),
         (
             "const t={}; const inner=new Proxy(t,{set(target,k,v,r){target[k]=v; target.same=r===outer; return true}}); const outer=new Proxy(inner,{}); outer.k=3; t.k+':'+t.same",
@@ -41,7 +41,7 @@ fn set_trap_controls_writes_and_returns_assigned_value() {
         ),
         (
             "let e=''; try{new Proxy({},{set:5}).a=1}catch(err){e+=err} try{new Proxy({},{set(){throw 'boom'}}).a=1}catch(err){e+='|'+err} const t={}; new Proxy(t,{set:null}).a=9; e+':'+t.a",
-            "proxy trap set is not a function|boom:9",
+            "TypeError: proxy trap set is not a function|boom:9",
         ),
     ]);
 }
@@ -59,7 +59,7 @@ fn has_trap_controls_in_operator() {
         ),
         (
             "let e=''; try{'a' in new Proxy({},{has:3})}catch(err){e+=err} try{'a' in new Proxy({},{has(){throw 'no'}})}catch(err){e+='|'+err} e",
-            "proxy trap has is not a function|no",
+            "TypeError: proxy trap has is not a function|no",
         ),
     ]);
 }
@@ -69,7 +69,7 @@ fn delete_property_trap_works_end_to_end() {
     check(&[
         (
             "const t={a:1,b:2}; const p=new Proxy(t,{deleteProperty(target,key){if(key==='a') return false; delete target[key]; return 1}}); let e=''; try{delete p.a}catch(err){e=err} [e,Reflect.deleteProperty(p,'a'),delete p.b,Reflect.deleteProperty(p,'b'),JSON.stringify(t)].join('|')",
-            "cannot delete a|false|true|true|{\"a\":1}",
+            "TypeError: cannot delete a|false|true|true|{\"a\":1}",
         ),
         (
             "const seen=[]; const p=new Proxy([10,20],{deleteProperty(t,k){seen.push(typeof k,k); return delete t[k]}}); Reflect.deleteProperty(p,0); seen.join()+':'+(0 in p)",
@@ -77,7 +77,7 @@ fn delete_property_trap_works_end_to_end() {
         ),
         (
             "const t=[1,2,3]; const p=new Proxy(t,{}); delete p[1]; let e=''; try{delete p.length}catch(err){e=err} [1 in t,t.length,e].join()",
-            "false,3,cannot delete length",
+            "false,3,TypeError: cannot delete length",
         ),
     ]);
 }
@@ -125,15 +125,15 @@ fn get_handler_and_callable_proxies() {
         ),
         (
             "const f=new Proxy(function(x){return this.n+x},{apply(fn,self,args){return fn.bind(self)(args[0]*2)}}); const o={n:10,f}; const g=new Proxy((a,b)=>a+b,{}); let e=''; try{new Proxy({},{})()}catch(err){e=err} [typeof f,o.f(3),g(4,5),e].join()",
-            "function,16,9,not a function",
+            "function,16,9,TypeError: not a function",
         ),
         (
             "const t={v:1,get x(){return this.v}}; const p=new Proxy(t,{}); const r={v:9}; [Reflect.get(p,'x',r),Reflect.get(new Proxy(t,{get:(t,k,rec)=>rec.v}),'x',r),p.x].join()",
             "9,9,1",
         ),
         (
-            "let e=''; try{new Proxy({},{get:1}).a}catch(err){e=err} e",
-            "proxy trap get is not a function",
+            "let e=''; try{new Proxy({},{get:1}).a}catch(err){e=String(err)} e",
+            "TypeError: proxy trap get is not a function",
         ),
     ]);
 }

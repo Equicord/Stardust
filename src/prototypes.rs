@@ -1,5 +1,6 @@
 use super::{
-    ARRAY, DATE, Error, FIELD_BYTES, FUNCTION, Heap, Kind, MAP, Name, PROMISE, SET, Value,
+    ARRAY, DATE, ERROR, Error, FIELD_BYTES, FUNCTION, Heap, Kind, MAP, Name, PROMISE, SET, Value,
+    errors,
 };
 
 const MAX_DEPTH: usize = 64;
@@ -7,7 +8,7 @@ const MAX_DEPTH: usize = 64;
 impl Heap {
     fn parent(&self, id: usize) -> Result<Option<usize>, Error> {
         let builtin = match &self.node(id)?.kind {
-            Kind::Instance(prototype) => return Ok(Some(*prototype)),
+            Kind::Instance(parent) | Kind::Class(.., parent) => return Ok(Some(*parent)),
             Kind::Array(_) => ARRAY,
             Kind::Promise(_) | Kind::Pending(_) => PROMISE,
             Kind::DateValue(_) => DATE,
@@ -29,7 +30,7 @@ impl Heap {
                 return Ok(value.clone());
             }
             match (name.text(), &self.node(id)?.kind) {
-                ("prototype", Kind::Class(_, methods)) => return Ok(Value::Ref(*methods)),
+                ("prototype", Kind::Class(_, methods, _)) => return Ok(Value::Ref(*methods)),
                 (key @ ("name" | "length"), _) if self.type_of(&Value::Ref(id))? == "function" => {
                     return self.function_field(id, key);
                 }
@@ -52,7 +53,7 @@ impl Heap {
             });
         }
         let prototype = match &node.kind {
-            Kind::Class(_, methods) => return Ok(Some(*methods)),
+            Kind::Class(_, methods, _) => return Ok(Some(*methods)),
             Kind::Date => {
                 let prototype = self.date_prototype()?;
                 self.prototypes[DATE] = prototype;
@@ -82,7 +83,7 @@ impl Heap {
         &mut self,
         constructor: usize,
         methods: usize,
-        error: bool,
+        parent: Option<usize>,
     ) -> Result<Value, Error> {
         let names: Vec<_> = self
             .node(methods)?
@@ -93,18 +94,45 @@ impl Heap {
         for name in names {
             self.node_mut(methods)?.fields.configure(&name, false, true);
         }
-        if error
-            && let Value::Ref(parent) = self.get(&Value::Ref(0), "Error")?
-            && let Some(parent) = self.prototype_of(parent)?
-        {
-            self.node_mut(methods)?.kind = Kind::Instance(parent);
+        if let Some(parent) = parent {
+            let Some(prototype) = self.prototype_of(parent)? else {
+                return Err(Error::Script("expected a prototype object".into()));
+            };
+            self.node_mut(methods)?.kind = Kind::Instance(prototype);
         }
-        let class = Value::Ref(self.alloc(Kind::Class(constructor, methods))?);
+        let parent = parent.unwrap_or(self.prototypes[FUNCTION]);
+        let class = Value::Ref(self.alloc(Kind::Class(constructor, methods, parent))?);
         self.put(methods, "constructor", class.clone(), true)?;
         self.node_mut(methods)?
             .fields
             .configure("constructor", false, true);
         Ok(class)
+    }
+
+    pub(super) fn heritage(&mut self, parent: &Value) -> Result<Value, Error> {
+        let Value::Ref(id) = *parent else {
+            return Err(Error::Script("expected a class to extend".into()));
+        };
+        let prototype = self.prototype_of(id)?;
+        let constructor = match &self.node(id)?.kind {
+            Kind::Class(constructor, ..) => *constructor,
+            Kind::Closure(program, index, _)
+                if !program.0.functions[*index].arrow && !program.0.functions[*index].is_async =>
+            {
+                id
+            }
+            Kind::Native(..)
+                if prototype.is_some_and(|id| self.prototypes[ERROR..].contains(&id)) =>
+            {
+                self.alloc(Kind::Native(errors::init, None))?
+            }
+            _ if self.type_of(parent)? == "function" => {
+                let name = self.function_name(id)?;
+                return Err(Error::Script(format!("cannot extend {name}")));
+            }
+            _ => return Err(Error::Script("expected a class to extend".into())),
+        };
+        Ok(Value::Ref(constructor))
     }
 
     pub(super) fn instance_of(&mut self, value: &Value, class: &Value) -> Result<bool, Error> {
@@ -123,7 +151,10 @@ impl Heap {
         let (Some(prototype), Value::Ref(id)) = (self.prototype_of(class)?, value) else {
             return Ok(false);
         };
-        let mut id = *id;
+        self.descends(*id, prototype)
+    }
+
+    pub(super) fn descends(&self, mut id: usize, prototype: usize) -> Result<bool, Error> {
         for _ in 0..MAX_DEPTH {
             match self.parent(id)? {
                 Some(parent) if parent == prototype => return Ok(true),

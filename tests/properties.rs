@@ -36,7 +36,7 @@ fn defines_data_properties() {
         ),
         (
             "const o={a:1}; Object.defineProperty(o,'a',{enumerable:false}); o.a=5; Object.defineProperty(o,'a',{writable:false}); let e=''; try{o.a=6}catch(x){e=x} o.a+':'+Object.keys(o).length+':'+e",
-            "5:0:cannot assign to a",
+            "5:0:TypeError: cannot assign to a",
         ),
         (
             "const o={}; Object.defineProperty(o,'a',{value:1,configurable:true}); Object.defineProperty(o,'a',{value:2}); o.a+''",
@@ -90,11 +90,11 @@ fn defines_accessors() {
         ),
         (
             "const o={}; Object.defineProperty(o,'x',{set(v){}}); let e=''; try{Object.defineProperty(o,'y',{get(){return 1}});o.y=2}catch(x){e=x} o.x+':'+e",
-            "undefined:cannot assign to y",
+            "undefined:TypeError: cannot assign to y",
         ),
         (
             "const o={}; Object.defineProperty(o,'x',{get(){return 1},configurable:true}); Object.defineProperty(o,'x',{set(v){this.v=v}}); o.x=3; const a=o.x+':'+o.v; Object.defineProperty(o,'x',{value:9}); let e; try{o.x=1}catch(x){e=x} a+':'+o.x+':'+e",
-            "1:3:9:cannot assign to x",
+            "1:3:9:TypeError: cannot assign to x",
         ),
         (
             "const o={get x(){return 1}}; Object.defineProperty(o,'x',{value:2,writable:true}); o.x=o.x+1; o.x+Object.keys(o).join()",
@@ -177,7 +177,7 @@ fn definitions_respect_frozen_objects_and_host_settings() {
     ]);
     check(&[(
         "const o=Object.freeze({a:1}); Object.defineProperty(o,'a',{value:1}); let e; try{o.a=2}catch(x){e=x} o.a+':'+e+':'+Object.keys(o).join()",
-        "1:cannot assign to a:a",
+        "1:TypeError: cannot assign to a:a",
     )]);
     let bundle = Program::compile(
         "definePlugin({run(){Object.defineProperty(globalThis,'pluginSettings',{value:{current:1}})}})",

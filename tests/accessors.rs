@@ -28,7 +28,7 @@ fn object_literals_pair_getters_and_setters() {
         ),
         (
             "const state={n:1}; const o=Object.freeze({get x(){return state.n},set x(v){state.n=v},get ro(){return 1}}); o.x=9; let e=''; try{o.ro=2}catch(error){e=error} o.x+e",
-            "9cannot assign to ro",
+            "9TypeError: cannot assign to ro",
         ),
         (
             "const o={n:1,get x(){return this.n},set x(v){this.n=v}}; o.x+=4; o.x++; o.x??=9; ''+o.x",
@@ -42,11 +42,11 @@ fn classes_inherit_accessors() {
     check(&[
         (
             "class A{ constructor(){this.v=1} get x(){return this.v} set x(n){this.v=n+1} get ro(){return 1} } const a=new A(), b=new A(); a.x=5; let e; try{a.ro=2}catch(x){e=x} a.x+':'+b.x+Object.keys(a)+e",
-            "6:1vcannot assign to ro",
+            "6:1vTypeError: cannot assign to ro",
         ),
         (
             "function F(){} Object.defineProperty(F.prototype,'x',{get(){return this.q},set(v){this.q=v*2}}); Object.defineProperty(F.prototype,'c',{value:1}); const f=new F(); f.x=4; let e; try{f.c=2}catch(x){e=x} f.x+Object.keys(f)+e",
-            "8qcannot assign to c",
+            "8qTypeError: cannot assign to c",
         ),
         (
             "class A{ x=5; set x(v){throw 'setter'} get x(){return 1} } const a=new A(); a.x=6; a.x+Object.keys(a)",

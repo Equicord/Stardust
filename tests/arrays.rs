@@ -292,7 +292,7 @@ fn array_callbacks_keep_their_behaviour() {
         ),
         (
             r#"let s=''; for(const m of ['map','forEach','find','some','sort']) try{[2,1][m](x=>{throw m})}catch(e){s+=e+','} try{[1].map(5)}catch(e){s+=e} try{[].reduce((a,b)=>a)}catch(e){s+=','+e.message} s+','+[].map(5).length"#,
-            "map,forEach,find,some,sort,not a function,empty reduction,0",
+            "map,forEach,find,some,sort,TypeError: not a function,empty reduction,0",
         ),
         (
             r#"const a=[7]; a.map((...r)=>r.length+':'+r[1]+':'+(r[2]===a))[0]+':'+a.reduce((...r)=>r.length+':'+r[2]+':'+(r[3]===a),0)"#,

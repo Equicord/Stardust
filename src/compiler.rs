@@ -107,6 +107,8 @@ struct Compiler {
     var_binding: bool,
     uses_this: bool,
     uses_arguments: bool,
+    home: Option<Home>,
+    member: Option<Home>,
     functions: Vec<Draft>,
     code: Vec<Op>,
     depth: usize,
@@ -114,6 +116,20 @@ struct Compiler {
     catches: usize,
     cleanups: Vec<Cleanup>,
     unwinds: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Home {
+    fields: bool,
+    constructor: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Base(&'a ast::Class<'a>),
+    Static(&'a ast::Class<'a>),
+    Derived,
+    Forwarding,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -770,11 +786,14 @@ impl Compiler {
 
     fn class(&mut self, class: &ast::Class<'_>) -> Result<()> {
         use ast::{ClassElement as Element, MethodDefinitionKind as Method};
-        let error = match class.heritage.as_ref().map(|h| &h.expression) {
-            None => false,
-            Some(E::Identifier(id)) if id.name == "Error" => true,
-            _ => return Err(unsupported("class inheritance")),
-        };
+        let home = class.heritage.as_ref().map(|_| Home {
+            fields: class
+                .body
+                .body
+                .iter()
+                .any(|member| matches!(member, Element::PropertyDefinition(f) if !f.r#static)),
+            constructor: false,
+        });
         let initialized = class.body.body.iter().any(|member| match member {
             Element::PropertyDefinition(field) => field.r#static,
             Element::StaticBlock(_) => true,
@@ -784,7 +803,15 @@ impl Compiler {
             .id
             .as_ref()
             .filter(|_| initialized || !class.is_declaration());
-        if name.is_some() {
+        if let Some(heritage) = &class.heritage {
+            self.expr(&heritage.expression)?;
+            self.code.extend([
+                Op::Heritage,
+                Op::Enter(0),
+                Op::Declare(self.strings.intern("@super"), false),
+                Op::Declare(self.strings.intern("@parent"), false),
+            ]);
+        } else if name.is_some() {
             self.code.push(Op::Enter(0));
         }
         let dynamic = class.body.body.iter().any(|member| {
@@ -803,10 +830,14 @@ impl Compiler {
                     constructor = Some(&m.value);
                 }
                 Element::MethodDefinition(m) if m.r#static => {}
-                Element::MethodDefinition(m) if dynamic => self.method(m)?,
+                Element::MethodDefinition(m) if dynamic => {
+                    self.member = home;
+                    self.method(m)?;
+                }
                 Element::MethodDefinition(m) => {
                     let key = self.static_key(&m.key)?;
                     keys.push(key);
+                    self.member = home;
                     self.function(&m.value)?;
                     self.name_function(key);
                 }
@@ -820,6 +851,16 @@ impl Compiler {
             self.objects.push(keys.into());
             self.code.push(Op::Object(self.objects.len() - 1));
         }
+        if home.is_some_and(|home| home.fields) {
+            self.member = home;
+            self.closure(None, &[], None, false, false, Some(Body::Base(class)))?;
+            self.code
+                .push(Op::Declare(self.strings.intern("@fields"), false));
+        }
+        self.member = home.map(|home| Home {
+            constructor: true,
+            ..home
+        });
         let body = constructor
             .and_then(|f| f.body.as_ref())
             .map_or(&[][..], |b| b.statements.as_slice());
@@ -829,13 +870,20 @@ impl Compiler {
             None,
             false,
             false,
-            Some((class, false)),
+            Some(match (home, constructor) {
+                (None, _) => Body::Base(class),
+                (_, Some(_)) => Body::Derived,
+                _ => Body::Forwarding,
+            }),
         )?;
         if let Some(id) = &class.id {
             let name = self.strings.intern(id.name.as_str());
             self.name_function(name);
         }
-        self.code.push(Op::Class(error));
+        if home.is_some() {
+            self.code.push(Op::Load(self.strings.intern("@parent")));
+        }
+        self.code.push(Op::Class(home.is_some()));
         if let Some(id) = name {
             let name = self.strings.intern(id.name.as_str());
             self.code.extend([Op::Dup(0), Op::Declare(name, false)]);
@@ -849,10 +897,10 @@ impl Compiler {
         }
         if initialized {
             self.code.push(Op::Dup(0));
-            self.closure(None, &[], None, false, false, Some((class, true)))?;
+            self.closure(None, &[], None, false, false, Some(Body::Static(class)))?;
             self.code.extend([Op::Invoke(0), Op::Pop]);
         }
-        if name.is_some() {
+        if home.is_some() || name.is_some() {
             self.code.push(Op::Leave);
         }
         Ok(())
@@ -862,6 +910,10 @@ impl Compiler {
         self.code.push(Op::Dup(0));
         self.member_key(&method.key)?;
         self.function(&method.value)?;
+        if !method.key.is_computed() {
+            let key = self.static_key(&method.key)?;
+            self.name_function(key);
+        }
         self.code.push(match method.kind {
             ast::MethodDefinitionKind::Get => Op::Getter(false),
             ast::MethodDefinitionKind::Set => Op::Setter(false),
@@ -892,14 +944,27 @@ impl Compiler {
         Ok(())
     }
 
+    fn finish_super(&mut self, home: Home) {
+        let this = self.strings.intern("this");
+        self.code.extend([Op::FinishNew, Op::Store(this)]);
+        if home.fields {
+            self.code.extend([
+                Op::Load(this),
+                Op::Load(self.strings.intern("@fields")),
+                Op::Invoke(0),
+                Op::Pop,
+            ]);
+        }
+    }
+
     fn closure(
         &mut self,
         parameters: Option<&ast::FormalParameters<'_>>,
-        mut body: &[S<'_>],
+        body: &[S<'_>],
         expression: Option<&E<'_>>,
         arrow: bool,
         is_async: bool,
-        class: Option<(&ast::Class<'_>, bool)>,
+        class: Option<Body<'_>>,
     ) -> Result<()> {
         if self.depth >= 64 {
             return Err(unsupported("nesting depth"));
@@ -909,6 +974,11 @@ impl Compiler {
         let vars = std::mem::take(&mut self.vars);
         let outer_this = std::mem::replace(&mut self.uses_this, class.is_some());
         let outer_arguments = std::mem::take(&mut self.uses_arguments);
+        let member = self.member.take();
+        let home = self.home;
+        if !arrow {
+            self.home = member;
+        }
         let var_binding = std::mem::take(&mut self.var_binding);
         let loops = std::mem::take(&mut self.loops);
         let catches = std::mem::take(&mut self.catches);
@@ -939,45 +1009,30 @@ impl Compiler {
             self.binding(&param.rest.argument, true)?;
             Some(name)
         } else {
-            None
+            matches!(class, Some(Body::Forwarding)).then(|| "@rest".to_owned())
         };
         if !self.code.is_empty() {
             self.code.push(Op::Enter(0));
         }
-        if let Some((class, statics)) = class {
-            if class.heritage.is_some() && !statics {
-                let Some((S::ExpressionStatement(stmt), tail)) = body.split_first() else {
-                    return Err(unsupported("Error constructor"));
-                };
-                let E::CallExpression(call) = &stmt.expression else {
-                    return Err(unsupported("super call"));
-                };
-                if !matches!(call.callee, E::Super(_)) || call.arguments.len() > 1 {
-                    return Err(unsupported("super call"));
-                }
+        if let Some(class) = class {
+            if let (Body::Forwarding, Some(home)) = (class, self.home) {
+                let this = self.strings.intern("this");
                 self.code.extend([
-                    Op::Load(self.strings.intern("this")),
-                    Op::String(self.strings.intern("name")),
-                    Op::String(self.strings.intern("Error")),
-                    Op::Set,
-                    Op::Pop,
+                    Op::Load(this),
+                    Op::Load(this),
+                    Op::Load(self.strings.intern("@super")),
+                    Op::Load(self.strings.intern("@rest")),
+                    Op::CallSpread(true),
                 ]);
-                self.code.extend([
-                    Op::Load(self.strings.intern("this")),
-                    Op::String(self.strings.intern("message")),
-                ]);
-                if let Some(arg) = call.arguments.first() {
-                    self.expr(
-                        arg.as_expression()
-                            .ok_or_else(|| unsupported("super argument"))?,
-                    )?
-                } else {
-                    self.code.push(Op::String(self.strings.intern("")))
-                }
-                self.code.extend([Op::Set, Op::Pop]);
-                body = tail;
+                self.finish_super(home);
+                self.code.push(Op::Pop);
             }
-            for member in &class.body.body {
+            let (members, statics) = match class {
+                Body::Base(class) => (class.body.body.as_slice(), false),
+                Body::Static(class) => (class.body.body.as_slice(), true),
+                _ => (&[][..], false),
+            };
+            for member in members {
                 let field = match member {
                     ast::ClassElement::PropertyDefinition(field) if field.r#static == statics => {
                         field
@@ -1021,6 +1076,7 @@ impl Compiler {
         self.uses_this = outer_this || (arrow && self.uses_this);
         let arguments = !arrow && self.uses_arguments && !params.iter().any(|p| p == "arguments");
         self.uses_arguments = outer_arguments || (arrow && self.uses_arguments);
+        self.home = home;
         let rest = rest.or_else(|| arguments.then(|| "@rest".to_owned()));
         let length = parameters.map_or(0, |p| {
             p.items
@@ -1072,30 +1128,63 @@ impl Compiler {
             other => (other.as_member_expression(), None),
         };
         let method = if let Some(member) = member {
-            self.access(member.object(), false, exits)?;
+            if matches!(member.object(), E::Super(_)) {
+                if self.home.is_none() {
+                    return Err(unsupported("super outside a derived class"));
+                }
+                if as_callee {
+                    self.uses_this = true;
+                    self.code.push(Op::Load(self.strings.intern("this")));
+                }
+                self.code.extend([
+                    Op::Load(self.strings.intern("@parent")),
+                    Op::GetNamed(self.strings.intern("prototype")),
+                ]);
+            } else {
+                self.access(member.object(), false, exits)?;
+            }
             if member.optional() {
                 self.optional_guard(exits, false);
             }
             match member {
                 ast::MemberExpression::StaticMemberExpression(m) => {
                     let key = self.strings.intern(m.property.name.as_str());
-                    self.code.push(if as_callee {
-                        Op::PrepareNamed(key)
-                    } else {
-                        Op::GetNamed(key)
-                    });
+                    self.code
+                        .push(if as_callee && !matches!(m.object, E::Super(_)) {
+                            Op::PrepareNamed(key)
+                        } else {
+                            Op::GetNamed(key)
+                        });
                 }
                 ast::MemberExpression::ComputedMemberExpression(m) => {
                     self.expr(&m.expression)?;
-                    self.code.push(if as_callee {
-                        Op::PrepareMethod
-                    } else {
-                        Op::Get
-                    });
+                    self.code
+                        .push(if as_callee && !matches!(m.object, E::Super(_)) {
+                            Op::PrepareMethod
+                        } else {
+                            Op::Get
+                        });
                 }
                 _ => return Err(unsupported("private field")),
             }
             as_callee
+        } else if let Some(call) = call
+            && matches!(call.callee, E::Super(_))
+        {
+            let Some(home) = self.home.filter(|home| home.constructor) else {
+                return Err(unsupported("super call outside a derived constructor"));
+            };
+            self.uses_this = true;
+            let this = self.strings.intern("this");
+            self.code.extend([
+                Op::Load(this),
+                Op::Load(this),
+                Op::Load(self.strings.intern("@super")),
+            ]);
+            let op = self.arguments(&call.arguments, true)?;
+            self.code.push(op);
+            self.finish_super(home);
+            false
         } else if let Some(call) = call {
             let bound = self.access(&call.callee, true, exits)?;
             if call.optional {
