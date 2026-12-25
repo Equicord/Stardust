@@ -77,3 +77,23 @@ fn changing_call_arity_keeps_arguments_separate() {
         Value::Number(42.)
     );
 }
+
+#[test]
+fn object_destructuring_assignment() {
+    assert_eq!(
+        run(
+            "let body, contentType; const out = ({ body, contentType } = { body: 'hi', contentType: 'text/plain' }); `${body}|${contentType}|${out.body}`"
+        ),
+        Value::String("hi|text/plain|hi".into())
+    );
+    assert_eq!(
+        run(
+            "let a, b, c; const k = 'x'; const box = {}; ({ a = 10, [k]: b = 20, m: box.v = 12 } = { x: 20 }); a + b + box.v"
+        ),
+        Value::Number(42.)
+    );
+    assert_eq!(
+        run("let calls = 0; let a; ({ a = ++calls } = { a: 0 }); `${a}:${calls}`"),
+        Value::String("0:0".into())
+    );
+}

@@ -1457,6 +1457,105 @@ impl Compiler {
                     self.depth -= 1;
                     return Ok(());
                 }
+                if let A::ObjectAssignmentTarget(pattern) = &v.left {
+                    use ast::AssignmentTargetMaybeDefault as Target;
+                    if !v.operator.is_assign() || pattern.rest.is_some() {
+                        return Err(unsupported("object assignment"));
+                    }
+                    self.expr(&v.right)?;
+                    if pattern.properties.is_empty() {
+                        self.code.extend([
+                            Op::Dup(0),
+                            Op::String(self.strings.intern("")),
+                            Op::Get,
+                            Op::Pop,
+                        ]);
+                    }
+                    for prop in &pattern.properties {
+                        match prop {
+                            ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                                p,
+                            ) => {
+                                let key = self.strings.intern(p.binding.name.as_str());
+                                self.code.extend([Op::Dup(0), Op::String(key), Op::Get]);
+                                if let Some(init) = &p.init {
+                                    self.code.extend([
+                                        Op::Dup(0),
+                                        Op::Undefined,
+                                        Op::Binary(B::StrictEquality),
+                                    ]);
+                                    let defined = self.jump(Op::JumpFalse(0));
+                                    self.code.push(Op::Pop);
+                                    self.named(init, key)?;
+                                    self.patch(defined);
+                                }
+                                self.code.extend([Op::Store(key), Op::Pop]);
+                            }
+                            ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                                let (store, default, named_key) = match &p.binding {
+                                    Target::AssignmentTargetIdentifier(id) => {
+                                        let key = self.strings.intern(id.name.as_str());
+                                        (Op::Store(key), None, Some(key))
+                                    }
+                                    Target::ComputedMemberExpression(m) => {
+                                        self.expr(&m.object)?;
+                                        self.expr(&m.expression)?;
+                                        (Op::Set, None, None)
+                                    }
+                                    Target::StaticMemberExpression(m) => {
+                                        self.expr(&m.object)?;
+                                        self.code.push(Op::String(
+                                            self.strings.intern(m.property.name.as_str()),
+                                        ));
+                                        (Op::Set, None, None)
+                                    }
+                                    Target::AssignmentTargetWithDefault(d) => match &d.binding {
+                                        A::AssignmentTargetIdentifier(id) => {
+                                            let key = self.strings.intern(id.name.as_str());
+                                            (Op::Store(key), Some(&d.init), Some(key))
+                                        }
+                                        A::ComputedMemberExpression(m) => {
+                                            self.expr(&m.object)?;
+                                            self.expr(&m.expression)?;
+                                            (Op::Set, Some(&d.init), None)
+                                        }
+                                        A::StaticMemberExpression(m) => {
+                                            self.expr(&m.object)?;
+                                            self.code.push(Op::String(
+                                                self.strings.intern(m.property.name.as_str()),
+                                            ));
+                                            (Op::Set, Some(&d.init), None)
+                                        }
+                                        _ => return Err(unsupported("object assignment target")),
+                                    },
+                                    _ => return Err(unsupported("object assignment target")),
+                                };
+                                let depth = if matches!(store, Op::Set) { 2 } else { 0 };
+                                self.code.push(Op::Dup(depth));
+                                self.member_key(&p.name)?;
+                                self.code.push(Op::Get);
+                                if let Some(init) = default {
+                                    self.code.extend([
+                                        Op::Dup(0),
+                                        Op::Undefined,
+                                        Op::Binary(B::StrictEquality),
+                                    ]);
+                                    let defined = self.jump(Op::JumpFalse(0));
+                                    self.code.push(Op::Pop);
+                                    if let Some(key) = named_key {
+                                        self.named(init, key)?;
+                                    } else {
+                                        self.expr(init)?;
+                                    }
+                                    self.patch(defined);
+                                }
+                                self.code.extend([store, Op::Pop]);
+                            }
+                        }
+                    }
+                    self.depth -= 1;
+                    return Ok(());
+                }
                 let name = match &v.left {
                     A::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
                     A::StaticMemberExpression(m) => {
