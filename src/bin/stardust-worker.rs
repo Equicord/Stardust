@@ -72,7 +72,10 @@ impl Requests {
 
 fn main() -> io::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    limits::install()?;
+    // black_box keeps both builds the same shape, or LLVM rejects the profile.
+    if !std::hint::black_box(cfg!(profiling)) {
+        limits::install()?;
+    }
     let requests = Rc::new(Requests::default());
     let pending = Rc::new(Cell::new(None));
     let waited = Rc::new(Cell::new(Duration::ZERO));

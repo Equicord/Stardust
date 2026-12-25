@@ -58,10 +58,6 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 pub(super) fn install() -> io::Result<()> {
-    // black_box keeps both builds the same shape, or LLVM rejects the profile.
-    if std::hint::black_box(cfg!(profiling)) {
-        return Ok(());
-    }
     if confined()? {
         return drop_privileges();
     }
