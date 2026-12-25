@@ -220,6 +220,7 @@ impl Heap {
                 return Ok(true);
             }
             Kind::Getter(..) | Kind::Proxy(..) => return Err(Stop::Callbacks),
+            Kind::Symbol(..) => return Ok(false),
             Kind::DateValue(_) if !node.fields.contains("toJSON") => {
                 match self.date_method("toJSON", value, &[])? {
                     Value::String(text) => out.quote(&text)?,

@@ -114,7 +114,7 @@ fn collection_snapshots_follow_insertion_order() {
             set.add(3);
             let sum=0;
             map.forEach((v,k,m)=>{sum+=m.get(k)});
-            return map.values().join() === "4,3,5" && map.keys()[2]===obj && set.values().join()==="4,5,3" && sum===12;
+            return [...map.values()].join() === "4,3,5" && [...map.keys()][2]===obj && [...set.values()].join()==="4,5,3" && sum===12;
         }});
     "#).unwrap();
     let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &code).unwrap();

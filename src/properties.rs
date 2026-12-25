@@ -1,4 +1,6 @@
-use super::{Error, FIELD_BYTES, Heap, Kind, Str, Value, array_index, freed, payload};
+use super::{
+    Error, FIELD_BYTES, Heap, Kind, Name, Str, Value, array_index, freed, payload, symbols,
+};
 use std::ops::Range;
 
 type Accessor = (Option<usize>, Option<usize>);
@@ -22,7 +24,11 @@ impl Heap {
         Ok(None)
     }
 
-    pub(super) fn setter(&self, id: usize, key: &Str) -> Result<Option<usize>, Error> {
+    pub(super) fn setter<N: Name + ?Sized>(
+        &self,
+        id: usize,
+        key: &N,
+    ) -> Result<Option<usize>, Error> {
         let fields = &self.node(id)?.fields;
         let field = match fields.find(key) {
             Some(index) => fields.at(index),
@@ -58,7 +64,13 @@ pub(super) fn define(
         return Err(Error::Script("expected object".into()));
     };
     let id = *id;
-    let key = key.text()?;
+    let sym_id = heap.symbol_id(key)?;
+    let key_str = if sym_id.is_none() {
+        key.text()?
+    } else {
+        Str::from("")
+    };
+    let sym_key = sym_id.map(symbols::key);
     let given = &heap.node(*descriptor)?.fields;
     let flag = |name: &str| given.get(name).map(Value::truthy);
     let (enumerable, configurable, writable) =
@@ -77,13 +89,19 @@ pub(super) fn define(
     let node = heap.node(id)?;
     match node.kind {
         Kind::Proxy(..) | Kind::View(_) | Kind::UrlValue => {
-            return Err(Error::Script(format!("cannot define {key} on this object")));
+            return Err(Error::Script(format!(
+                "cannot define {} on this object",
+                sym_key.as_ref().map_or(key_str.as_str(), |s| s.0.as_str())
+            )));
         }
-        Kind::Array(_) if key == "length" => {
+        Kind::Array(_) if sym_id.is_none() && key_str == "length" => {
             return Err(Error::Script("cannot define array length".into()));
         }
-        Kind::Array(_) if let Some(index) = array_index(&key) => {
-            let exists = heap.has(id, &key)?;
+        Kind::Array(_)
+            if sym_id.is_none()
+                && let Some(index) = array_index(&key_str) =>
+        {
+            let exists = heap.has(id, &key_str)?;
             if accessor
                 || ![enumerable, configurable, writable]
                     .iter()
@@ -101,10 +119,16 @@ pub(super) fn define(
         _ => {}
     }
 
-    let old = node
-        .fields
-        .find(&key)
-        .and_then(|index| node.fields.at(index));
+    let old = match &sym_key {
+        Some(sym) => node
+            .fields
+            .find(sym)
+            .and_then(|index| node.fields.at(index)),
+        None => node
+            .fields
+            .find(&key_str)
+            .and_then(|index| node.fields.at(index)),
+    };
     let current = match old {
         Some(field) => heap.accessor(&field.value)?,
         None => None,
@@ -134,15 +158,19 @@ pub(super) fn define(
         return Ok(Value::Bool(false));
     }
     if !allowed {
-        return Err(Error::Script(format!("cannot define {key}")));
+        return Err(Error::Script(format!(
+            "cannot define {}",
+            sym_key.as_ref().map_or(key_str.as_str(), |s| s.0.as_str())
+        )));
     }
 
     let enumerable = enumerable.unwrap_or(old.is_some_and(|field| field.enumerable));
     let configurable = configurable.unwrap_or(old.is_some_and(|field| field.configurable));
+    let key_len = sym_key.as_ref().map_or(key_str.len(), |s| s.0.len());
     let cost = if old.is_some() {
         0
     } else {
-        FIELD_BYTES + key.len()
+        FIELD_BYTES + key_len
     };
     let refund = old.map_or(0, |field| freed(&field.value));
     let (value, mutable) = if accessor || (current.is_some() && !data) {
@@ -161,8 +189,13 @@ pub(super) fn define(
     heap.charge(cost + payload(&value))?;
     heap.remaining += refund;
     let fields = &mut heap.node_mut(id)?.fields;
-    fields.insert(key.clone(), value, mutable);
-    fields.configure(&key, enumerable, configurable);
+    if let Some(sym) = &sym_key {
+        fields.insert_key(sym, value, mutable);
+        fields.configure(sym, enumerable, configurable);
+    } else {
+        fields.insert_key(&key_str, value, mutable);
+        fields.configure(&key_str, enumerable, configurable);
+    }
     Ok(args[0].clone())
 }
 
@@ -176,7 +209,22 @@ pub(super) fn has_own(
     if matches!(source, Value::Undefined | Value::Null) {
         return Err(Error::Script("expected object".into()));
     }
-    let key: Str = args.get(1).unwrap_or(&Value::Undefined).text()?;
+    let key_arg = args.get(1).unwrap_or(&Value::Undefined);
+    if let Some(sym_id) = heap.symbol_id(key_arg)? {
+        let sym = symbols::key(sym_id);
+        return Ok(Value::Bool(match source {
+            Value::Ref(id) => {
+                let mut id = *id;
+                while let Kind::Proxy(target, _) = heap.node(id)?.kind {
+                    fuel.next().ok_or(Error::InstructionLimit)?;
+                    id = target;
+                }
+                heap.node(id)?.fields.contains(&sym)
+            }
+            _ => false,
+        }));
+    }
+    let key: Str = key_arg.text()?;
     let below = |len: usize| array_index(&key).is_some_and(|index| index < len);
     Ok(Value::Bool(match source {
         Value::Ref(id) => {

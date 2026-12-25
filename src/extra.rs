@@ -1,6 +1,6 @@
 use super::{
-    Array, Error, Heap, ITEM_BYTES, Kind, Native, Value,
-    arrays::{dense, position, receiver},
+    Array, Error, Heap, Kind, Native, Value,
+    arrays::{position, receiver},
     collections::spend,
     properties::same,
 };
@@ -43,12 +43,7 @@ const CONSTANTS: &[(&str, &str, f64)] = &[
     ("Number", "MIN_SAFE_INTEGER", -9007199254740991.),
 ];
 
-pub(super) const ARRAY: &[(&str, Native)] = &[
-    ("entries", entries),
-    ("keys", keys),
-    ("values", values),
-    ("fill", fill),
-];
+pub(super) const ARRAY: &[(&str, Native)] = &[("fill", fill)];
 
 const UNRESERVED: &str = "-_.!~*'()";
 const RESERVED: &str = ";/?:@&=+$,#";
@@ -336,58 +331,6 @@ fn decode_component(
     fuel: &mut Range<u64>,
 ) -> Result<Value, Error> {
     decode(heap, args, fuel, "")
-}
-
-fn entries(
-    heap: &mut Heap,
-    this: &Value,
-    _: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    let id = dense(heap, this, fuel)?;
-    let len = heap.array(id)?.len;
-    spend(fuel, len)?;
-    if len > heap.remaining / ITEM_BYTES {
-        return Err(Error::HeapLimit);
-    }
-    let mut items = Vec::with_capacity(len);
-    for index in 0..len {
-        let pair = vec![
-            Some(Value::Number(index as f64)),
-            Some(heap.item(this, index)?),
-        ];
-        items.push(Some(heap.new_array(pair)?));
-    }
-    heap.new_array(items)
-}
-
-fn keys(heap: &mut Heap, this: &Value, _: &[Value], fuel: &mut Range<u64>) -> Result<Value, Error> {
-    let id = receiver(heap, this)?;
-    let len = heap.array(id)?.len;
-    spend(fuel, len)?;
-    if len > heap.remaining / ITEM_BYTES {
-        return Err(Error::HeapLimit);
-    }
-    heap.new_array((0..len).map(|i| Some(Value::Number(i as f64))).collect())
-}
-
-fn values(
-    heap: &mut Heap,
-    this: &Value,
-    _: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    let id = dense(heap, this, fuel)?;
-    let len = heap.array(id)?.len;
-    spend(fuel, len)?;
-    if len > heap.remaining / ITEM_BYTES {
-        return Err(Error::HeapLimit);
-    }
-    let mut items = heap.array(id)?.items.clone();
-    for item in &mut items {
-        item.get_or_insert(Value::Undefined);
-    }
-    heap.new_array(items)
 }
 
 fn fill(

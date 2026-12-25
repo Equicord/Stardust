@@ -9,6 +9,7 @@ pub(super) struct Field {
     pub mutable: bool,
     pub enumerable: bool,
     pub configurable: bool,
+    pub symbol: bool,
 }
 
 #[derive(Clone, Default)]
@@ -23,6 +24,9 @@ pub(super) trait Name {
     fn same(&self, field: &Field) -> bool;
     fn names(&self, field: &Field) -> bool;
     fn owned(&self) -> Str;
+    fn is_symbol(&self) -> bool {
+        false
+    }
 }
 
 impl Name for str {
@@ -39,7 +43,7 @@ impl Name for str {
     }
 
     fn names(&self, field: &Field) -> bool {
-        field.key == *self
+        !field.symbol && field.key == *self
     }
 
     fn owned(&self) -> Str {
@@ -57,11 +61,11 @@ impl Name for Str {
     }
 
     fn same(&self, field: &Field) -> bool {
-        Str::same(self, &field.key)
+        !field.symbol && Str::same(self, &field.key)
     }
 
     fn names(&self, field: &Field) -> bool {
-        *self == field.key
+        !field.symbol && *self == field.key
     }
 
     fn owned(&self) -> Str {
@@ -90,7 +94,10 @@ impl Fields {
     }
 
     pub fn listed(&self) -> impl Iterator<Item = &Field> {
-        let listed = self.entries.iter().filter(|field| field.enumerable);
+        let listed = self
+            .entries
+            .iter()
+            .filter(|field| field.enumerable && !field.symbol);
         let mut indexed: Vec<_> = listed
             .clone()
             .filter_map(|field| Some((array_index(&field.key)?, field)))
@@ -148,6 +155,18 @@ impl Fields {
         }
     }
 
+    pub fn insert_key<N: Name + ?Sized>(&mut self, key: &N, value: Value, mutable: bool) {
+        if let Some(index) = self.find(key) {
+            let field = &mut self.entries[index];
+            field.value = value;
+            field.mutable = mutable;
+        } else if key.is_symbol() {
+            self.push_symbol(key.owned(), value, mutable);
+        } else {
+            self.push(key.owned(), value, mutable);
+        }
+    }
+
     pub fn configure<N: Name + ?Sized>(&mut self, name: &N, enumerable: bool, configurable: bool) {
         if let Some(index) = self.find(name) {
             self.entries[index].enumerable = enumerable;
@@ -161,13 +180,29 @@ impl Fields {
         }
     }
 
+    pub fn hide_all(&mut self) {
+        for field in &mut self.entries {
+            field.enumerable = false;
+            field.configurable = true;
+        }
+    }
+
     pub fn push(&mut self, key: Str, value: Value, mutable: bool) {
+        self.push_entry(key, value, mutable, false);
+    }
+
+    pub fn push_symbol(&mut self, key: Str, value: Value, mutable: bool) {
+        self.push_entry(key, value, mutable, true);
+    }
+
+    fn push_entry(&mut self, key: Str, value: Value, mutable: bool, symbol: bool) {
         self.entries.push(Field {
             key,
             value,
             mutable,
             enumerable: true,
             configurable: mutable,
+            symbol,
         });
         if self.entries.len() > SCANNED {
             if self.entries.len() * 2 > self.table.len() {

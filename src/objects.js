@@ -136,7 +136,7 @@ const proxyKeys = target => {
 
 const proxyValues = source => {
     const kind = proxyIterable(source);
-    if (!kind) refuse("value is not iterable");
+    if (!kind) return getIterator(source);
     if (kind === "map") return proxyTargetValues(source);
     const out = [];
     for (let i = 0; ; i++) {
@@ -157,16 +157,6 @@ const proxyApply = (target, receiver, args) => {
 };
 
 const proxyTyped = (ctor, source) => new ctor(arrayFrom(source));
-const proxyMap = source => {
-    const map = new Map();
-    for (const pair of source) map.set(pair[0], pair[1]);
-    return map;
-};
-const proxySetCollection = source => {
-    const set = new Set();
-    for (const item of source) set.add(item);
-    return set;
-};
 
 const arrayFallbacks = {
     push(...items) {

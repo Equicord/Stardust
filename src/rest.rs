@@ -1,4 +1,4 @@
-use super::{Array, Error, Heap, Kind, Op, Value};
+use super::{Array, Error, Heap, Kind, Op, Value, symbols};
 use std::{collections::HashSet, ops::Range};
 
 impl Heap {
@@ -10,10 +10,15 @@ impl Heap {
     ) -> Result<(), Error> {
         match op {
             Op::KeepKey => {
-                let key = stack.last().ok_or(Error::InvalidBytecode)?.text()?;
-                self.charge(key.len())?;
+                let top = stack.last().ok_or(Error::InvalidBytecode)?.clone();
                 let start = stack.len().checked_sub(3).ok_or(Error::InvalidBytecode)?;
-                stack.insert(start, Value::String(key));
+                if self.is_symbol(&top)? {
+                    stack.insert(start, top);
+                } else {
+                    let key = top.text()?;
+                    self.charge(key.len())?;
+                    stack.insert(start, Value::String(key));
+                }
             }
             Op::ObjectRest(count) => {
                 let source = stack.pop().ok_or(Error::InvalidBytecode)?;
@@ -24,15 +29,25 @@ impl Heap {
                 let result = Value::Ref(id);
                 self.spread_object(&result, &source, fuel)?;
                 let mut excluded = HashSet::new();
+                let mut excluded_symbols = HashSet::new();
                 for _ in 0..*count {
-                    let Some(Value::String(key)) = stack.pop() else {
-                        return Err(Error::InvalidBytecode);
-                    };
-                    excluded.insert(String::from(key));
+                    match stack.pop().ok_or(Error::InvalidBytecode)? {
+                        Value::String(key) => {
+                            excluded.insert(String::from(key));
+                        }
+                        val if let Some(sym_id) = self.symbol_id(&val)? => {
+                            excluded_symbols.insert(String::from(symbols::key(sym_id).0));
+                        }
+                        _ => return Err(Error::InvalidBytecode),
+                    }
                 }
-                self.node_mut(id)?
-                    .fields
-                    .retain(|field| !excluded.contains(field.key.as_str()));
+                self.node_mut(id)?.fields.retain(|field| {
+                    if field.symbol {
+                        !excluded_symbols.contains(field.key.as_str())
+                    } else {
+                        !excluded.contains(field.key.as_str())
+                    }
+                });
                 stack.push(result);
             }
             Op::ArrayRest => {
@@ -42,7 +57,13 @@ impl Heap {
                 let source = stack.pop().ok_or(Error::InvalidBytecode)?;
                 let id = self.alloc(Kind::Array(Array::default()))?;
                 let result = Value::Ref(id);
-                if index == 0.0 {
+                if let Value::Ref(iter_id) = source
+                    && matches!(self.node(iter_id)?.kind, Kind::Iterator(_))
+                {
+                    while let Some(item) = self.step_iterator(iter_id, fuel)? {
+                        self.append(&result, &item)?;
+                    }
+                } else if index == 0.0 {
                     self.spread_array(&result, &source, fuel)?;
                 } else {
                     for i in index as usize..self.length(&source)? {

@@ -1,7 +1,18 @@
-use super::{Error, FIELD_BYTES, Heap, Kind, Value, payload};
+use super::{Error, FIELD_BYTES, Heap, Kind, Str, Value, payload};
 use ::url::{Url, form_urlencoded, quirks};
 
 const MAX_BYTES: usize = 64 * 1024;
+
+pub(super) fn params_entries(heap: &Heap, id: usize) -> Result<Vec<(Str, Str)>, Error> {
+    if !matches!(heap.node(id)?.kind, Kind::ParamsValue(_)) {
+        return Err(Error::Script("expected URLSearchParams".into()));
+    }
+    let text = heap.get(&Value::Ref(id), "#query")?.text()?;
+    Ok(pairs(&text)?
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect())
+}
 
 fn checked(text: String) -> Result<String, Error> {
     if text.len() > MAX_BYTES {

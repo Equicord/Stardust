@@ -32,6 +32,8 @@ mod globals;
 mod import;
 #[path = "intrinsics.rs"]
 mod intrinsics;
+#[path = "iterators.rs"]
+mod iterators;
 #[path = "jobs.rs"]
 mod jobs;
 #[path = "json.rs"]
@@ -58,10 +60,14 @@ mod remove;
 mod rest;
 #[path = "strings.rs"]
 mod strings;
+#[path = "symbols.rs"]
+mod symbols;
 #[path = "timers.rs"]
 mod timers;
 #[path = "url.rs"]
 mod url;
+#[path = "weak.rs"]
+mod weak;
 use fields::{Fields, Name};
 use jobs::{Handler, Job, Queue};
 use std::time::{Duration, Instant};
@@ -76,7 +82,7 @@ const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 512;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
-const BUILTINS: [&str; 28] = [
+const BUILTINS: [&str; 32] = [
     "Array",
     "String",
     "Number",
@@ -89,6 +95,10 @@ const BUILTINS: [&str; 28] = [
     "Boolean",
     "RegExp",
     "WeakMap",
+    "WeakSet",
+    "WeakRef",
+    "FinalizationRegistry",
+    "Symbol",
     "ArrayBuffer",
     "DataView",
     "Uint8Array",
@@ -117,7 +127,7 @@ const FUNCTION: usize = 7;
 const OBJECT: usize = 8;
 const BOOLEAN: usize = 9;
 const REGEXP: usize = 10;
-const ERROR: usize = 20;
+const ERROR: usize = 24;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -164,6 +174,13 @@ enum Kind {
     Keys,
     Buffer(Vec<u8>),
     WeakMap(std::collections::HashMap<usize, Value>),
+    WeakSet(std::collections::HashSet<usize>),
+    WeakRef(Option<usize>),
+    FinalizationRegistry(Box<weak::Registry>),
+    Symbol(u64, Option<Str>),
+    Iterator(Box<iterators::Cursor>),
+    UserIterator(usize, usize),
+    Collection(&'static str),
     View(buffers::View),
 }
 
@@ -180,6 +197,10 @@ struct Heap {
     remaining: usize,
     engine: usize,
     prototypes: [usize; BUILTINS.len()],
+    iterator_prototype: usize,
+    next_symbol: u64,
+    symbol_registry: std::collections::HashMap<Str, usize>,
+    finalizers: std::collections::VecDeque<(usize, Value)>,
     names: Rc<std::collections::HashMap<usize, (Str, usize)>>,
     timers: timers::Timers,
     regexes: std::collections::VecDeque<regexp::Cached>,
@@ -260,6 +281,11 @@ impl Heap {
         fuel.next().ok_or(Error::InstructionLimit)?;
         let text = if let Value::Ref(id) = value {
             match self.node(*id)?.kind {
+                Kind::Symbol(..) => {
+                    return Err(Error::Script(
+                        "cannot convert a Symbol value to a string".into(),
+                    ));
+                }
                 Kind::UrlValue => self.get(value, "href")?.text()?,
                 Kind::ParamsValue(_) => self.get(value, "#query")?.text()?,
                 Kind::Array(_) => {
@@ -406,6 +432,8 @@ impl Heap {
         if let Some(field) = position.and_then(|position| fields.at_mut(position)) {
             field.value = value;
             field.mutable = mutable;
+        } else if key.is_symbol() {
+            fields.push_symbol(key.owned(), value, mutable);
         } else {
             fields.push(key.owned(), value, mutable);
         }
@@ -615,7 +643,7 @@ impl Heap {
         keys.extend(
             node.fields
                 .iter()
-                .filter(|field| hidden || field.enumerable)
+                .filter(|field| (hidden || field.enumerable) && !field.symbol)
                 .map(|field| field.key.clone()),
         );
         if keys[named..].iter().any(|key| array_index(key).is_some()) {
@@ -674,6 +702,13 @@ impl Heap {
                     && let Kind::Map(map) = &self.node(*id)?.kind =>
             {
                 Ok(Value::Number(map.len() as f64))
+            }
+            Value::Ref(id) if let Kind::Symbol(_, desc) = &self.node(*id)?.kind => {
+                if key == "description" {
+                    Ok(desc.clone().map_or(Value::Undefined, Value::String))
+                } else {
+                    self.inherited(self.builtin_prototype("Symbol"), name)
+                }
             }
             Value::Ref(id) => self.inherited(*id, name),
             Value::String(s) if key == "length" => Ok(Value::Number(s.units() as f64)),
@@ -737,6 +772,7 @@ impl Heap {
                         | Kind::Builtin(_)
                         | Kind::Native(..)
                         | Kind::Loop(..)
+                        | Kind::Collection(_)
                         | Kind::DefinePlugin
                         | Kind::Freeze
                         | Kind::Keys
@@ -747,6 +783,7 @@ impl Heap {
             Value::Ref(id) if matches!(self.node(*id)?.kind, Kind::Proxy(..)) => {
                 return self.proxy_type_of(*id);
             }
+            Value::Ref(id) if matches!(self.node(*id)?.kind, Kind::Symbol(..)) => "symbol",
             Value::Ref(_) | Value::Bytes(_) | Value::Null => "object",
             Value::Undefined => "undefined",
             Value::Bool(_) => "boolean",
@@ -845,7 +882,8 @@ impl Heap {
                         let mut map = serde_json::Map::new();
                         for field in node.fields.listed() {
                             let (key, item) = (&field.key, &field.value);
-                            if matches!(item, Value::Undefined) {
+                            if !field.enumerable || field.symbol || matches!(item, Value::Undefined)
+                            {
                                 continue;
                             }
                             *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;
@@ -891,6 +929,7 @@ impl Heap {
         limit: usize,
     ) -> Result<(), Error> {
         let mut promote = self.timers.next().is_none()
+            && self.finalizers.is_empty()
             && !matches!(result, Value::Ref(id) if Some(*id) != plugin && *id != 0);
         if promote
             && !self.tenured.is_empty()
@@ -916,6 +955,10 @@ impl Heap {
         seen.resize(self.nodes.len(), false);
         let mut todo = vec![0, self.engine];
         todo.extend(self.prototypes);
+        if self.iterator_prototype != 0 {
+            todo.push(self.iterator_prototype);
+        }
+        todo.extend(self.symbol_registry.values().copied());
         todo.extend(self.names.keys());
         todo.extend(plugin);
         if let Value::Ref(id) = result {
@@ -925,6 +968,13 @@ impl Heap {
         let mut last_program = None;
         let mut weak = std::collections::HashMap::<usize, Vec<usize>>::new();
         let mut used = self.timers.trace(&mut todo);
+        for (cb, held) in &self.finalizers {
+            todo.push(*cb);
+            used += size_of::<(usize, Value)>() + payload(held);
+            if let Value::Ref(id) = held {
+                todo.push(*id);
+            }
+        }
         while let Some(id) = todo.pop() {
             let node = self.node(id)?;
             if std::mem::replace(&mut seen[id], true) {
@@ -948,6 +998,21 @@ impl Heap {
                         }
                     }
                 }
+            }
+            if let Kind::WeakSet(entries) = &node.kind {
+                used += entries.capacity() * (size_of::<usize>() + 16);
+            }
+            if let Kind::FinalizationRegistry(reg) = &node.kind {
+                used += reg.trace(&mut todo);
+            }
+            if let Kind::Symbol(_, Some(desc)) = &node.kind {
+                used += desc.capacity();
+            }
+            if let Kind::Iterator(cursor) = &node.kind {
+                used += cursor.trace(&mut todo);
+            }
+            if let Kind::UserIterator(iter, next) = node.kind {
+                todo.extend([iter, next]);
             }
             if let Kind::Closure(program, ..) = &node.kind
                 && last_program.replace(program.0.functions.as_ptr())
@@ -1048,19 +1113,43 @@ impl Heap {
             }
         }
         self.free.clear();
+        let mut ready_finalizers = Vec::new();
         for (i, slot) in self.nodes.iter_mut().enumerate() {
             if !seen[i] {
                 *slot = None;
                 self.free.push(i);
-            } else if let Some(Node {
-                kind: Kind::WeakMap(entries),
-                ..
-            }) = slot
-            {
-                let before = entries.len();
-                entries.retain(|key, _| seen[*key]);
-                promote &= entries.len() == before;
+            } else if let Some(Node { kind, .. }) = slot {
+                match kind {
+                    Kind::WeakMap(entries) => {
+                        let before = entries.len();
+                        entries.retain(|key, _| seen[*key]);
+                        promote &= entries.len() == before;
+                    }
+                    Kind::WeakSet(entries) => {
+                        let before = entries.len();
+                        entries.retain(|key| seen[*key]);
+                        promote &= entries.len() == before;
+                    }
+                    Kind::WeakRef(target) => {
+                        if let Some(t) = *target
+                            && !seen[t]
+                        {
+                            *target = None;
+                            promote = false;
+                        }
+                    }
+                    Kind::FinalizationRegistry(reg) => {
+                        if reg.sweep(&seen, &mut ready_finalizers) {
+                            promote = false;
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        if !ready_finalizers.is_empty() {
+            promote = false;
+            self.finalizers.extend(ready_finalizers);
         }
         if promote {
             self.tenured = seen;
@@ -1281,9 +1370,11 @@ impl Sandbox {
 
         let promise = heap.alloc(Kind::NewPromise)?;
         let is_promise = heap.alloc(Kind::Native(promises::is_promise, None))?;
+        let wrap_iter = heap.alloc(Kind::Native(iterators::wrap_iterator, None))?;
         for (name, value) in [
             ("Promise", Value::Ref(promise)),
             ("__isPromise", Value::Ref(is_promise)),
+            ("__wrapIterator", Value::Ref(wrap_iter)),
             ("globalThis", Value::Ref(global)),
             ("this", Value::Ref(global)),
             ("undefined", Value::Undefined),
@@ -1310,8 +1401,10 @@ impl Sandbox {
         vm.heap
             .node_mut(0)?
             .fields
-            .retain(|field| field.key != "__isPromise");
+            .retain(|field| field.key != "__isPromise" && field.key != "__wrapIterator");
         vm.heap.builtin_prototypes()?;
+        vm.heap.install_iterators()?;
+        vm.heap.symbol_to_string_tag()?;
         let proto = vm.heap.prototypes[ARRAY];
         let natives = arrays::METHODS
             .iter()
@@ -1628,6 +1721,10 @@ impl Sandbox {
                 }
                 self.heap
                     .collect(self.plugin, &Value::Undefined, self.limits.heap_bytes)?;
+                if !self.heap.finalizers.is_empty() {
+                    let mut fuel = 0..self.limits.instructions;
+                    self.run_finalizers(&Value::Undefined, end, &mut fuel)?;
+                }
                 if start.elapsed() >= timeout {
                     return Err(Error::Timeout);
                 }
@@ -1792,11 +1889,50 @@ impl Sandbox {
         let value = self.run_jobs(frame, stack, end, fuel, await_timers)?;
         self.heap
             .collect(self.plugin, &value, self.limits.heap_bytes)?;
+        if !self.heap.finalizers.is_empty() {
+            self.run_finalizers(&value, end, fuel)?;
+        }
         if Instant::now() >= end {
             return Err(Error::Timeout);
         }
         self.closed = false;
         Ok(value)
+    }
+
+    fn run_finalizers(
+        &mut self,
+        keep: &Value,
+        end: Instant,
+        fuel: &mut std::ops::Range<u64>,
+    ) -> Result<(), Error> {
+        for _ in 0..4 {
+            let mut ran = false;
+            while let Some((callback, held)) = self.heap.finalizers.pop_front() {
+                if Instant::now() >= end {
+                    return Err(Error::Timeout);
+                }
+                if fuel.is_empty() {
+                    return Err(Error::InstructionLimit);
+                }
+                ran = true;
+                let mut stack = Vec::new();
+                let frame =
+                    self.helper("fireFinalizer", &[Value::Ref(callback), held], &mut stack)?;
+                match self.run_jobs(frame, stack, end, fuel, false) {
+                    Ok(_) | Err(Error::Script(_) | Error::Unsupported(_) | Error::StackLimit) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if !ran {
+                break;
+            }
+            self.heap
+                .collect(self.plugin, keep, self.limits.heap_bytes)?;
+            if self.heap.finalizers.is_empty() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn run_jobs(
@@ -2239,7 +2375,22 @@ impl Sandbox {
                                     };
                                     let right = take(right)?;
                                     let left = take(left)?;
-                                    if *operator == BinaryOperator::Addition
+                                    if self.heap.is_symbol(&left)? || self.heap.is_symbol(&right)? {
+                                        if operator.is_equality() {
+                                            Value::Bool(
+                                                (left == right)
+                                                    ^ matches!(
+                                                        operator,
+                                                        BinaryOperator::Inequality
+                                                            | BinaryOperator::StrictInequality
+                                                    ),
+                                            )
+                                        } else {
+                                            return Err(Error::Script(
+                                                "cannot convert a Symbol value".into(),
+                                            ));
+                                        }
+                                    } else if *operator == BinaryOperator::Addition
                                         && (matches!(left, Value::Ref(_))
                                             || matches!(right, Value::Ref(_)))
                                     {
@@ -2302,24 +2453,37 @@ impl Sandbox {
                                             "expected an object after in".into(),
                                         ));
                                     };
-                                    let key = left.into_text()?;
                                     if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
-                                        let next = self.helper(
-                                            "proxyHas",
-                                            &[right, Value::String(key)],
-                                            &mut stack,
-                                        )?;
+                                        let key = if self.heap.symbol_id(&left)?.is_some() {
+                                            left
+                                        } else {
+                                            Value::String(left.into_text()?)
+                                        };
+                                        let next =
+                                            self.helper("proxyHas", &[right, key], &mut stack)?;
                                         frame.pc = pc;
                                         callers.push(std::mem::replace(&mut frame, next));
                                         continue 'frame;
                                     }
-                                    Value::Bool(
-                                        self.heap.has(id, &key)?
-                                            || !matches!(
-                                                self.heap.get(&right, &key)?,
-                                                Value::Undefined
-                                            ),
-                                    )
+                                    if let Some(sym_id) = self.heap.symbol_id(&left)? {
+                                        let sym = symbols::key(sym_id);
+                                        Value::Bool(
+                                            self.heap.has(id, &sym)?
+                                                || !matches!(
+                                                    self.heap.get_symbol(&right, sym_id)?,
+                                                    Value::Undefined
+                                                ),
+                                        )
+                                    } else {
+                                        let key = left.into_text()?;
+                                        Value::Bool(
+                                            self.heap.has(id, &key)?
+                                                || !matches!(
+                                                    self.heap.get(&right, &key)?,
+                                                    Value::Undefined
+                                                ),
+                                        )
+                                    }
                                 } else if *op == BinaryOperator::Instanceof {
                                     Value::Bool(self.heap.instance_of(&left, &right)?)
                                 } else {
@@ -2330,6 +2494,16 @@ impl Sandbox {
                                 let value = pop(&mut stack)?;
                                 if op.is_typeof() {
                                     Value::String(Str::common(self.heap.type_of(&value)?))
+                                } else if self.heap.is_symbol(&value)? {
+                                    match op {
+                                        UnaryOperator::LogicalNot => Value::Bool(false),
+                                        UnaryOperator::Void => Value::Undefined,
+                                        _ => {
+                                            return Err(Error::Script(
+                                                "cannot convert a Symbol value to a number".into(),
+                                            ));
+                                        }
+                                    }
                                 } else {
                                     if payload(&value) > LARGE_TEXT {
                                         check_at = 0;
@@ -2364,37 +2538,99 @@ impl Sandbox {
                                     callers.push(std::mem::replace(&mut frame, next));
                                     continue 'frame;
                                 }
-                                if let Value::Ref(id) = source
-                                    && matches!(self.heap.node(id)?.kind, Kind::Map(_))
-                                {
-                                    maps::iterate(&mut self.heap, &source, fuel)?
-                                } else if matches!(source, Value::String(_)) {
-                                    let array = self.heap.import(&serde_json::json!([]), 0)?;
-                                    self.heap.spread_array(&array, &source, fuel)?;
-                                    array
+                                if let Some(iter) = self.heap.iterate_native(&source)? {
+                                    iter
                                 } else {
-                                    source
+                                    let next = self.helper("getIterator", &[source], &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
                                 }
                             }
                             Op::Next(end) => {
-                                let [.., source, Value::Number(index)] = stack.as_mut_slice()
-                                else {
-                                    return Err(Error::InvalidBytecode);
-                                };
-                                if !matches!(source, Value::Bytes(_))
-                                    && !matches!(source, Value::Ref(i) if matches!(self.heap.node(*i)?.kind,Kind::Array(_)|Kind::View(buffers::View{name:"Uint8Array"|"Uint32Array"|"Int32Array",..})))
+                                if let [.., Value::Ref(id), Value::Number(state), Value::Ref(_)] =
+                                    stack.as_slice()
+                                    && *state == 1.0
+                                    && matches!(self.heap.node(*id)?.kind, Kind::UserIterator(..))
                                 {
-                                    return Err(Error::Unsupported("non-array iteration".into()));
+                                    let pair = pop(&mut stack)?;
+                                    let done = self.heap.item(&pair, 0)?.truthy();
+                                    let slot = stack.last_mut().ok_or(Error::InvalidBytecode)?;
+                                    if done {
+                                        *slot = Value::Number(2.0);
+                                        pc = *end;
+                                        continue;
+                                    }
+                                    *slot = Value::Number(0.0);
+                                    self.heap.item(&pair, 1)?
+                                } else {
+                                    let [.., source, Value::Number(index)] = stack.as_mut_slice()
+                                    else {
+                                        return Err(Error::InvalidBytecode);
+                                    };
+                                    if let Value::Ref(id) = *source {
+                                        match self.heap.node(id)?.kind {
+                                            Kind::Iterator(_) => {
+                                                let Some(value) =
+                                                    self.heap.step_iterator(id, fuel)?
+                                                else {
+                                                    pc = *end;
+                                                    continue;
+                                                };
+                                                value
+                                            }
+                                            Kind::UserIterator(iter, next_fn) => {
+                                                if *index == 2.0 {
+                                                    pc = *end;
+                                                    continue;
+                                                }
+                                                *index = 1.0;
+                                                let next = self.helper(
+                                                    "stepIterator",
+                                                    &[Value::Ref(iter), Value::Ref(next_fn)],
+                                                    &mut stack,
+                                                )?;
+                                                frame.pc = pc - 1;
+                                                callers.push(std::mem::replace(&mut frame, next));
+                                                continue 'frame;
+                                            }
+                                            Kind::Array(_)
+                                            | Kind::View(buffers::View {
+                                                name:
+                                                    "Uint8Array" | "Uint16Array" | "Uint32Array"
+                                                    | "Int32Array",
+                                                ..
+                                            }) => {
+                                                let len = self.heap.length(source)?;
+                                                let at = *index as usize;
+                                                if at >= len {
+                                                    pc = *end;
+                                                    continue;
+                                                }
+                                                let value = self.heap.item(source, at)?;
+                                                *index += 1.0;
+                                                value
+                                            }
+                                            _ => {
+                                                return Err(Error::Script(
+                                                    "value is not iterable".into(),
+                                                ));
+                                            }
+                                        }
+                                    } else if matches!(source, Value::Bytes(_)) {
+                                        let len = self.heap.length(source)?;
+                                        let at = *index as usize;
+                                        if at >= len {
+                                            pc = *end;
+                                            continue;
+                                        }
+                                        let value = self.heap.item(source, at)?;
+                                        *index += 1.0;
+                                        value
+                                    } else {
+                                        return Err(Error::Script("value is not iterable".into()));
+                                    }
                                 }
-                                let len = self.heap.length(source)?;
-                                let at = *index as usize;
-                                if at >= len {
-                                    pc = *end;
-                                    continue;
-                                }
-                                let value = self.heap.item(source, at)?;
-                                *index += 1.0;
-                                value
                             }
                             Op::NextKey(end) => {
                                 let Some(key) = self.heap.next_key(&mut stack, fuel)? else {
@@ -2559,18 +2795,25 @@ impl Sandbox {
                                     continue;
                                 }
                                 let popped;
+                                let mut raw_symbol = None;
                                 let key = match op {
                                     Op::GetNamed(index) | Op::PrepareNamed(index) => {
                                         fuel.next().ok_or(Error::InstructionLimit)?;
-                                        &program.0.strings[*index]
+                                        Some(&program.0.strings[*index])
                                     }
                                     Op::GetLocal(_, index) => {
                                         fuel.next().ok_or(Error::InstructionLimit)?;
-                                        &program.0.strings[*index as usize]
+                                        Some(&program.0.strings[*index as usize])
                                     }
                                     _ => {
-                                        popped = pop(&mut stack)?.into_text()?;
-                                        &popped
+                                        let raw = pop(&mut stack)?;
+                                        if let Some(sym_id) = self.heap.symbol_id(&raw)? {
+                                            raw_symbol = Some((sym_id, raw));
+                                            None
+                                        } else {
+                                            popped = raw.into_text()?;
+                                            Some(&popped)
+                                        }
                                     }
                                 };
                                 let owned;
@@ -2584,36 +2827,70 @@ impl Sandbox {
                                 if payload(receiver) > LARGE_TEXT {
                                     check_at = 0;
                                 }
-                                if key == "prototype"
-                                    && let Value::Ref(id) = *receiver
-                                {
-                                    self.heap.prototype_of(id)?;
-                                }
+                                if let Some((sym_id, raw_key)) = raw_symbol {
+                                    let value = if let Value::Ref(id) = *receiver
+                                        && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
+                                    {
+                                        let handler = Value::Ref(traps);
+                                        if let Value::Ref(func) = self.heap.get(&handler, "get")? {
+                                            let next = self.frame(
+                                                func,
+                                                handler,
+                                                &[Value::Ref(target), raw_key, receiver.clone()],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        self.heap.get_symbol(&Value::Ref(target), sym_id)?
+                                    } else {
+                                        self.heap.get_symbol(receiver, sym_id)?
+                                    };
+                                    if let Value::Ref(id) = value
+                                        && let Kind::Getter(get, _) = self.heap.node(id)?.kind
+                                    {
+                                        let next =
+                                            self.getter(get, receiver.clone(), &mut stack)?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    value
+                                } else {
+                                    let key = key.ok_or(Error::InvalidBytecode)?;
+                                    if key == "prototype"
+                                        && let Value::Ref(id) = *receiver
+                                    {
+                                        self.heap.prototype_of(id)?;
+                                    }
 
-                                if self.heap.is_proxy(receiver)? {
-                                    let next = self.helper(
-                                        "proxyGet",
-                                        &[
-                                            receiver.clone(),
-                                            Value::String(key.clone()),
-                                            receiver.clone(),
-                                        ],
-                                        &mut stack,
-                                    )?;
-                                    frame.pc = pc;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue 'frame;
+                                    if self.heap.is_proxy(receiver)? {
+                                        let next = self.helper(
+                                            "proxyGet",
+                                            &[
+                                                receiver.clone(),
+                                                Value::String(key.clone()),
+                                                receiver.clone(),
+                                            ],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    let value = self.heap.get(receiver, key)?;
+                                    if let Value::Ref(id) = value
+                                        && let Kind::Getter(get, _) = self.heap.node(id)?.kind
+                                    {
+                                        let next =
+                                            self.getter(get, receiver.clone(), &mut stack)?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    value
                                 }
-                                let value = self.heap.get(receiver, key)?;
-                                if let Value::Ref(id) = value
-                                    && let Kind::Getter(get, _) = self.heap.node(id)?.kind
-                                {
-                                    let next = self.getter(get, receiver.clone(), &mut stack)?;
-                                    frame.pc = pc;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue 'frame;
-                                }
-                                value
                             }
                             Op::Set => {
                                 if let [.., Value::Ref(id), Value::Number(index), value] =
@@ -2642,89 +2919,132 @@ impl Sandbox {
                                     }
                                 }
                                 let value = pop(&mut stack)?;
-                                let key = pop(&mut stack)?.into_text()?;
+                                let raw_key = pop(&mut stack)?;
                                 let Value::Ref(id) = pop(&mut stack)? else {
                                     return Err(Error::Script("expected object".into()));
                                 };
                                 if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
-                                    let next = self.helper(
-                                        "applySet",
-                                        &[Value::Ref(id), Value::String(key), value],
-                                        &mut stack,
-                                    )?;
-                                    frame.pc = pc;
-                                    callers.push(std::mem::replace(&mut frame, next));
-                                    continue 'frame;
-                                }
-                                if matches!(&*key, "name" | "length")
-                                    && self.heap.type_of(&Value::Ref(id))? == "function"
-                                    && !self.heap.node(id)?.fields.contains(&key)
-                                {
-                                    return Err(Error::Script(format!("cannot assign to {key}")));
-                                }
-                                if key == "length"
-                                    && matches!(self.heap.node(id)?.kind, Kind::Array(_))
-                                {
-                                    let len = value.number()?;
-                                    if len.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&len)
-                                    {
-                                        return Err(Error::Script("invalid array length".into()));
-                                    }
-                                    if self.heap.node(id)?.frozen {
-                                        return Err(Error::Script(
-                                            "cannot assign to length".into(),
-                                        ));
-                                    }
-                                    let len = len as usize;
-                                    let node = self.heap.node_mut(id)?;
-                                    if fuel.nth(node.fields.len()).is_none() {
-                                        return Err(Error::InstructionLimit);
-                                    }
-                                    if !node.fields.is_empty() {
-                                        node.fields.retain(|field| {
-                                            array_index(&field.key).is_none_or(|i| i < len)
-                                        });
-                                    }
-                                    let array = self.heap.array_mut(id)?;
-                                    if fuel.nth(array.items.len().saturating_sub(len)).is_none() {
-                                        return Err(Error::InstructionLimit);
-                                    }
-                                    array.items.truncate(len);
-                                    array.len = len;
-                                } else if let Kind::View(view) = self.heap.node(id)?.kind {
-                                    if view.name == "DataView" {
-                                        return Err(Error::Script("invalid view property".into()));
-                                    }
-                                    let i = key
-                                        .parse::<usize>()
-                                        .map_err(|_| Error::Script("invalid array index".into()))?;
-                                    view.set(&mut self.heap, i, &value)?;
-                                } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
-                                    self.heap.url_set(id, &key, &value)?;
-                                } else if let Err(error) = self.heap.assign(id, &key, value.clone())
-                                {
-                                    let Some(set) = self.heap.setter(id, &key)? else {
-                                        return Err(error);
+                                    let key = if self.heap.symbol_id(&raw_key)?.is_some() {
+                                        raw_key
+                                    } else {
+                                        Value::String(raw_key.into_text()?)
                                     };
                                     let next = self.helper(
-                                        "applySetter",
-                                        &[Value::Ref(set), Value::Ref(id), value],
+                                        "applySet",
+                                        &[Value::Ref(id), key, value],
                                         &mut stack,
                                     )?;
                                     frame.pc = pc;
                                     callers.push(std::mem::replace(&mut frame, next));
                                     continue 'frame;
                                 }
-                                value
+                                if let Some(sym_id) = self.heap.symbol_id(&raw_key)? {
+                                    let sym = symbols::key(sym_id);
+                                    if let Err(error) =
+                                        self.heap.put_field(id, &sym, value.clone(), true)
+                                    {
+                                        let Some(set) = self.heap.setter(id, &sym)? else {
+                                            return Err(error);
+                                        };
+                                        let next = self.helper(
+                                            "applySetter",
+                                            &[Value::Ref(set), Value::Ref(id), value],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    value
+                                } else {
+                                    let key = raw_key.into_text()?;
+                                    if matches!(&*key, "name" | "length")
+                                        && self.heap.type_of(&Value::Ref(id))? == "function"
+                                        && !self.heap.node(id)?.fields.contains(&key)
+                                    {
+                                        return Err(Error::Script(format!(
+                                            "cannot assign to {key}"
+                                        )));
+                                    }
+                                    if key == "length"
+                                        && matches!(self.heap.node(id)?.kind, Kind::Array(_))
+                                    {
+                                        let len = value.number()?;
+                                        if len.fract() != 0.
+                                            || !(0.0..=u32::MAX as f64).contains(&len)
+                                        {
+                                            return Err(Error::Script(
+                                                "invalid array length".into(),
+                                            ));
+                                        }
+                                        if self.heap.node(id)?.frozen {
+                                            return Err(Error::Script(
+                                                "cannot assign to length".into(),
+                                            ));
+                                        }
+                                        let len = len as usize;
+                                        let node = self.heap.node_mut(id)?;
+                                        if fuel.nth(node.fields.len()).is_none() {
+                                            return Err(Error::InstructionLimit);
+                                        }
+                                        if !node.fields.is_empty() {
+                                            node.fields.retain(|field| {
+                                                array_index(&field.key).is_none_or(|i| i < len)
+                                            });
+                                        }
+                                        let array = self.heap.array_mut(id)?;
+                                        if fuel
+                                            .nth(array.items.len().saturating_sub(len))
+                                            .is_none()
+                                        {
+                                            return Err(Error::InstructionLimit);
+                                        }
+                                        array.items.truncate(len);
+                                        array.len = len;
+                                    } else if let Kind::View(view) = self.heap.node(id)?.kind {
+                                        if view.name == "DataView" {
+                                            return Err(Error::Script(
+                                                "invalid view property".into(),
+                                            ));
+                                        }
+                                        let i = key.parse::<usize>().map_err(|_| {
+                                            Error::Script("invalid array index".into())
+                                        })?;
+                                        view.set(&mut self.heap, i, &value)?;
+                                    } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
+                                        self.heap.url_set(id, &key, &value)?;
+                                    } else if let Err(error) =
+                                        self.heap.assign(id, &key, value.clone())
+                                    {
+                                        let Some(set) = self.heap.setter(id, &key)? else {
+                                            return Err(error);
+                                        };
+                                        let next = self.helper(
+                                            "applySetter",
+                                            &[Value::Ref(set), Value::Ref(id), value],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    value
+                                }
                             }
 
                             Op::Define(_) | Op::Getter(_) | Op::Setter(_) => {
                                 let value = pop(&mut stack)?;
-                                let key = pop(&mut stack)?.into_text()?;
+                                let raw_key = pop(&mut stack)?;
                                 let Value::Ref(id) = pop(&mut stack)? else {
                                     return Err(Error::InvalidBytecode);
                                 };
-                                self.heap.member(op, id, &key, value)?;
+                                if let Some(sym_id) = self.heap.symbol_id(&raw_key)? {
+                                    let sym = symbols::key(sym_id);
+                                    self.heap.member(op, id, &sym, value)?;
+                                } else {
+                                    let key = raw_key.into_text()?;
+                                    self.heap.member(op, id, &key, value)?;
+                                }
                                 continue;
                             }
                             Op::Delete => {
@@ -2770,7 +3090,25 @@ impl Sandbox {
                                         self.heap.spread_object(target, &source, fuel)?
                                     }
                                     Op::SpreadArray => {
-                                        self.heap.spread_array(target, &source, fuel)?
+                                        if let Value::Ref(id) = source
+                                            && let Kind::UserIterator(iter, next_fn) =
+                                                self.heap.node(id)?.kind
+                                        {
+                                            let target = pop(&mut stack)?;
+                                            let next = self.helper(
+                                                "drainInto",
+                                                &[target, Value::Ref(iter), Value::Ref(next_fn)],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        if !self.heap.spread_native(target, &source, fuel)? {
+                                            return Err(Error::Script(
+                                                "value is not iterable".into(),
+                                            ));
+                                        }
                                     }
                                     _ => self.heap.append(target, &source)?,
                                 }
@@ -2797,6 +3135,31 @@ impl Sandbox {
                                     frame.pc = pc - 1;
                                     callers.push(std::mem::replace(&mut frame, next));
                                     continue 'frame;
+                                }
+                                if matches!(op, Op::ArrayRest)
+                                    && let [.., Value::Ref(id), Value::Number(state)] =
+                                        stack.as_slice()
+                                    && let Kind::UserIterator(iter, next_fn) =
+                                        self.heap.node(*id)?.kind
+                                {
+                                    let done = *state == 2.0;
+                                    stack.pop();
+                                    stack.pop();
+                                    if done {
+                                        let empty = self.heap.new_array(Vec::new())?;
+                                        stack.push(empty);
+                                    } else {
+                                        let next = self.helper(
+                                            "drainIterator",
+                                            &[Value::Ref(iter), Value::Ref(next_fn)],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    check_at = 0;
+                                    continue;
                                 }
                                 self.heap.rest(op, &mut stack, fuel)?;
                                 check_at = 0;
@@ -2974,6 +3337,27 @@ impl Sandbox {
                                     Kind::Builtin(method) => {
                                         self.heap.builtin(method, &receiver, &args, fuel)?
                                     }
+                                    Kind::Collection(kind) => {
+                                        let kind = *kind;
+                                        let target = self.heap.new_collection(kind)?;
+                                        if let Some(source) = args.first()
+                                            && !matches!(source, Value::Undefined | Value::Null)
+                                            && !self.heap.fill_collection_native(
+                                                kind, &target, source, fuel,
+                                            )?
+                                        {
+                                            let keyed = matches!(kind, "Map" | "WeakMap");
+                                            let next = self.helper(
+                                                "fillCollection",
+                                                &[target, source.clone(), Value::Bool(keyed)],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        target
+                                    }
                                     Kind::Native(native, Some(fallback))
                                         if !matches!(&receiver, Value::Ref(target) if matches!(self.heap.node(*target)?.kind, Kind::Array(_)))
                                             || self
@@ -3012,18 +3396,6 @@ impl Sandbox {
                                     }
                                     Kind::Native(native, fallback) => {
                                         let (native, fallback) = (*native, *fallback);
-                                        if let Some(helper) =
-                                            self.heap.proxy_native(native, &args)?
-                                        {
-                                            let next = self.helper(
-                                                helper,
-                                                &[args[0].clone()],
-                                                &mut stack,
-                                            )?;
-                                            frame.pc = pc;
-                                            callers.push(std::mem::replace(&mut frame, next));
-                                            continue 'frame;
-                                        }
                                         let result =
                                             native(&mut self.heap, &receiver, &args, fuel)?;
                                         if let Some(fallback) = fallback

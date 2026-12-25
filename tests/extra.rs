@@ -49,7 +49,7 @@ fn object_helpers() {
 fn array_and_typed_array_methods() {
     check(&[
         (
-            "const a=[10,,30]; JSON.stringify([a.keys(),a.values(),a.entries()])",
+            "const a=[10,,30]; JSON.stringify([[...a.keys()],[...a.values()],[...a.entries()]])",
             "[[0,1,2],[10,null,30],[[0,10],[1,null],[2,30]]]",
         ),
         (
@@ -192,7 +192,7 @@ fn hostile_limits_hold() {
     };
     for code in [
         "const a=[]; a.length=100000; a.fill(1)",
-        "const a=[]; a.length=100000; a.keys()",
+        "const a=[]; a.length=100000; [...a.keys()]",
         "const u=new Uint8Array(100000); u.fill(1)",
         "encodeURIComponent('a'.repeat(20000))",
         "decodeURIComponent('%20'.repeat(10000))",
@@ -209,7 +209,7 @@ fn hostile_limits_hold() {
         "encodeURIComponent('😀'.repeat(80000))",
         "const a=Array.from({length:30000},()=>0x20AC); String.fromCharCode(...a)",
         "const a=Array.from({length:30000},()=>0x1F600); String.fromCodePoint(...a)",
-        "const a=Array.from({length:20000},(_,i)=>i); a.entries()",
+        "const a=Array.from({length:20000},(_,i)=>i); [...a.entries()]",
         "'a'.repeat(10000).matchAll(/a/g)",
     ] {
         let result = limited(&format!("try{{{code}}}catch(e){{}}"), small);

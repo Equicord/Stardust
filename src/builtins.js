@@ -2,6 +2,58 @@ globalThis.isNaN = function (value) { return Number.isNaN(Number(value)); };
 globalThis.isFinite = function (value) { return Number.isFinite(Number(value)); };
 
 const fireTimer = (fn, args) => { fn(...args); };
+const fireFinalizer = (fn, value) => { fn(value); };
+
+const getIterator = (() => {
+    const wrap = __wrapIterator;
+    return source => {
+        if (source === null || source === undefined) throw new TypeError("value is not iterable");
+        const method = source[Symbol.iterator];
+        if (typeof method !== "function") throw new TypeError("value is not iterable");
+        const iterator = method.call(source);
+        if (iterator === null || (typeof iterator !== "object" && typeof iterator !== "function")) {
+            throw new TypeError("iterator must be an object");
+        }
+        const next = iterator.next;
+        if (typeof next !== "function") throw new TypeError("iterator.next is not a function");
+        return wrap(iterator, next);
+    };
+})();
+
+const stepIterator = (iterator, next) => {
+    const result = next.call(iterator);
+    if (result === null || (typeof result !== "object" && typeof result !== "function")) {
+        throw new TypeError("iterator result must be an object");
+    }
+    return result.done ? [true, undefined] : [false, result.value];
+};
+
+const drainInto = (target, iterator, next) => {
+    for (;;) {
+        const result = next.call(iterator);
+        if (result === null || (typeof result !== "object" && typeof result !== "function")) {
+            throw new TypeError("iterator result must be an object");
+        }
+        if (result.done) return target;
+        target.push(result.value);
+    }
+};
+
+const drainIterator = (iterator, next) => drainInto([], iterator, next);
+
+const fillCollection = (target, source, keyed) => {
+    if (keyed) {
+        for (const item of source) {
+            if (item === null || (typeof item !== "object" && typeof item !== "function")) {
+                throw new TypeError("iterator value is not an entry object");
+            }
+            target.set(item[0], item[1]);
+        }
+    } else {
+        for (const item of source) target.add(item);
+    }
+    return target;
+};
 
 const runExecutor = function (executor, promise, fulfill, reject) {
     function invoke(fn) {
@@ -210,7 +262,7 @@ const stringifyJson = function (root, replacer, gap) {
             if (typeof toJSON === "function") value = toJSON.bind(value)(key);
         }
         if (replace) value = replace.bind(holder)(key, value);
-        if (typeof value === "function") return;
+        if (typeof value === "function" || typeof value === "symbol") return;
         if (value === null || typeof value !== "object") return JSON.stringify(value);
         if (parents.includes(value)) throw new Error("cannot convert a circular object to JSON");
         if (parents.length > 64) throw new Error("JSON is nested too deeply");
@@ -342,16 +394,23 @@ Array.prototype = Object.freeze({
         return result;
     }
 });
-const arrayFrom = Array.from = function (source, fn) {
-    const out=[];
-    if (source.length === undefined) source = [...source];
-    const end=source.length;
-    for(let i=0; i<end; i++) out[i]=fn === undefined ? source[i] : fn(source[i],i);
+const arrayFrom = Array.from = function (source, fn, receiver) {
+    if (source === null || source === undefined) throw new TypeError("cannot convert undefined or null to object");
+    const visit = fn === undefined ? fn : fn.bind(receiver);
+    const out = [];
+    if (typeof source[Symbol.iterator] === "function") {
+        let i = 0;
+        for (const item of source) out.push(visit === undefined ? item : visit(item, i++));
+        return out;
+    }
+    const end = source.length > 0 ? Math.trunc(source.length) : 0;
+    for (let i = 0; i < end; i++) out.push(visit === undefined ? source[i] : visit(source[i], i));
     return out;
 };
 Uint8Array.from = Uint16Array.from = Uint32Array.from = Int32Array.from = function (source, fn, receiver) {
     const visit = fn === undefined ? fn : fn.bind(receiver);
     if (typeof source === "string") source = [...source];
+    else if (source != null && typeof source[Symbol.iterator] === "function") source = [...source];
     else if (source.length === undefined) source = source.size === undefined ? [] : [...source];
     else if (visit || !Array.isArray(source) && source.buffer === undefined) source = arrayFrom(source);
     if (visit) for (let i = 0; i < source.length; i++) source[i] = visit(source[i], i);

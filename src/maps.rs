@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Native, Value, collections::spend, freed, payload};
+use super::{Error, Heap, Kind, Native, Value, freed, payload};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -13,22 +13,15 @@ const MAP: &[(&str, Native)] = &[
     ("set", set),
     ("delete", delete),
     ("clear", clear),
-    ("entries", entries),
-    ("keys", keys),
-    ("values", values),
 ];
 const SET: &[(&str, Native)] = &[
     ("has", has),
     ("add", add),
     ("delete", delete),
     ("clear", clear),
-    ("entries", entries),
-    ("keys", keys),
-    ("values", keys),
 ];
 type Methods = &'static [(&'static str, Native)];
-pub(super) const GLOBALS: &[(&str, Native, Methods)] =
-    &[("Map", new_map, MAP), ("Set", new_set, SET)];
+pub(super) const GLOBALS: &[(&str, Methods)] = &[("Map", MAP), ("Set", SET)];
 
 #[derive(Clone)]
 struct Key(Value);
@@ -70,12 +63,28 @@ pub(super) struct Map {
 }
 
 impl Map {
+    pub fn new_set() -> Self {
+        Self {
+            set: true,
+            ..Self::default()
+        }
+    }
+
     pub fn is_set(&self) -> bool {
         self.set
     }
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn step(&self, from: u64) -> Option<(u64, Value, Value)> {
+        let (at, key) = self.order.range(from..).next()?;
+        let value = match self.entries.get(key) {
+            Some((_, value)) if !self.set => value.clone(),
+            _ => key.0.clone(),
+        };
+        Some((at + 1, key.0.clone(), value))
     }
 
     pub fn trace(&self, todo: &mut Vec<usize>) -> usize {
@@ -179,61 +188,6 @@ fn clear(heap: &mut Heap, this: &Value, _: &[Value], _: &mut Range<u64>) -> Resu
     Ok(Value::Undefined)
 }
 
-fn list(
-    heap: &mut Heap,
-    this: &Value,
-    fuel: &mut Range<u64>,
-    read: impl Fn(&Key, &Value) -> Value,
-) -> Result<Vec<Option<Value>>, Error> {
-    let map = map(heap, this)?;
-    spend(fuel, map.len())?;
-    if map.len() > heap.remaining / super::ITEM_BYTES {
-        return Err(Error::HeapLimit);
-    }
-    Ok(map
-        .order
-        .values()
-        .map(|key| {
-            let value = map.entries.get(key).map(|entry| &entry.1);
-            Some(read(key, value.unwrap_or(&Value::Undefined)))
-        })
-        .collect())
-}
-
-fn keys(heap: &mut Heap, this: &Value, _: &[Value], fuel: &mut Range<u64>) -> Result<Value, Error> {
-    let items = list(heap, this, fuel, |key, _| key.0.clone())?;
-    heap.new_array(items)
-}
-
-fn values(
-    heap: &mut Heap,
-    this: &Value,
-    _: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    let items = list(heap, this, fuel, |_, value| value.clone())?;
-    heap.new_array(items)
-}
-
-fn entries(
-    heap: &mut Heap,
-    this: &Value,
-    _: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    let keys = list(heap, this, fuel, |key, _| key.0.clone())?;
-    let second = if map(heap, this)?.set {
-        keys.clone()
-    } else {
-        list(heap, this, fuel, |_, value| value.clone())?
-    };
-    let mut pairs = Vec::with_capacity(keys.len());
-    for (key, value) in keys.into_iter().zip(second) {
-        pairs.push(Some(heap.new_array(vec![key, value])?));
-    }
-    heap.new_array(pairs)
-}
-
 pub(super) fn next(
     heap: &mut Heap,
     _: &Value,
@@ -244,75 +198,19 @@ pub(super) fn next(
         return Err(Error::InvalidBytecode);
     };
     let map = map(heap, this)?;
-    let Some((at, key)) = map.order.range(*from as u64..).next() else {
+    let Some((next, k, v)) = map.step(*from as u64) else {
         return Ok(Value::Undefined);
     };
-    let value = match map.entries.get(key) {
-        Some((_, value)) if !map.set => value.clone(),
-        _ => key.0.clone(),
-    };
-    let entry = [key.0.clone(), value, Value::Number((at + 1) as f64)];
+    let entry = [k, v, Value::Number(next as f64)];
     heap.new_array(entry.map(Some).into())
 }
 
-pub(super) fn iterate(
-    heap: &mut Heap,
-    source: &Value,
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    if map(heap, source)?.set {
-        keys(heap, source, &[], fuel)
-    } else {
-        entries(heap, source, &[], fuel)
-    }
+pub(super) fn add_item(heap: &mut Heap, this: &Value, item: Value) -> Result<(), Error> {
+    insert(heap, this, key(&[item]), Value::Undefined)?;
+    Ok(())
 }
 
-fn create(
-    heap: &mut Heap,
-    args: &[Value],
-    fuel: &mut Range<u64>,
-    set: bool,
-) -> Result<Value, Error> {
-    let this = Value::Ref(heap.alloc(Kind::Map(Box::new(Map {
-        set,
-        ..Map::default()
-    })))?);
-    let source = match args.first() {
-        None | Some(Value::Undefined | Value::Null) => return Ok(this),
-        Some(source) if map(heap, source).is_ok() => iterate(heap, source, fuel)?,
-        Some(source) => {
-            let items = heap.new_array(Vec::new())?;
-            heap.spread_array(&items, source, fuel)?;
-            items
-        }
-    };
-    for i in 0..heap.length(&source)? {
-        spend(fuel, 1)?;
-        let item = heap.item(&source, i)?;
-        if set {
-            insert(heap, &this, key(&[item]), Value::Undefined)?;
-        } else {
-            let (first, value) = (heap.item(&item, 0)?, heap.item(&item, 1)?);
-            insert(heap, &this, key(&[first]), value)?;
-        }
-    }
-    Ok(this)
-}
-
-fn new_map(
-    heap: &mut Heap,
-    _: &Value,
-    args: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    create(heap, args, fuel, false)
-}
-
-fn new_set(
-    heap: &mut Heap,
-    _: &Value,
-    args: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    create(heap, args, fuel, true)
+pub(super) fn set_item(heap: &mut Heap, this: &Value, k: Value, v: Value) -> Result<(), Error> {
+    insert(heap, this, key(&[k]), v)?;
+    Ok(())
 }

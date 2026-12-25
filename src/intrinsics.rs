@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value, json, maps, strings};
+use super::{Error, Heap, Kind, Value, json, maps, strings, symbols, weak};
 
 impl Heap {
     pub(super) fn intrinsics(&mut self) -> Result<(), Error> {
@@ -23,6 +23,7 @@ impl Heap {
         ] {
             let id = self.alloc(match name {
                 "JSON" | "Math" => Kind::Object,
+                "WeakMap" => Kind::Collection("WeakMap"),
                 _ => Kind::Builtin(name),
             })?;
             self.put(0, name, Value::Ref(id), false)?;
@@ -82,8 +83,8 @@ impl Heap {
                 self.put(id, *method, Value::Ref(f), false)?;
             }
         }
-        for (name, native, methods) in maps::GLOBALS {
-            let id = self.alloc(Kind::Native(*native, None))?;
+        for (name, methods) in maps::GLOBALS {
+            let id = self.alloc(Kind::Collection(name))?;
             self.put(0, *name, Value::Ref(id), false)?;
 
             let proto = self.alloc(Kind::Object)?;
@@ -97,7 +98,10 @@ impl Heap {
                 self.put(0, "nextEntry", Value::Ref(f), false)?;
             }
         }
-        self.extra()
+        self.extra()?;
+        self.weak_builtins()?;
+        self.symbols()?;
+        Ok(())
     }
 
     pub(super) fn builtin(
@@ -109,17 +113,15 @@ impl Heap {
     ) -> Result<Value, Error> {
         let arg = args.first().unwrap_or(&Value::Undefined);
         Ok(match method {
-            "WeakMap" => {
-                if !matches!(arg, Value::Undefined | Value::Null) {
-                    return Err(Error::Unsupported("WeakMap iterable".into()));
-                }
-                Value::Ref(self.alloc(Kind::WeakMap(Default::default()))?)
-            }
+            "Symbol" => self.symbol_call(args, fuel)?,
             "weakGet" | "weakSet" | "weakHas" | "weakDelete" => {
                 let Value::Ref(id) = receiver else {
                     return Err(Error::Script("invalid WeakMap receiver".into()));
                 };
-                let Value::Ref(key) = arg else {
+                if !matches!(self.node(*id)?.kind, Kind::WeakMap(_)) {
+                    return Err(Error::Script("invalid WeakMap receiver".into()));
+                }
+                let Some(key) = weak::check_object(self, arg)? else {
                     return match method {
                         "weakGet" => Ok(Value::Undefined),
                         "weakSet" => Err(Error::Script("WeakMap keys must be objects".into())),
@@ -134,13 +136,13 @@ impl Heap {
                     return Err(Error::Script("invalid WeakMap receiver".into()));
                 };
                 match method {
-                    "weakGet" => entries.get(key).cloned().unwrap_or(Value::Undefined),
+                    "weakGet" => entries.get(&key).cloned().unwrap_or(Value::Undefined),
                     "weakSet" => {
-                        entries.insert(*key, value.clone());
+                        entries.insert(key, value.clone());
                         receiver.clone()
                     }
-                    "weakHas" => Value::Bool(entries.contains_key(key)),
-                    _ => Value::Bool(entries.remove(key).is_some()),
+                    "weakHas" => Value::Bool(entries.contains_key(&key)),
+                    _ => Value::Bool(entries.remove(&key).is_some()),
                 }
             }
             "ArrayBuffer" | "DataView" | "Uint8Array" | "Uint16Array" | "Uint32Array"
@@ -365,6 +367,10 @@ impl Heap {
             }),
             "String" => Value::String(if args.is_empty() {
                 "".into()
+            } else if let Value::Ref(id) = arg
+                && let Kind::Symbol(_, desc) = &self.node(*id)?.kind
+            {
+                symbols::format(desc.as_ref())
             } else {
                 self.string_value(arg, fuel)?.into()
             }),

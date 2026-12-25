@@ -6,14 +6,14 @@ const MAX_DEPTH: usize = 64;
 fn arity(method: bool, key: &str) -> Option<usize> {
     Some(match (method, key) {
         (true, "set" | "then" | "slice" | "splice" | "replace" | "replaceAll" | "split")
-        | (true, "substring" | "substr" | "padStart" | "padEnd" | "apply")
+        | (true, "substring" | "substr" | "padStart" | "padEnd" | "apply" | "register")
         | (false, "parseInt" | "min" | "max" | "pow" | "hasOwn" | "Proxy" | "RegExp") => 2,
         (false, "defineProperty" | "stringify") => 3,
         (false, "Date" | "UTC") => 7,
         (true, "trim" | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase" | "toString")
         | (true, "keys" | "values" | "entries" | "pop" | "shift" | "reverse" | "clear" | "flat")
-        | (true, "valueOf" | "toISOString" | "getTime" | "getTimezoneOffset")
-        | (false, "now" | "Map" | "Set" | "WeakMap") => 0,
+        | (true, "valueOf" | "toISOString" | "getTime" | "getTimezoneOffset" | "deref" | "next")
+        | (false, "now" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Symbol") => 0,
         (true, key) if key.starts_with("getUTC") => 0,
         (true, "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours") => 0,
         (true, "getMinutes" | "getSeconds" | "getMilliseconds") => 0,
@@ -266,8 +266,9 @@ impl Heap {
             }
             Kind::Builtin(
                 "Uint8Array" | "Uint16Array" | "Uint32Array" | "Int32Array" | "DataView"
-                | "ArrayBuffer" | "Function" | "Proxy" | "TextEncoder" | "TextDecoder" | "WeakMap",
-            ) => (target, false),
+                | "ArrayBuffer" | "Function" | "Proxy" | "TextEncoder" | "TextDecoder",
+            )
+            | Kind::Collection(_) => (target, false),
             Kind::Native(..) if node.fields.contains("prototype") => (target, false),
             _ => return Err(Error::Script("not a constructor".into())),
         };

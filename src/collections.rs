@@ -1,4 +1,4 @@
-use super::{Error, Heap, ITEM_BYTES, Kind, Value};
+use super::{Error, Heap, ITEM_BYTES, Kind, Value, symbols};
 use std::ops::Range;
 
 pub(super) fn spend(fuel: &mut Range<u64>, count: usize) -> Result<(), Error> {
@@ -33,7 +33,7 @@ impl Heap {
                     self.node(*id)?.kind,
                     Kind::Array(_)
                         | Kind::View(super::buffers::View {
-                            name: "Uint8Array" | "Uint32Array" | "Int32Array",
+                            name: "Uint8Array" | "Uint16Array" | "Uint32Array" | "Int32Array",
                             ..
                         })
                 ) =>
@@ -91,7 +91,7 @@ impl Heap {
                     .fields
                     .iter()
                     .filter(|field| field.enumerable)
-                    .map(|field| field.key.clone())
+                    .map(|field| (field.key.clone(), field.symbol))
                     .collect();
                 if let Kind::Array(array) = &node.kind {
                     let count = array.items.len();
@@ -102,9 +102,15 @@ impl Heap {
                         }
                     }
                 }
-                for key in keys {
-                    let value = self.get(source, &key)?;
-                    self.member(&super::Op::Define(true), *target, &key, value)?;
+                for (key, symbol) in keys {
+                    if symbol {
+                        let sym = symbols::SymbolKey(key);
+                        let value = self.inherited(*id, &sym)?;
+                        self.put_field(*target, &sym, value, true)?;
+                    } else {
+                        let value = self.get(source, &key)?;
+                        self.member(&super::Op::Define(true), *target, &key, value)?;
+                    }
                 }
             }
             Value::Bytes(bytes) => {

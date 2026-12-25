@@ -1,4 +1,6 @@
-use super::{Error, FIELD_BYTES, Heap, Kind, Native, Op, Str, Value, array_index, freed, payload};
+use super::{
+    Error, FIELD_BYTES, Heap, Kind, Name, Native, Op, Str, Value, array_index, freed, payload,
+};
 use super::{collections::spend, fields::Field, properties};
 use std::ops::Range;
 
@@ -10,11 +12,11 @@ pub(super) const HELPERS: &[(&str, Native)] = &[
 ];
 
 impl Heap {
-    pub(super) fn member(
+    pub(super) fn member<N: Name + ?Sized>(
         &mut self,
         op: &Op,
         id: usize,
-        key: &Str,
+        key: &N,
         value: Value,
     ) -> Result<(), Error> {
         let node = self.node(id)?;
@@ -23,10 +25,12 @@ impl Heap {
             .find(key)
             .and_then(|index| node.fields.at(index));
         if node.frozen || field.is_some_and(|field| !field.configurable) {
-            return Err(Error::Script(format!("cannot define {key}")));
+            return Err(Error::Script(format!("cannot define {}", key.text())));
         }
         let added = field.is_none();
-        let refund = field.map_or(0, |field| FIELD_BYTES + key.len() + freed(&field.value));
+        let refund = field.map_or(0, |field| {
+            FIELD_BYTES + key.text().len() + freed(&field.value)
+        });
         let (get, set) = match field {
             Some(field) => self.accessor(&field.value)?.unwrap_or_default(),
             None => (None, None),
@@ -43,23 +47,23 @@ impl Heap {
             ),
             _ => return Err(Error::InvalidBytecode),
         };
-        self.charge(FIELD_BYTES + key.len() + payload(&value))?;
+        self.charge(FIELD_BYTES + key.text().len() + payload(&value))?;
         self.remaining += refund;
         let mutable = matches!(op, Op::Define(_));
         let fields = &mut self.node_mut(id)?.fields;
-        if added {
-            fields.push(key.clone(), value, mutable);
-            if visible && mutable {
-                return Ok(());
-            }
-        } else {
-            fields.insert(key.clone(), value, mutable);
+        fields.insert_key(key, value, mutable);
+        if added && visible && mutable {
+            return Ok(());
         }
         fields.configure(key, visible, true);
         Ok(())
     }
 
-    pub(super) fn inherited_field(&self, mut id: usize, key: &Str) -> Result<Option<&Field>, Error> {
+    pub(super) fn inherited_field<N: Name + ?Sized>(
+        &self,
+        mut id: usize,
+        key: &N,
+    ) -> Result<Option<&Field>, Error> {
         for _ in 0..64 {
             let Kind::Instance(parent) = self.node(id)?.kind else {
                 return Ok(None);

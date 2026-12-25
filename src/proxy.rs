@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Native, Value, arrays, maps, properties};
+use super::{Error, Heap, Kind, Native, Value, arrays, properties};
 use std::ops::Range;
 
 const PROXY_DEPTH: usize = 1024;
@@ -90,26 +90,6 @@ impl Heap {
         }
         Ok(false)
     }
-
-    pub(super) fn proxy_native(
-        &self,
-        native: Native,
-        args: &[Value],
-    ) -> Result<Option<&'static str>, Error> {
-        let Some(first) = args.first() else {
-            return Ok(None);
-        };
-        if !self.is_proxy(first)? {
-            return Ok(None);
-        }
-        if std::ptr::fn_addr_eq(native, maps::GLOBALS[0].1) {
-            return Ok(Some("proxyMap"));
-        }
-        if std::ptr::fn_addr_eq(native, maps::GLOBALS[1].1) {
-            return Ok(Some("proxySetCollection"));
-        }
-        Ok(None)
-    }
 }
 
 fn iterable(
@@ -143,7 +123,8 @@ fn target_values(
         return Err(Error::InvalidBytecode);
     };
     let target = heap.unwrap_proxy(*id, fuel)?;
-    maps::iterate(heap, &Value::Ref(target), fuel)
+    heap.iterate_native(&Value::Ref(target))?
+        .ok_or(Error::InvalidBytecode)
 }
 
 fn unwrap(

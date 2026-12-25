@@ -1,4 +1,4 @@
-use super::{ERROR, Error, Heap, Kind, Native, Str, Value};
+use super::{ERROR, Error, Heap, Kind, Native, Str, Value, symbols};
 use std::ops::Range;
 
 const TYPE: usize = 1;
@@ -39,7 +39,9 @@ pub(super) fn init(
     };
     if heap.descends(id, heap.prototypes[ERROR + AGGREGATE])? {
         let list = heap.new_array(Vec::new())?;
-        heap.spread_array(&list, args.first().unwrap_or(&Value::Undefined), fuel)?;
+        if !heap.spread_native(&list, args.first().unwrap_or(&Value::Undefined), fuel)? {
+            return Err(Error::Script("value is not iterable".into()));
+        }
         heap.put_hidden(id, "errors", list)?;
         args = args.get(1..).unwrap_or_default();
     }
@@ -182,6 +184,12 @@ impl Heap {
 
     pub(super) fn thrown_text(&self, value: &Value, fallback: &str) -> Str {
         match value {
+            Value::Ref(id)
+                if let Ok(node) = self.node(*id)
+                    && let Kind::Symbol(_, desc) = &node.kind =>
+            {
+                symbols::format(desc.as_ref())
+            }
             Value::Ref(id) if matches!(self.descends(*id, self.prototypes[ERROR]), Ok(true)) => {
                 self.string_value(value, &mut (0..64))
                     .map_or_else(|_| fallback.into(), Str::from)

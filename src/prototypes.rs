@@ -17,6 +17,13 @@ impl Heap {
             Kind::Buffer(_) => return Ok(Some(self.builtin_prototype("ArrayBuffer"))),
             Kind::View(view) => return Ok(Some(self.builtin_prototype(view.name))),
             Kind::WeakMap(_) => return Ok(Some(self.builtin_prototype("WeakMap"))),
+            Kind::WeakSet(_) => return Ok(Some(self.builtin_prototype("WeakSet"))),
+            Kind::WeakRef(_) => return Ok(Some(self.builtin_prototype("WeakRef"))),
+            Kind::FinalizationRegistry(_) => {
+                return Ok(Some(self.builtin_prototype("FinalizationRegistry")));
+            }
+            Kind::Iterator(_) => return Ok(Some(self.iterator_prototype)),
+            Kind::Symbol(..) => return Ok(None),
             Kind::UrlValue => return Ok(Some(self.builtin_prototype("URL"))),
             Kind::ParamsValue(_) => return Ok(Some(self.builtin_prototype("URLSearchParams"))),
             Kind::Object | Kind::Global if id != self.prototypes[OBJECT] => OBJECT,
@@ -35,12 +42,16 @@ impl Heap {
             if let Some(value) = self.node(id)?.fields.get(name) {
                 return Ok(value.clone());
             }
-            match (name.text(), &self.node(id)?.kind) {
-                ("prototype", Kind::Class(_, methods, _)) => return Ok(Value::Ref(*methods)),
-                (key @ ("name" | "length"), _) if self.type_of(&Value::Ref(id))? == "function" => {
-                    return self.function_field(id, key);
+            if !name.is_symbol() {
+                match (name.text(), &self.node(id)?.kind) {
+                    ("prototype", Kind::Class(_, methods, _)) => return Ok(Value::Ref(*methods)),
+                    (key @ ("name" | "length"), _)
+                        if self.type_of(&Value::Ref(id))? == "function" =>
+                    {
+                        return self.function_field(id, key);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             let Some(parent) = self.parent(id)? else {
                 return Ok(Value::Undefined);
@@ -91,15 +102,7 @@ impl Heap {
         methods: usize,
         parent: Option<usize>,
     ) -> Result<Value, Error> {
-        let names: Vec<_> = self
-            .node(methods)?
-            .fields
-            .iter()
-            .map(|field| field.key.clone())
-            .collect();
-        for name in names {
-            self.node_mut(methods)?.fields.configure(&name, false, true);
-        }
+        self.node_mut(methods)?.fields.hide_all();
         if let Some(parent) = parent {
             let Some(prototype) = self.prototype_of(parent)? else {
                 return Err(Error::Script("expected a prototype object".into()));
@@ -155,7 +158,12 @@ impl Heap {
             return Err(Error::Script("expected constructor".into()));
         }
         let id = match value {
-            Value::Ref(id) => *id,
+            Value::Ref(id) => {
+                if matches!(self.node(*id)?.kind, Kind::Symbol(..)) {
+                    return Ok(false);
+                }
+                *id
+            }
             Value::Bytes(_) => {
                 let bytes = self.builtin_prototype("Uint8Array");
                 return Ok(self.prototype_of(class)? == Some(bytes));

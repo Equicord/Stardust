@@ -136,6 +136,11 @@ impl Heap {
     }
 
     pub(super) fn tagged(&self, value: &Value) -> Result<Str, Error> {
+        if let Value::Ref(id) = value
+            && let Some(tag) = self.symbol_tag(*id)?
+        {
+            return Ok(format!("[object {tag}]").into());
+        }
         let tag = match value {
             Value::Undefined => "Undefined",
             Value::Null => "Null",
@@ -153,6 +158,11 @@ impl Heap {
                 Kind::Buffer(_) => "ArrayBuffer",
                 Kind::View(view) => view.name,
                 Kind::WeakMap(_) => "WeakMap",
+                Kind::WeakSet(_) => "WeakSet",
+                Kind::WeakRef(_) => "WeakRef",
+                Kind::FinalizationRegistry(_) => "FinalizationRegistry",
+                Kind::Symbol(..) => "Symbol",
+                Kind::Iterator(iter) => iter.tag,
                 Kind::UrlValue => "URL",
                 Kind::ParamsValue(_) => "URLSearchParams",
                 Kind::Instance(parent) if *parent == self.prototypes[REGEXP] => "RegExp",
