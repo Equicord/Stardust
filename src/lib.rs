@@ -40,9 +40,12 @@ mod cache {
             sources
                 .extend(std::env::split_paths(paths).map(|p| std::fs::read_to_string(p).unwrap()));
         }
-        for source in sources {
+        for (index, source) in sources.into_iter().enumerate() {
             let cached = precompiled(&source).unwrap();
-            let compiled = crate::compiler::compile(&source, usize::MAX).unwrap();
+            let mut compiled = crate::compiler::compile(&source, usize::MAX).unwrap();
+            if index == 0 {
+                compiled.seal();
+            }
             assert_eq!(format!("{cached:?}"), format!("{compiled:?}"));
         }
         assert!(precompiled(&format!("{builtins}\n")).is_none());

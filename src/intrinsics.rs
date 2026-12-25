@@ -72,7 +72,7 @@ impl Heap {
             }
             if *name == "Map" {
                 let f = self.alloc(Kind::Native(maps::next, None))?;
-                self.put(id, "nextEntry", Value::Ref(f), false)?;
+                self.put(0, "nextEntry", Value::Ref(f), false)?;
             }
         }
         Ok(())

@@ -161,7 +161,7 @@ fn rejects_invalid_definitions() {
 }
 
 #[test]
-fn definitions_respect_frozen_objects_and_engine_globals() {
+fn definitions_respect_frozen_objects_and_host_settings() {
     rejected(&[
         "const o=Object.freeze({a:1}); Object.defineProperty(o,'b',{value:1})",
         "const o=Object.freeze({a:1}); Object.defineProperty(o,'a',{value:2})",
@@ -171,9 +171,6 @@ fn definitions_respect_frozen_objects_and_engine_globals() {
         "Object.defineProperty(Array.prototype,'map',{value:1})",
         "Object.defineProperty(Promise,'resolve',{value:1})",
         "const kept=1; Object.defineProperty(globalThis,'kept',{value:2})",
-        "Object.defineProperty(globalThis,'runExecutor',{value:1})",
-        "Object.defineProperty(globalThis,'applySetter',{get(){}})",
-        "Object.defineProperty(globalThis,'Object',{value:1})",
         "Object.defineProperty(globalThis,'undefined',{value:1})",
         "Object.defineField({},'x',1)",
         "Object.defineField({},'x',{get:1})",
@@ -187,7 +184,8 @@ fn definitions_respect_frozen_objects_and_engine_globals() {
     )
     .unwrap();
     let mut plugin = Plugin::load(Sandbox::new(Limits::default()).unwrap(), &bundle).unwrap();
-    assert!(matches!(plugin.call("run", &[]), Err(Error::Script(_))));
+    plugin.call("run", &[]).unwrap();
+    assert_eq!(plugin.settings().unwrap(), json!({}));
 }
 
 #[test]

@@ -202,7 +202,7 @@ Array.prototype = Object.freeze({
         return result;
     }
 });
-Array.from = function (source, fn) {
+const arrayFrom = Array.from = function (source, fn) {
     const out=[];
     if (source.length === undefined) source = [...source];
     const end=source.length;
@@ -213,7 +213,7 @@ Uint8Array.from = Uint16Array.from = Uint32Array.from = Int32Array.from = functi
     const visit = fn === undefined ? fn : fn.bind(receiver);
     if (typeof source === "string") source = [...source];
     else if (source.length === undefined) source = source.size === undefined ? [] : [...source];
-    else if (visit || !Array.isArray(source) && source.buffer === undefined) source = Array.from(source);
+    else if (visit || !Array.isArray(source) && source.buffer === undefined) source = arrayFrom(source);
     if (visit) for (let i = 0; i < source.length; i++) source[i] = visit(source[i], i);
     return new this(source);
 };
@@ -223,7 +223,7 @@ Object.defineProperty = function (target, key, descriptor) {
         const value = descriptor[name];
         if (value !== undefined || name in descriptor) fields[name] = value;
     }
-    return Object.defineField(target, key, fields);
+    return defineField(target, key, fields);
 };
 Object.entries = function (source) {
     return Object.keys(source).map(key => [key, source[key]]);
@@ -239,7 +239,7 @@ Object.fromEntries = function (entries) {
 
 Map.prototype.forEach = function (fn, receiver) {
     const visit = fn.bind(receiver);
-    for (let entry = Map.nextEntry(this, 0); entry; entry = Map.nextEntry(this, entry[2])) visit(entry[1], entry[0], this);
+    for (let entry = nextEntry(this, 0); entry; entry = nextEntry(this, entry[2])) visit(entry[1], entry[0], this);
 };
 Set.prototype.forEach = Map.prototype.forEach;
 Object.freeze(Map.prototype);

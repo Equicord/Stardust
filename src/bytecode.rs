@@ -8,6 +8,19 @@ pub(crate) struct Bytecode {
     pub objects: Box<[Box<[usize]>]>,
 }
 
+impl Bytecode {
+    #[allow(dead_code)]
+    pub fn seal(&mut self) {
+        for function in &mut self.functions {
+            for op in function.code.to_mut() {
+                if let Op::Load(name) = *op {
+                    *op = Op::Builtin(name);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Function {
     pub globals: Vec<usize>,
@@ -67,6 +80,7 @@ pub(crate) enum Op {
     ArrayHole,
     BigInt(Box<i128>),
     Load(usize),
+    Builtin(usize),
     LoadLocal(usize),
     LoadScope(u16, u16, u32),
     StoreLocal(usize),

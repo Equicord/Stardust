@@ -39,12 +39,15 @@ fn main() {
     }
     let mut generated =
         String::from("pub(super) fn precompiled(source: &str) -> Option<Bytecode> {\n");
-    for source in sources {
-        let code = match compiler::compile(&source, usize::MAX) {
+    for (index, source) in sources.iter().enumerate() {
+        let mut code = match compiler::compile(source, usize::MAX) {
             Ok(code) => code,
             Err(Error::Syntax(reason) | Error::Unsupported(reason)) => panic!("{reason}"),
             Err(Error::InvalidBytecode) => panic!("invalid bytecode"),
         };
+        if index == 0 {
+            code.seal();
+        }
         writeln!(
             generated,
             "if source == {source:?} {{ return Some(Bytecode {{"

@@ -135,9 +135,7 @@ impl Sandbox {
             return Ok(0);
         }
         due.sort_unstable();
-        let Value::Ref(run) = self.heap.get(&Value::Ref(0), "fireTimer")? else {
-            return Err(Error::InvalidBytecode);
-        };
+        let run = self.heap.private("fireTimer")?;
         let mut fuel = 0..self.limits.instructions;
         let mut count = 0;
         for (_, id) in due.into_iter().take(MAX_BATCH) {

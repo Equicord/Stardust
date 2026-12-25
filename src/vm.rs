@@ -18,6 +18,8 @@ mod collections;
 mod date;
 #[path = "fields.rs"]
 mod fields;
+#[path = "globals.rs"]
+mod globals;
 #[path = "import.rs"]
 mod import;
 #[path = "intrinsics.rs"]
@@ -121,6 +123,7 @@ struct Heap {
     collect_below: usize,
     remaining: usize,
     bind: usize,
+    engine: usize,
     prototypes: [usize; BUILTINS.len()],
     timers: timers::Timers,
     regexes: std::collections::VecDeque<regexp::Cached>,
@@ -858,7 +861,7 @@ impl Heap {
         let mut seen = std::mem::take(&mut self.tenured);
         seen.clear();
         seen.resize(self.nodes.len(), false);
-        let mut todo = vec![0, self.bind];
+        let mut todo = vec![0, self.bind, self.engine];
         todo.extend(self.prototypes);
         todo.extend(plugin);
         if let Value::Ref(id) = result {
@@ -1089,7 +1092,7 @@ impl super::Plugin {
         if heap.clean.get() & SETTINGS != 0 && heap.remaining >= heap.settings_bytes {
             return Ok(None);
         }
-        let settings = heap.get(&Value::Ref(0), "pluginSettings")?;
+        let settings = Value::Ref(heap.private("pluginSettings")?);
         let current = heap.get(&settings, "current")?;
         let mut budget = heap.remaining;
         *heap.clean.get_mut() |= SETTINGS;
@@ -1189,12 +1192,12 @@ impl Sandbox {
         heap.put(object, "freeze", Value::Ref(freeze), false)?;
         let keys = heap.alloc(Kind::Keys)?;
         heap.put(object, "keys", Value::Ref(keys), false)?;
-        for (name, native) in [
-            ("defineField", properties::define as Native),
-            ("hasOwn", properties::has_own),
+        for (parent, name, native) in [
+            (global, "defineField", properties::define as Native),
+            (object, "hasOwn", properties::has_own),
         ] {
             let func = heap.alloc(Kind::Native(native, None))?;
-            heap.put(object, name, Value::Ref(func), false)?;
+            heap.put(parent, name, Value::Ref(func), false)?;
         }
         let date = heap.alloc(Kind::Date)?;
         heap.put(global, "Date", Value::Ref(date), false)?;
@@ -1264,6 +1267,7 @@ impl Sandbox {
             let fields = &mut vm.heap.node_mut(proto)?.fields;
             fields.insert(name.into(), Value::Ref(id), false);
         }
+        vm.heap.seal()?;
         Ok(vm.heap)
     }
 
@@ -1385,10 +1389,9 @@ impl Sandbox {
             let data = self.heap.import(values, 0)?;
             self.heap.put(settings, key, data, false)?;
         }
-        self.heap
-            .put(0, "pluginSettings", Value::Ref(settings), false)?;
+        self.heap.provide("pluginSettings", Value::Ref(settings))?;
         let id = self.heap.alloc(Kind::DefinePlugin)?;
-        self.heap.put(0, "definePlugin", Value::Ref(id), false)?;
+        self.heap.provide("definePlugin", Value::Ref(id))?;
         if let Some(prelude) = self.prelude.take() {
             self.execute(&prelude)?;
             if let Value::Ref(id) = self.heap.property(&Value::Ref(0), "eventWildcards")? {
@@ -1414,7 +1417,7 @@ impl Sandbox {
     }
 
     pub(crate) fn settings(&self, field: &str) -> Result<Json, Error> {
-        let settings = self.heap.get(&Value::Ref(0), "pluginSettings")?;
+        let settings = Value::Ref(self.heap.private("pluginSettings")?);
         let current = self.heap.get(&settings, field)?;
         let mut budget = self.heap.remaining;
         self.heap.export(&current, 0, &mut budget)
@@ -1666,9 +1669,7 @@ impl Sandbox {
         args: &[Value],
         stack: &mut Vec<Value>,
     ) -> Result<Frame, Error> {
-        let Value::Ref(id) = self.heap.property(&Value::Ref(0), name)? else {
-            return Err(Error::InvalidBytecode);
-        };
+        let id = self.heap.private(name)?;
         self.frame(id, Value::Undefined, args, stack)
     }
 
@@ -1755,9 +1756,7 @@ impl Sandbox {
                 return Err(Error::Timeout);
             }
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            let Value::Ref(run) = self.heap.get(&Value::Ref(0), "fireTimer")? else {
-                return Err(Error::InvalidBytecode);
-            };
+            let run = self.heap.private("fireTimer")?;
             let args = self
                 .heap
                 .timers
@@ -2030,6 +2029,11 @@ impl Sandbox {
                                 stack.push(value.clone());
                                 continue;
                             }
+                            Op::Builtin(key) => {
+                                let key = &program.0.strings[*key];
+                                let fields = &self.heap.node(self.heap.engine)?.fields;
+                                fields.get(key).cloned().ok_or(Error::InvalidBytecode)?
+                            }
                             Op::TypeofName(key) => {
                                 let key = &program.0.strings[*key];
                                 let value = self.heap.node(0)?.fields.get(key);
@@ -2049,10 +2053,7 @@ impl Sandbox {
                             Op::Declare(key, mutable) => {
                                 let key = &program.0.strings[*key];
                                 let v = pop(&mut stack)?;
-                                self.heap.put(0, key, v, *mutable)?;
-                                if !*mutable {
-                                    self.heap.node_mut(0)?.fields.configure(key, true, false);
-                                }
+                                self.heap.declare(key, v, *mutable)?;
                                 continue;
                             }
                             Op::Store(key) => {
@@ -2241,7 +2242,9 @@ impl Sandbox {
                                             || (matches!(
                                                 self.heap.node(actual)?.kind,
                                                 Kind::Class(_, _, true)
-                                            ) && self.heap.get(&Value::Ref(0), "Error")?
+                                            ) && self
+                                                .heap
+                                                .get(&Value::Ref(self.heap.engine), "Error")?
                                                 == right);
                                     }
                                     Value::Bool(result)
@@ -2364,8 +2367,7 @@ impl Sandbox {
                                     let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
                                     stack.extend([instance.clone(), instance]);
                                     Value::Ref(ctor)
-                                } else if !*builtin
-                                    && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
+                                } else if let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
                                     && !p.0.functions[*index].arrow
                                     && !p.0.functions[*index].is_async
                                 {
@@ -2822,15 +2824,8 @@ impl Sandbox {
                                             .heap
                                             .string_method(method, &receiver, &args, fuel)?;
                                         if replace && matches!(result, Value::Ref(_)) {
-                                            let Value::Ref(apply) = self
-                                                .heap
-                                                .get(&Value::Ref(0), "applyReplacements")?
-                                            else {
-                                                return Err(Error::InvalidBytecode);
-                                            };
-                                            let next = self.frame(
-                                                apply,
-                                                Value::Undefined,
+                                            let next = self.helper(
+                                                "applyReplacements",
                                                 &[result, args[1].clone()],
                                                 &mut stack,
                                             )?;
@@ -2930,19 +2925,13 @@ impl Sandbox {
                                                 "expected a promise executor".into(),
                                             ));
                                         }
-                                        let Value::Ref(run) =
-                                            self.heap.get(&Value::Ref(0), "runExecutor")?
-                                        else {
-                                            return Err(Error::InvalidBytecode);
-                                        };
                                         let pending = self.heap.alloc(Kind::Pending(Vec::new()))?;
                                         let fulfill =
                                             self.heap.alloc(Kind::Settle(pending, true))?;
                                         let reject =
                                             self.heap.alloc(Kind::Settle(pending, false))?;
-                                        let next = self.frame(
-                                            run,
-                                            Value::Undefined,
+                                        let next = self.helper(
+                                            "runExecutor",
                                             &[
                                                 executor.clone(),
                                                 Value::Ref(pending),

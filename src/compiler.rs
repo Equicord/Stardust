@@ -1438,7 +1438,7 @@ impl Compiler {
                             .and_then(|s| s.rsplit_once('/'))
                             .ok_or_else(|| unsupported("regular expression"))?;
                         self.code.extend([
-                            Op::Load(self.strings.intern("RegExp")),
+                            Op::Builtin(self.strings.intern("RegExp")),
                             Op::String(self.strings.intern(pattern)),
                             Op::String(self.strings.intern(flags)),
                             Op::Call(2),
