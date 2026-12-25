@@ -1,0 +1,128 @@
+name: Release
+on:
+    push:
+        branches:
+            - main
+        tags:
+            - v*
+    workflow_dispatch:
+permissions:
+    contents: read
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+    Build:
+        name: Build (${{ matrix.target }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: windows-latest
+                      target: x86_64-pc-windows-msvc
+                      worker: stardust-worker.exe
+                    - os: ubuntu-latest
+                      target: x86_64-unknown-linux-gnu
+                      worker: stardust-worker
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+                      worker: stardust-worker
+        env:
+            EQUICORD_DIR: ${{ github.workspace }}/target/Equicord-2
+            PACKAGE: ${{ github.workspace }}/target/package
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Checkout Equicord-2
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  repository: Equicord/Equicord-2
+                  ref: dev
+                  path: target/Equicord-2
+                  persist-credentials: false
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  version: 12
+
+            - name: Setup Node
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24
+                  cache: pnpm
+                  cache-dependency-path: target/Equicord-2/plugins/pnpm-lock.yaml
+
+            - name: Bundle plugins
+              working-directory: target/Equicord-2/plugins
+              run: |
+                  pnpm install --frozen-lockfile
+                  pnpm run bundle
+
+            - name: Setup Rust
+              run: |
+                  rustup toolchain install stable --profile minimal --component llvm-tools
+                  rustup default stable
+
+            - name: Run plugin tests
+              run: cargo test --locked -- --ignored
+
+            - name: Build
+              shell: pwsh
+              run: ./scripts/pgo.ps1 -Equicord $env:EQUICORD_DIR
+
+            - name: Package
+              shell: bash
+              run: |
+                  mkdir -p target/package/src
+                  cp "target/pgo/${{ matrix.target }}/release/${{ matrix.worker }}" LICENSE target/package/
+                  cp src/worker.rs target/package/src/
+                  tar -czf "target/stardust-${{ matrix.target }}.tar.gz" -C target/package .
+
+            - name: Test with the Equicord-2 loader
+              working-directory: target/Equicord-2
+              env:
+                  STARDUST_DIR: ${{ env.PACKAGE }}
+                  STARDUST_TEST_WORKER: ${{ env.PACKAGE }}/${{ matrix.worker }}
+                  EQUICORD_HOME: ${{ env.PACKAGE }}/target/home
+              run: >-
+                  cargo test --locked -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --include-ignored --test-threads=1
+
+            - name: Upload archive
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: stardust-${{ matrix.target }}
+                  path: target/stardust-${{ matrix.target }}.tar.gz
+                  if-no-files-found: error
+
+    Publish:
+        name: Publish release
+        if: github.ref_type == 'tag'
+        needs: Build
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write
+
+        steps:
+            - name: Download archives
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  path: archives
+                  merge-multiple: true
+
+            - name: Publish release
+              working-directory: archives
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+              run: |
+                  sha256sum *.tar.gz > SHA256SUMS
+                  gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS --verify-tag --title "Stardust $GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA" --prerelease

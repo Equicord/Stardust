@@ -42,7 +42,9 @@ Experiments changes `flags` to `17`. The loader reads one JSON packet per line a
 
 ### Profile-guided builds
 
-On Windows, run `./scripts/pgo.ps1` with `llvm-profdata` on PATH from the LLVM version used by `rustc -vV`. It trains on offline Equicord plugins and synthetic events, then prints the optimized worker path.
+Every push to `main` builds optimized workers for Windows, Linux and macOS and tests them with the Equicord-2 loader. Pushing a `v*` tag also publishes them as a release. To build the loader against one, unpack its archive and set `STARDUST_DIR` to that folder.
+
+To build one locally, run `rustup component add llvm-tools` once, then `./scripts/pgo.ps1`. It trains on offline Equicord plugins and synthetic events, then prints the optimized worker path.
 
 ### Precompile plugins
 
