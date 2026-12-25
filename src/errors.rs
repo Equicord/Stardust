@@ -178,8 +178,16 @@ impl Heap {
 
     pub(super) fn caught(&mut self, error: &Error) -> Result<Value, Error> {
         let id = self.alloc(Kind::Instance(self.prototypes[ERROR + class(error)]))?;
-        let message = Value::String(error.to_string().into());
-        init(self, &Value::Ref(id), &[message], &mut (0..16))
+        let text = error.to_string();
+        let message = Value::String(text.as_str().into());
+        let value = init(self, &Value::Ref(id), &[message], &mut (0..16))?;
+        if matches!(
+            text.as_str(),
+            "btoa takes Latin-1 text only" | "atob got invalid base64"
+        ) {
+            self.put_hidden(id, "name", Value::String("InvalidCharacterError".into()))?;
+        }
+        Ok(value)
     }
 
     pub(super) fn thrown_text(&self, value: &Value, fallback: &str) -> Str {

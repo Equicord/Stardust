@@ -18,6 +18,8 @@ mod buffers;
 mod collections;
 #[path = "date.rs"]
 mod date;
+#[path = "encoding.rs"]
+mod encoding;
 #[path = "errors.rs"]
 mod errors;
 #[path = "extra.rs"]
@@ -1348,6 +1350,10 @@ impl Sandbox {
         {
             let func = heap.alloc(Kind::Native(*native, None))?;
             heap.put(global, *name, Value::Ref(func), false)?;
+        }
+        for (name, native) in [("atob", encoding::atob as Native), ("btoa", encoding::btoa)] {
+            let func = heap.alloc(Kind::Native(native, None))?;
+            heap.put(global, name, Value::Ref(func), false)?;
         }
         let date = heap.alloc(Kind::Date)?;
         heap.put(global, "Date", Value::Ref(date), false)?;
