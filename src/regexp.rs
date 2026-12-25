@@ -8,18 +8,87 @@ const LIMIT: usize = 1 << 20;
 const CAPTURE_LIMIT: usize = 4 << 20;
 pub(super) const RESERVE: usize = LIMIT * 2 + 8192;
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    min: usize,
+    max: Option<usize>,
+}
+
+impl Bounds {
+    fn allows(self, input: &str, start: usize) -> bool {
+        if start != 0 || input.len() < self.min {
+            return false;
+        }
+        if let Some(max) = self.max
+            && input.len() > max.saturating_mul(4)
+        {
+            return false;
+        }
+        let count = input.chars().count();
+        count >= self.min && self.max.is_none_or(|max| count <= max)
+    }
+}
+
+fn single_class(atom: &str) -> bool {
+    if let Some(body) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if chars.next().is_none() => return false,
+                ']' => return false,
+                _ => {}
+            }
+        }
+        return !body.is_empty();
+    }
+    if let Some(body) = atom
+        .strip_prefix(r"\p{")
+        .or_else(|| atom.strip_prefix(r"\P{"))
+        .and_then(|s| s.strip_suffix('}'))
+    {
+        return !body.is_empty() && !body.contains(['{', '}', '\\']);
+    }
+    false
+}
+
+fn anchored_repeat<'a>(pattern: &'a str, flags: &str) -> Option<(&'a str, Bounds)> {
+    if flags.contains('m') {
+        return None;
+    }
+    let inner = pattern.strip_prefix('^')?.strip_suffix('$')?;
+    let body = inner.strip_suffix('?').unwrap_or(inner);
+    let (atom, quantifier) = body.strip_suffix('}')?.rsplit_once('{')?;
+    let (min, max) = match quantifier.split_once(',') {
+        Some((lo, "")) => (lo.parse::<usize>().ok()?, None),
+        Some((lo, hi)) => {
+            let (lo, hi) = (lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?);
+            if lo > hi {
+                return None;
+            }
+            (lo, Some(hi))
+        }
+        None => {
+            let exact = quantifier.parse::<usize>().ok()?;
+            (exact, Some(exact))
+        }
+    };
+    single_class(atom).then_some((atom, Bounds { min, max }))
+}
+
 #[derive(Clone)]
 pub(super) struct Cached {
     pattern: String,
     flags: String,
     regex: Rc<regex::Regex>,
     weight: usize,
+    bounds: Option<Bounds>,
 }
 
 pub(super) struct Search {
     pub regex: Rc<regex::Regex>,
     pub flags: String,
     pub weight: usize,
+    bounds: Option<Bounds>,
     exclude: Option<Rc<regex::Regex>>,
 }
 
@@ -30,6 +99,9 @@ impl Search {
         mut start: usize,
         fuel: &mut Range<u64>,
     ) -> Result<Option<regex::Captures<'a>>, Error> {
+        if self.bounds.is_some_and(|b| !b.allows(input, start)) {
+            return Ok(None);
+        }
         loop {
             let Some(groups) = self.regex.captures_at(input, start) else {
                 return Ok(None);
@@ -83,8 +155,8 @@ impl Heap {
         } else {
             (pattern.as_str(), None)
         };
-        let (regex, mut weight) = self.compile_pattern(source, &flags, input, fuel)?;
-        let exclude = exclude.map(|(exclude, extra)| {
+        let (regex, mut weight, bounds) = self.compile_pattern(source, &flags, input, fuel)?;
+        let exclude = exclude.map(|(exclude, extra, _)| {
             weight += extra;
             exclude
         });
@@ -92,6 +164,7 @@ impl Heap {
             regex,
             flags: flags.into(),
             weight,
+            bounds,
             exclude,
         })
     }
@@ -128,19 +201,19 @@ impl Heap {
         Ok(Value::Ref(object))
     }
 
-    pub(super) fn compile_regex(
+    fn compile_regex(
         &mut self,
         receiver: &Value,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<(Rc<regex::Regex>, String), Error> {
+    ) -> Result<(Rc<regex::Regex>, String, Option<Bounds>), Error> {
         let (Value::String(pattern), Value::String(flags)) =
             (self.get(receiver, "source")?, self.get(receiver, "flags")?)
         else {
             return Err(Error::Script("expected regular expression".into()));
         };
-        let (regex, _) = self.compile_pattern(&pattern, &flags, input, fuel)?;
-        Ok((regex, flags.into()))
+        let (regex, _, bounds) = self.compile_pattern(&pattern, &flags, input, fuel)?;
+        Ok((regex, flags.into(), bounds))
     }
 
     fn compile_pattern(
@@ -149,7 +222,7 @@ impl Heap {
         flags: &str,
         input: &str,
         fuel: &mut Range<u64>,
-    ) -> Result<(Rc<regex::Regex>, usize), Error> {
+    ) -> Result<(Rc<regex::Regex>, usize, Option<Bounds>), Error> {
         if pattern.len() > 4096 {
             return Err(Error::HeapLimit);
         }
@@ -164,19 +237,29 @@ impl Heap {
             .iter()
             .find(|r| r.pattern == pattern && r.flags == flags)
         {
-            let (regex, weight) = (hit.regex.clone(), hit.weight);
+            let (regex, weight, bounds) = (hit.regex.clone(), hit.weight, hit.bounds);
             spend(fuel, pattern, weight, input)?;
-            return Ok((regex, weight));
+            return Ok((regex, weight, bounds));
         }
         let capacity = (self.remaining / RESERVE).min(8);
         self.regexes.truncate(capacity.saturating_sub(1));
+        let (raw, bounds) = match anchored_repeat(pattern, flags) {
+            Some((atom, bounds)) => (atom, Some(bounds)),
+            None => (pattern, None),
+        };
         let mut source = String::new();
-        let mut chars = pattern.chars();
+        if bounds.is_some() {
+            source.push_str("^(?:");
+        }
+        let mut chars = raw.chars().peekable();
         let mut in_class = false;
         while let Some(ch) = chars.next() {
             match ch {
                 '\\' => match chars.next() {
                     Some('/') => source.push('/'),
+                    Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                        source.push_str(r"\x00")
+                    }
                     Some('d') => source.push_str("[0-9]"),
                     Some('D') => source.push_str("[^0-9]"),
                     Some('w') => source.push_str("[a-zA-Z0-9_]"),
@@ -197,6 +280,9 @@ impl Heap {
                     source.push(ch);
                 }
             }
+        }
+        if bounds.is_some() {
+            source.push_str(")*$");
         }
         let limit = (self.remaining / 2).min(LIMIT);
         let regex = RegexBuilder::new(&source)
@@ -235,10 +321,11 @@ impl Heap {
                 flags: flags.to_owned(),
                 regex: regex.clone(),
                 weight,
+                bounds,
             });
         }
         spend(fuel, pattern, weight, input)?;
-        Ok((regex, weight))
+        Ok((regex, weight, bounds))
     }
 
     pub(super) fn regex_match(
@@ -252,7 +339,7 @@ impl Heap {
             return Err(Error::Script("expected regular expression".into()));
         };
         let input = args.first().unwrap_or(&Value::Undefined).borrowed_text()?;
-        let (regex, flags) = self.compile_regex(receiver, &input, fuel)?;
+        let (regex, flags, bounds) = self.compile_regex(receiver, &input, fuel)?;
         let sticky = flags.contains('y');
         let stateful = sticky || flags.contains('g');
         let index = if stateful {
@@ -272,15 +359,14 @@ impl Heap {
             units += ch.len_utf16();
             start += ch.len_utf8();
         }
-        let captures = (units == index && exec)
+        let allowed = units == index && bounds.is_none_or(|b| b.allows(&input, start));
+        let captures = (allowed && exec)
             .then(|| regex.captures_at(&input, start))
             .flatten();
         let found = if exec {
             captures.as_ref().and_then(|c| c.get(0))
         } else {
-            (units == index)
-                .then(|| regex.find_at(&input, start))
-                .flatten()
+            allowed.then(|| regex.find_at(&input, start)).flatten()
         }
         .filter(|m| !sticky || m.start() == start);
         if stateful {
