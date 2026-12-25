@@ -25,6 +25,8 @@ fn main() {
         concat!(
             include_str!("src/builtins.js"),
             "\n",
+            include_str!("src/objects.js"),
+            "\n",
             include_str!("src/intl.js")
         )
         .to_owned(),

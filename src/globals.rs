@@ -1,14 +1,20 @@
 use super::{Error, FIELD_BYTES, Heap, Kind, Str, Value};
 
 const PRIVATE: &[&str] = &[
+    "applyDelete",
     "applyGetter",
     "applyReplacements",
     "applySetter",
     "arrayFrom",
     "checkLocale",
     "defineField",
+    "deleteKey",
     "fireTimer",
     "nextEntry",
+    "proxyParts",
+    "proxyTrap",
+    "refuse",
+    "removeField",
     "runExecutor",
     "typeofGlobal",
 ];

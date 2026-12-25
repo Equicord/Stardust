@@ -34,6 +34,8 @@ mod maps;
 mod properties;
 #[path = "regexp.rs"]
 mod regexp;
+#[path = "remove.rs"]
+mod remove;
 #[path = "rest.rs"]
 mod rest;
 #[path = "strings.rs"]
@@ -1199,6 +1201,10 @@ impl Sandbox {
             let func = heap.alloc(Kind::Native(native, None))?;
             heap.put(parent, name, Value::Ref(func), false)?;
         }
+        for (name, native) in remove::HELPERS {
+            let func = heap.alloc(Kind::Native(*native, None))?;
+            heap.put(global, *name, Value::Ref(func), false)?;
+        }
         let date = heap.alloc(Kind::Date)?;
         heap.put(global, "Date", Value::Ref(date), false)?;
         for name in ["now", "parse", "UTC"] {
@@ -1241,7 +1247,7 @@ impl Sandbox {
         }
         let mut vm = Self::from_heap(heap, Limits::default());
         thread_local! {
-            static PROGRAM: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("intl.js")));
+            static PROGRAM: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("objects.js"),"\n",include_str!("intl.js")));
         }
         PROGRAM.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
         for (slot, name) in BUILTINS.into_iter().enumerate() {
@@ -2307,6 +2313,13 @@ impl Sandbox {
                                 *index += 1.0;
                                 value
                             }
+                            Op::NextKey(end) => {
+                                let Some(key) = self.heap.next_key(&mut stack, fuel)? else {
+                                    pc = *end;
+                                    continue;
+                                };
+                                key
+                            }
                             Op::Jump(to) => {
                                 pc = *to;
                                 continue;
@@ -2654,6 +2667,21 @@ impl Sandbox {
                                 value
                             }
 
+                            Op::Delete => {
+                                let key = pop(&mut stack)?.into_text()?;
+                                let source = pop(&mut stack)?;
+                                if self.heap.is_proxy(&source)? {
+                                    let args = [source, Value::String(key)];
+                                    let next = self.helper("applyDelete", &args, &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
+                                if !self.heap.remove(&source, &key, fuel)? {
+                                    return Err(Error::Script(format!("cannot delete {key}")));
+                                }
+                                Value::Bool(true)
+                            }
                             Op::ArrayHole => {
                                 let Some(Value::Ref(id)) = stack.last() else {
                                     return Err(Error::InvalidBytecode);

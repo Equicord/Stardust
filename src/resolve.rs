@@ -276,6 +276,7 @@ fn retarget(code: &mut [Op], starts: &[usize]) {
     for op in code {
         match op {
             Op::Next(to)
+            | Op::NextKey(to)
             | Op::Try(to)
             | Op::Jump(to)
             | Op::JumpFalse(to)
@@ -303,6 +304,7 @@ fn fuse(code: Vec<Op>) -> Vec<Op> {
     let mut targets = vec![false; code.len() + 1];
     for op in &code {
         if let Op::Next(to)
+        | Op::NextKey(to)
         | Op::Try(to)
         | Op::Jump(to)
         | Op::JumpFalse(to)

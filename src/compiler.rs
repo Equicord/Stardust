@@ -149,6 +149,7 @@ impl Compiler {
         let end = self.code.len();
         match &mut self.code[index] {
             Op::Next(x)
+            | Op::NextKey(x)
             | Op::Try(x)
             | Op::Jump(x)
             | Op::JumpFalse(x)
@@ -634,12 +635,12 @@ impl Compiler {
                 }
                 self.expr(right)?;
                 if keys {
-                    self.code.push(Op::Keys);
+                    self.code.extend([Op::Dup(0), Op::Keys]);
                 } else {
                     self.code.push(Op::Iterate);
                 }
                 self.code.push(Op::Number(0.0));
-                let start = self.jump(Op::Next(0));
+                let start = self.jump(if keys { Op::NextKey(0) } else { Op::Next(0) });
                 self.code.push(Op::Enter(0));
                 self.var_binding = decl.kind.is_var();
                 self.binding(&decl.declarations[0].id, !decl.kind.is_const())?;
@@ -652,6 +653,9 @@ impl Compiler {
                 self.code.push(Op::Leave);
                 self.patch(start);
                 self.code.extend([Op::Pop, Op::Pop]);
+                if keys {
+                    self.code.push(Op::Pop);
+                }
             }
             S::BreakStatement(_) | S::ContinueStatement(_) => {
                 if matches!(stmt, S::BreakStatement(s) if s.label.is_some())
@@ -1041,6 +1045,43 @@ impl Compiler {
             E::ThisExpression(_) => {
                 self.uses_this = true;
                 Op::Load(self.strings.intern("this"))
+            }
+            E::UnaryExpression(v) if v.operator == U::Delete => {
+                let target = match &v.argument {
+                    E::Identifier(_) => return Err(unsupported("delete of a variable")),
+                    E::ChainExpression(chain) => chain.expression.as_member_expression(),
+                    other => other.as_member_expression(),
+                };
+                if let Some(member) = target {
+                    let mut exits = Vec::new();
+                    self.access(member.object(), false, &mut exits)?;
+                    if member.optional() {
+                        self.optional_guard(&mut exits, false);
+                    }
+                    match member {
+                        ast::MemberExpression::StaticMemberExpression(m) => self
+                            .code
+                            .push(Op::String(self.strings.intern(m.property.name.as_str()))),
+                        ast::MemberExpression::ComputedMemberExpression(m) => {
+                            self.expr(&m.expression)?
+                        }
+                        _ => return Err(unsupported("private field")),
+                    }
+                    self.code.push(Op::Delete);
+                    if !exits.is_empty() {
+                        let done = self.jump(Op::Jump(0));
+                        for exit in exits {
+                            self.patch(exit);
+                        }
+                        self.code.extend([Op::Pop, Op::Bool(true)]);
+                        self.patch(done);
+                    }
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                self.expr(&v.argument)?;
+                self.code.push(Op::Pop);
+                Op::Bool(true)
             }
             E::UnaryExpression(v) => {
                 if v.operator == U::Typeof

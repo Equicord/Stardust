@@ -159,6 +159,11 @@ impl Fields {
         }
     }
 
+    pub fn remove(&mut self, index: usize) {
+        self.entries.remove(index);
+        self.index();
+    }
+
     pub fn retain(&mut self, keep: impl FnMut(&Field) -> bool) {
         self.entries.retain(keep);
         self.index();

@@ -34,7 +34,13 @@ mod cache {
 
     #[test]
     fn embedded_programs_match_the_compiler() {
-        let builtins = concat!(include_str!("builtins.js"), "\n", include_str!("intl.js"));
+        let builtins = concat!(
+            include_str!("builtins.js"),
+            "\n",
+            include_str!("objects.js"),
+            "\n",
+            include_str!("intl.js")
+        );
         let mut sources = vec![builtins.to_owned()];
         if let Some(paths) = option_env!("STARDUST_PRECOMPILE").filter(|s| !s.is_empty()) {
             sources
