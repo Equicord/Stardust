@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value, arrays, maps, strings};
+use super::{Error, Heap, Kind, Value, maps, strings};
 
 impl Heap {
     pub(super) fn intrinsics(&mut self) -> Result<(), Error> {
@@ -38,13 +38,7 @@ impl Heap {
                     &["isFinite", "isInteger", "isNaN", "parseInt"]
                 }
                 "Uint8Array" => &["fromBase64"],
-                "Array" => {
-                    for (name, native) in arrays::HELPERS {
-                        let f = self.alloc(Kind::Native(*native, None))?;
-                        self.put(id, *name, Value::Ref(f), false)?;
-                    }
-                    &["isArray"]
-                }
+                "Array" => &["isArray"],
                 "JSON" => &["parse", "stringify"],
                 "Math" => &[
                     "floor", "ceil", "abs", "trunc", "round", "min", "max", "sin", "cos", "sqrt",

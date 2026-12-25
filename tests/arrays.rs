@@ -274,3 +274,165 @@ fn array_methods_stay_within_limits() {
         assert!(matches!(error, Error::HeapLimit), "{code}: {error:?}");
     }
 }
+
+#[test]
+fn array_callbacks_keep_their_behaviour() {
+    check(&[
+        (
+            r#"const a=[1,2]; let n=0; a.forEach(()=>{n++;a.push(0)}); const b=[1,2,3]; const r=b.map(x=>{b.length=1;return x}); n+':'+a.length+':'+r.length+':'+r[2]"#,
+            "2:4:3:undefined",
+        ),
+        (
+            r#"const a=[1,2,3]; const r=a.filter(x=>{Object.freeze(a);return x>1}); r.push(4); r.join()+':'+a.length"#,
+            "2,3,4:3",
+        ),
+        (
+            r#"let n=0; const r=[1,,3].map(x=>{n++;return x}); const a=[]; a[3000]=7; n+':'+r.length+':'+a.findIndex(x=>x)+':'+a.findLast(x=>x)+':'+a.filter(x=>x).length+':'+a.reduce((p,x)=>x?p+x:p,0)"#,
+            "3:3:3000:7:1:7",
+        ),
+        (
+            r#"let s=''; for(const m of ['map','forEach','find','some','sort']) try{[2,1][m](x=>{throw m})}catch(e){s+=e+','} try{[1].map(5)}catch(e){s+=e} try{[].reduce((a,b)=>a)}catch(e){s+=','+e.message} s+','+[].map(5).length"#,
+            "map,forEach,find,some,sort,not a function,empty reduction,0",
+        ),
+        (
+            r#"const a=[7]; a.map((...r)=>r.length+':'+r[1]+':'+(r[2]===a))[0]+':'+a.reduce((...r)=>r.length+':'+r[2]+':'+(r[3]===a),0)"#,
+            "3:0:true:4:0:true",
+        ),
+        (
+            r#"let s=''; const a=[1,2,3]; const f=x=>{s+=x;return x===2}; [a.find(f),a.findIndex(f),a.findLast(f),a.some(f),a.every(f),a.forEach(f),a.reduce((p,x)=>p+x),a.reduce((p,x)=>p+x,undefined)].join('|')+'|'+s"#,
+            "2|1|2|true|false||6|NaN|121232121123",
+        ),
+        (
+            r#"const add=(p,x)=>p+x; class A{} let s=''; try{[1].map(A)}catch(e){s='threw'} [1,null].map(String).join('-')+':'+[0,1,'',2].filter(Boolean).join()+':'+['1','2','3'].map(parseInt).join()+':'+[1,2].map(add.bind(null,5)).join()"#,
+            "1-null:1,2:1,NaN,NaN:6,7",
+        ),
+        (
+            r#"[1,2].map(x=>[1,2].map(y=>[3,1,2].sort((a,b)=>a-b).reduce((p,q)=>p*10+q,x*y)).join()).join('|')+':'+[1,2].flatMap(x=>[x,[x]]).length"#,
+            "1123,2123|2123,4123:4",
+        ),
+        (
+            r#"function f(){ let k=10; const up=()=>{k++}; return [1,2,3].map(x=>{ up(); { let t=x; const g=()=>t; return ()=>g()+k; } }).map(g=>g()).join(); } f()"#,
+            "14,15,16",
+        ),
+        (
+            r#"const o={length:2,0:'a',1:'b',map:[].map,filter:[].filter}; o.map(x=>x+x).join()+':'+o.filter(x=>x==='b').join()"#,
+            "aa,bb:b",
+        ),
+    ]);
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    let code = "async function f(){let s=0;for(const p of [1,2,3].map(async x=>{await 0;return x*2}))s+=await p;return s} f()";
+    assert_eq!(vm.eval(code).unwrap(), Value::Number(12.0));
+}
+
+#[test]
+fn sort_keeps_every_item_with_any_comparator() {
+    for length in [0, 1, 2, 63, 64, 65, 128, 129, 200, 257] {
+        for compare in [
+            "(x,y)=>x.k-y.k",
+            "()=>-1",
+            "()=>1",
+            "()=>NaN",
+            "()=>'-1'",
+            "()=>(n=(n*31+7)%101)-50",
+            "(x,y)=>{if(n++<3)a.push({k:0,i:-1});return x.k-y.k}",
+        ] {
+            let code = format!(
+                "let n=1;const a=[];for(let i=0;i<{length};i++)a.push({{k:i*37%11,i}});
+                a.sort({compare});const seen=new Set();let ordered=true;
+                for(let i=0;i<{length};i++){{seen.add(a[i].i);
+                if(i&&(a[i-1].k-a[i].k||a[i-1].i-a[i].i)>0)ordered=false}}
+                seen.size+':'+ordered"
+            );
+            let mut vm = Sandbox::new(Limits::default()).unwrap();
+            let Value::String(result) = vm.eval(&code).unwrap() else {
+                panic!("{code}");
+            };
+            assert!(
+                result.starts_with(&format!("{length}:")),
+                "{code}: {result:?}"
+            );
+            if compare.contains("x.k-y.k") {
+                assert!(result.ends_with(":true"), "{code}: {result:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn array_callbacks_stay_within_limits() {
+    let limits = Limits {
+        instructions: u64::MAX / 4,
+        timeout: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    for code in [
+        "const a=[];a.length=4000000000;a.forEach(x=>x)",
+        "const a=[];a.length=4000000000;a.some(Boolean)",
+        "const a=[1,2,3];for(;;)a.map(x=>a.every(y=>y))",
+        "const a=[];for(let i=0;i<1000;i++)a.push(i);for(;;)a.sort((x,y)=>y-x)",
+    ] {
+        let start = std::time::Instant::now();
+        let error = Sandbox::new(limits).unwrap().eval(code).unwrap_err();
+        assert!(matches!(error, Error::Timeout), "{code}: {error:?}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{code}");
+    }
+    for code in [
+        "const a=[];a.length=4000000000;try{a.forEach(x=>x)}catch(e){}",
+        "const a=[];a.length=4000000000;try{a.findLast(Boolean)}catch(e){}",
+    ] {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        let error = vm.eval(code).unwrap_err();
+        assert!(
+            matches!(error, Error::InstructionLimit),
+            "{code}: {error:?}"
+        );
+    }
+    let small = Limits {
+        heap_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    for code in [
+        "const a=[];a.length=100000;a.map(x=>x)",
+        "const a=[];for(let i=0;i<1000;i++)a.push(i);a.map(x=>a.map(y=>y))",
+    ] {
+        let error = Sandbox::new(small).unwrap().eval(code).unwrap_err();
+        assert!(matches!(error, Error::HeapLimit), "{code}: {error:?}");
+    }
+    for code in [
+        "const f=x=>[x].map(f);f(1)",
+        "const f=()=>[2,1].sort(f);f()",
+    ] {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        let error = vm.eval(code).unwrap_err();
+        assert!(matches!(error, Error::StackLimit), "{code}: {error:?}");
+    }
+}
+
+#[test]
+fn array_callbacks_survive_collection() {
+    let program = Program::compile(
+        "let kept=[];definePlugin({
+            async run(){
+                const jobs=[3,1,2].map(async x=>{const o={x};await 0;return [o].map(v=>v.x)[0]});
+                const junk=Array.from({length:300},(_,i)=>({i}));
+                kept=junk.filter(v=>v.i%100===0).sort((a,b)=>b.i-a.i);
+                let sum=0;for(const job of jobs)sum+=await job;
+                return sum;
+            },
+            read(){return kept.reduce((p,v)=>p*1000+v.i,0)}
+        })",
+    )
+    .unwrap();
+    let limits = Limits {
+        heap_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let mut plugin = Plugin::load(Sandbox::new(limits).unwrap(), &program).unwrap();
+    for _ in 0..200 {
+        assert_eq!(plugin.call("run", &[]).unwrap(), Value::Number(6.0));
+        assert_eq!(
+            plugin.call("read", &[]).unwrap(),
+            Value::Number(200100000.0)
+        );
+    }
+}

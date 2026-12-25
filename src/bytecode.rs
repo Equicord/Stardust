@@ -27,6 +27,20 @@ pub(crate) enum Source {
     Integer(i16),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Loop {
+    Every,
+    Filter,
+    Find,
+    FindIndex,
+    FindLast,
+    ForEach,
+    Map,
+    Reduce,
+    Some,
+    Sort,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     Undefined,
@@ -88,6 +102,7 @@ pub(crate) enum Op {
     Construct(bool),
     FinishNew,
     Call(usize),
+    Step(Loop),
     Object(usize),
     Array(usize),
     Get,

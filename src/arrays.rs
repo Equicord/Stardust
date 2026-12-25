@@ -21,13 +21,8 @@ pub(super) const METHODS: &[(&str, Native)] = &[
     ("reverse", reverse),
     ("flat", flat),
 ];
-pub(super) const HELPERS: &[(&str, Native)] = &[
-    ("sortable", sortable),
-    ("insertItem", insert),
-    ("replaceItems", replace),
-];
 
-fn receiver(heap: &Heap, value: &Value) -> Result<usize, Error> {
+pub(super) fn receiver(heap: &Heap, value: &Value) -> Result<usize, Error> {
     match value {
         Value::Ref(id) if matches!(heap.node(*id)?.kind, Kind::Array(_)) => Ok(*id),
         _ => Err(Error::Script("expected an array".into())),
@@ -372,15 +367,12 @@ fn join(
     Ok(Value::String(out.into()))
 }
 
-fn sortable(
+pub(super) fn sortable(
     heap: &mut Heap,
-    _: &Value,
-    args: &[Value],
+    source: &Value,
+    compare: &Value,
     fuel: &mut Range<u64>,
 ) -> Result<Value, Error> {
-    let [source, compare] = args else {
-        return Err(Error::InvalidBytecode);
-    };
     if *compare != Value::Undefined && heap.type_of(compare)? != "function" {
         return Err(Error::Script("expected a comparator".into()));
     }
@@ -425,35 +417,12 @@ fn sortable(
     heap.new_array(items)
 }
 
-fn insert(
+pub(super) fn replace(
     heap: &mut Heap,
-    _: &Value,
-    args: &[Value],
+    target: &Value,
+    source: &Value,
     fuel: &mut Range<u64>,
 ) -> Result<Value, Error> {
-    let [target, at, value] = args else {
-        return Err(Error::InvalidBytecode);
-    };
-    let id = dense(heap, target, fuel)?;
-    let len = heap.array(id)?.len;
-    let at = position(Some(at), len)?;
-    spend(fuel, (len - at) / 16)?;
-    heap.charge(ITEM_BYTES + payload(value))?;
-    let array = heap.array_mut(id)?;
-    array.items.insert(at, Some(value.clone()));
-    array.len += 1;
-    Ok(Value::Undefined)
-}
-
-fn replace(
-    heap: &mut Heap,
-    _: &Value,
-    args: &[Value],
-    fuel: &mut Range<u64>,
-) -> Result<Value, Error> {
-    let [target, source] = args else {
-        return Err(Error::InvalidBytecode);
-    };
     let id = receiver(heap, target)?;
     let len = heap.array(id)?.len;
     spend(fuel, len)?;

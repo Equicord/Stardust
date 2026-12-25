@@ -1,6 +1,6 @@
 use crate::{
     Error, Limits, Program, Str, Value,
-    bytecode::{Op, Source},
+    bytecode::{Function, Loop, Op, Source},
 };
 
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
@@ -24,6 +24,8 @@ mod import;
 mod intrinsics;
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "loops.rs"]
+mod loops;
 #[path = "maps.rs"]
 mod maps;
 #[path = "regexp.rs"]
@@ -94,6 +96,7 @@ enum Kind {
     StringMethod(&'static str),
     Builtin(&'static str),
     Native(Native, Option<usize>),
+    Loop(Program, Loop, Option<usize>),
     Map(Box<maps::Map>),
     Proxy(usize, usize),
     DefinePlugin,
@@ -673,6 +676,7 @@ impl Heap {
                         | Kind::StringMethod(_)
                         | Kind::Builtin(_)
                         | Kind::Native(..)
+                        | Kind::Loop(..)
                         | Kind::DefinePlugin
                         | Kind::Freeze
                         | Kind::Keys
@@ -903,8 +907,10 @@ impl Heap {
             if let Kind::Class(ctor, methods, _) = node.kind {
                 todo.extend([ctor, methods])
             }
-            if let Kind::Getter(getter) | Kind::Native(_, Some(getter)) = node.kind {
-                todo.push(getter);
+            if let Kind::Getter(id) | Kind::Native(_, Some(id)) | Kind::Loop(_, _, Some(id)) =
+                node.kind
+            {
+                todo.push(id);
             }
             if let Kind::Map(map) = &node.kind {
                 used += map.trace(&mut todo);
@@ -1108,6 +1114,21 @@ impl super::Plugin {
     }
 }
 
+impl Function {
+    fn enter(&self, stack: &mut Vec<Value>, base: usize, target: usize) {
+        let first = base + usize::from(self.bind_this);
+        if self.bind_this && base == target {
+            stack[base] = Value::Undefined;
+        }
+        let given = self.params.min(stack.len() - target - 1);
+        for index in 0..given {
+            stack.swap(first + index, target + 1 + index);
+        }
+        stack.truncate(first + given);
+        stack.resize(base + self.registers, Value::Undefined);
+    }
+}
+
 impl Sandbox {
     pub fn new(limits: Limits) -> Result<Self, Error> {
         if limits.timeout.is_zero()
@@ -1211,14 +1232,21 @@ impl Sandbox {
             }
         }
         let proto = vm.heap.prototypes[ARRAY];
-        for (name, native) in arrays::METHODS {
-            let fallback = match vm.heap.node(proto)?.fields.get(*name) {
-                Some(Value::Ref(id)) => Some(*id),
-                _ => None,
-            };
-            let id = vm.heap.alloc(Kind::Native(*native, fallback))?;
+        let natives = arrays::METHODS
+            .iter()
+            .map(|(name, native)| (*name, Kind::Native(*native, None)));
+        let loops = loops::METHODS
+            .iter()
+            .map(|(name, kind)| (*name, Kind::Loop(loops::program(*kind), *kind, None)));
+        for (name, mut kind) in natives.chain(loops) {
+            if let Some(Value::Ref(id)) = vm.heap.node(proto)?.fields.get(name)
+                && let Kind::Native(_, fallback) | Kind::Loop(_, _, fallback) = &mut kind
+            {
+                *fallback = Some(*id);
+            }
+            let id = vm.heap.alloc(kind)?;
             let fields = &mut vm.heap.node_mut(proto)?.fields;
-            fields.insert((*name).into(), Value::Ref(id), false);
+            fields.insert(name.into(), Value::Ref(id), false);
         }
         Ok(vm.heap)
     }
@@ -2581,20 +2609,12 @@ impl Sandbox {
                                     let base = target
                                         .checked_sub(usize::from(matches!(op, Op::Invoke(_))))
                                         .ok_or(Error::InvalidBytecode)?;
-                                    let first = base + usize::from(function.bind_this);
-                                    let end = base + function.registers;
-                                    if end > self.limits.stack_bytes / size_of::<Value>() {
+                                    if base + function.registers
+                                        > self.limits.stack_bytes / size_of::<Value>()
+                                    {
                                         return Err(Error::StackLimit);
                                     }
-                                    if function.bind_this && base == target {
-                                        stack[base] = Value::Undefined;
-                                    }
-                                    let given = function.params.min(count);
-                                    for index in 0..given {
-                                        stack.swap(first + index, target + 1 + index);
-                                    }
-                                    stack.truncate(first + given);
-                                    stack.resize(end, Value::Undefined);
+                                    function.enter(&mut stack, base, target);
                                     let next = Frame {
                                         promise: None,
                                         program: callee.clone(),
@@ -2736,10 +2756,28 @@ impl Sandbox {
                                     Kind::Builtin(method) => {
                                         self.heap.builtin(method, &receiver, &args, fuel)?
                                     }
-                                    Kind::Native(_, Some(fallback)) if !matches!(&receiver, Value::Ref(id) if matches!(self.heap.node(*id)?.kind, Kind::Array(_))) =>
+                                    Kind::Native(_, Some(fallback))
+                                    | Kind::Loop(_, _, Some(fallback))
+                                        if !matches!(&receiver, Value::Ref(target) if matches!(&self.heap.node(*target)?.kind, Kind::Array(array) if array.len > 0 || matches!(self.heap.node(id)?.kind, Kind::Native(..)))) =>
                                     {
                                         let next =
                                             self.frame(*fallback, receiver, &args, &mut stack)?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    Kind::Loop(program, kind, _) => {
+                                        let next = Frame {
+                                            promise: None,
+                                            program: program.clone(),
+                                            function: 0,
+                                            pc: 0,
+                                            scope: 0,
+                                            base: stack.len(),
+                                        };
+                                        let kind = *kind;
+                                        self.heap
+                                            .start_loop(kind, receiver, &args, &mut stack, fuel)?;
                                         frame.pc = pc;
                                         callers.push(std::mem::replace(&mut frame, next));
                                         continue 'frame;
@@ -2871,6 +2909,16 @@ impl Sandbox {
                                     _ => return Err(Error::Script("not a function".into())),
                                 }
                             }
+                            Op::Step(kind) => {
+                                let done =
+                                    self.heap.step_loop(*kind, &mut stack, frame.base, fuel)?;
+                                let Some(value) = done else {
+                                    pc = 1;
+                                    continue;
+                                };
+                                pc = 3;
+                                value
+                            }
                             Op::Try(to) => {
                                 handlers.push((callers.len(), frame.scope, stack.len(), *to));
                                 frame.pc = pc;
@@ -2932,6 +2980,29 @@ impl Sandbox {
                                 }
                                 stack.truncate(frame.base);
                                 handlers.truncate(start);
+                                if frame.promise.is_none()
+                                    && let Some(outer) = callers.last()
+                                    && let Some(Op::Step(kind)) =
+                                        outer.program.0.functions[outer.function].code.get(outer.pc)
+                                    && let Some(Value::Ref(id)) = stack.get(outer.base + 1)
+                                    && let Kind::Closure(_, _, parent) = self.heap.node(*id)?.kind
+                                    && let function = &program.0.functions[frame.function]
+                                    && !function.rest
+                                {
+                                    self.heap.charge(payload(&result))?;
+                                    stack.push(result);
+                                    let Some(value) =
+                                        self.heap.step_loop(*kind, &mut stack, outer.base, fuel)?
+                                    else {
+                                        function.enter(&mut stack, frame.base, frame.base);
+                                        frame.scope = parent;
+                                        pc = 0;
+                                        continue;
+                                    };
+                                    result = value;
+                                    stack.truncate(outer.base);
+                                    callers.pop();
+                                }
                                 let Some(previous) = callers.pop() else {
                                     return Ok(result);
                                 };

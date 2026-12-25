@@ -118,46 +118,6 @@ Array.prototype = Object.freeze({
         out.length = Math.max(0, last - first);
         return out;
     },
-    sort(compare) {
-        const items = Array.sortable(this, compare);
-        const length = items.length;
-        if (compare === undefined) return Array.replaceItems(this, items);
-        const run = 64;
-        let source = [];
-        let target = [];
-        for (let start = 0; start < length; start += run) {
-            const end = Math.min(start + run, length);
-            const sorted = [];
-            for (let i = start; i < end; i++) {
-                const item = items[i];
-                let low = 0;
-                let high = i - start;
-                while (low < high) {
-                    const middle = (low + high) >> 1;
-                    if (compare(item, sorted[middle]) < 0) high = middle;
-                    else low = middle + 1;
-                }
-                Array.insertItem(sorted, low, item);
-            }
-            source.push(...sorted);
-        }
-        for (let width = run; width < length; width *= 2) {
-            for (let start = 0; start < length; start += 2 * width) {
-                const middle = Math.min(start + width, length);
-                const end = Math.min(middle + width, length);
-                let left = start;
-                let right = middle;
-                for (let i = start; i < end; i++) {
-                    const takeRight = right < end && (left >= middle || compare(source[right], source[left]) < 0);
-                    target[i] = takeRight ? source[right++] : source[left++];
-                }
-            }
-            const temp = source;
-            source = target;
-            target = temp;
-        }
-        return Array.replaceItems(this, source);
-    },
     findIndex(fn) {
         const end = this.length;
         for (let i = 0; i < end; i++) if (fn(this[i], i, this)) return i;
@@ -196,7 +156,7 @@ Array.prototype = Object.freeze({
             if (fn(value,i,this)) return value;
         }
     },
-        findLast(fn) {
+    findLast(fn) {
         for (let i=this.length-1; i>=0; i--) {
             const value = this[i];
             if (fn(value,i,this)) return value;
