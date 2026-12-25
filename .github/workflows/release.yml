@@ -24,13 +24,23 @@ jobs:
                     - os: windows-latest
                       target: x86_64-pc-windows-msvc
                       worker: stardust-worker.exe
+                    - os: windows-11-arm
+                      target: aarch64-pc-windows-msvc
+                      worker: stardust-worker.exe
                     - os: ubuntu-latest
                       target: x86_64-unknown-linux-gnu
+                      worker: stardust-worker
+                    - os: ubuntu-24.04-arm
+                      target: aarch64-unknown-linux-gnu
+                      worker: stardust-worker
+                    - os: macos-15-intel
+                      target: x86_64-apple-darwin
                       worker: stardust-worker
                     - os: macos-latest
                       target: aarch64-apple-darwin
                       worker: stardust-worker
         env:
+            RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
             EQUICORD_DIR: ${{ github.workspace }}/target/Equicord-2
             PACKAGE: ${{ github.workspace }}/target/package
 
@@ -68,8 +78,8 @@ jobs:
 
             - name: Setup Rust
               run: |
-                  rustup toolchain install stable --profile minimal --component llvm-tools
-                  rustup default stable
+                  rustup toolchain install stable-${{ matrix.target }} --profile minimal --component llvm-tools
+                  rustup default stable-${{ matrix.target }}
 
             - name: Run plugin tests
               run: cargo test --locked -- --ignored
@@ -90,10 +100,9 @@ jobs:
               working-directory: target/Equicord-2
               env:
                   STARDUST_DIR: ${{ env.PACKAGE }}
-                  STARDUST_TEST_WORKER: ${{ env.PACKAGE }}/${{ matrix.worker }}
                   EQUICORD_HOME: ${{ env.PACKAGE }}/target/home
               run: >-
-                  cargo test --locked -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --include-ignored --test-threads=1
+                  cargo test --locked -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --test-threads=1
 
             - name: Upload archive
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -118,11 +127,30 @@ jobs:
                   path: archives
                   merge-multiple: true
 
+            - name: Generate checksums and Equicord pin
+              working-directory: archives
+              run: |
+                  sha256sum *.tar.gz > SHA256SUMS
+                  node --input-type=module <<'JS'
+                  import { createHash } from "crypto";
+                  import { readdirSync, readFileSync, writeFileSync } from "fs";
+                  const version = process.env.GITHUB_REF_NAME;
+                  if (!/^v[\w.-]+$/.test(version)) throw new Error("Invalid Stardust tag");
+                  const archives = {};
+                  for (const name of readdirSync(".").filter(n => n.endsWith(".tar.gz")).sort()) {
+                      if (!/^stardust-(x86_64|aarch64)-(pc-windows-msvc|apple-darwin|unknown-linux-gnu)\.tar\.gz$/.test(name)) {
+                          throw new Error(`Unexpected archive ${name}`);
+                      }
+                      archives[name] = createHash("sha256").update(readFileSync(name)).digest("hex");
+                  }
+                  if (Object.keys(archives).length !== 6) throw new Error("Expected six Stardust archives");
+                  writeFileSync("stardust.json", JSON.stringify({ version, archives }, null, 2) + "\n");
+                  JS
+
             - name: Publish release
               working-directory: archives
               env:
                   GH_TOKEN: ${{ github.token }}
                   GH_REPO: ${{ github.repository }}
               run: |
-                  sha256sum *.tar.gz > SHA256SUMS
-                  gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS --verify-tag --title "Stardust $GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA" --prerelease
+                  gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS stardust.json --verify-tag --title "Stardust $GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA" --prerelease

@@ -12,16 +12,27 @@ concurrency:
 
 jobs:
     Test:
-        name: Test (${{ matrix.os }})
+        name: Test (${{ matrix.target }})
         runs-on: ${{ matrix.os }}
         timeout-minutes: 30
         strategy:
             fail-fast: false
             matrix:
-                os:
-                    - windows-latest
-                    - ubuntu-latest
-                    - macos-latest
+                include:
+                    - os: windows-latest
+                      target: x86_64-pc-windows-msvc
+                    - os: windows-11-arm
+                      target: aarch64-pc-windows-msvc
+                    - os: ubuntu-latest
+                      target: x86_64-unknown-linux-gnu
+                    - os: ubuntu-24.04-arm
+                      target: aarch64-unknown-linux-gnu
+                    - os: macos-15-intel
+                      target: x86_64-apple-darwin
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+        env:
+            RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
 
         steps:
             - name: Checkout repository
@@ -30,13 +41,13 @@ jobs:
                   persist-credentials: false
 
             - name: Setup Rust
-              run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+              run: rustup toolchain install stable-${{ matrix.target }} --profile minimal --component rustfmt,clippy
 
             - name: Check formatting
-              run: cargo +stable fmt --check
+              run: cargo fmt --check
 
             - name: Lint
-              run: cargo +stable clippy --locked --all-targets -- -D warnings
+              run: cargo clippy --locked --all-targets -- -D warnings
 
             - name: Run tests
-              run: cargo +stable test --locked
+              run: cargo test --locked
