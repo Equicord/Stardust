@@ -1,0 +1,42 @@
+name: Test
+on:
+    push:
+        branches:
+            - main
+    pull_request:
+permissions:
+    contents: read
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    Test:
+        name: Test (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                os:
+                    - windows-latest
+                    - ubuntu-latest
+                    - macos-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Setup Rust
+              run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+            - name: Check formatting
+              run: cargo +stable fmt --check
+
+            - name: Lint
+              run: cargo +stable clippy --locked --all-targets -- -D warnings
+
+            - name: Run tests
+              run: cargo +stable test --locked
