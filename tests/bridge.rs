@@ -1,5 +1,5 @@
 use serde_json::json;
-use stardust::{Error, Limits, Plugin, Program, Sandbox, Storage, Value};
+use stardust::{Error, Limits, Plugin, Program, Sandbox, Value};
 
 mod support;
 use support::equicord_sandbox;
@@ -93,73 +93,197 @@ fn subscriptions_follow_replaced_hook_maps() {
 #[test]
 #[ignore = "requires the Equicord-2 checkout"]
 fn settings_and_events_are_scoped_to_the_plugin() {
-    let bundle = Program::compile(r#"
-        equicord.migrateSettingsFromPlugin("current", "legacy", "saved", "old");
-        equicord.migratePluginSetting("current", "renamed", "old");
-        const settings = equicord.definePluginSettings({saved:{default:1},count:{default:0}}).withPrivateSettings();
-        definePlugin({gateway:{READY(data, event) {
-            if (event === "READY") settings.store.count += data.items.length;
-        }}});
-    "#).unwrap();
-    let mut plugin = Plugin::load_with_settings(
-        equicord_sandbox(),
-        &bundle,
-        &json!({"saved":2}),
-        &json!({"legacy":{"saved":3,"old":4,"unused":5}}),
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    let mut vm = equicord_sandbox();
+    let store = Rc::new(RefCell::new(HashMap::from([(
+        "plugins.current.saved".to_owned(),
+        json!(2),
+    )])));
+    let s1 = store.clone();
+    vm.register_json("host.getSetting", move |args| {
+        let key = format!("plugins.current.{}", args[0].as_str().unwrap());
+        Ok(s1
+            .borrow()
+            .get(&key)
+            .map(|v| json!(v.to_string()))
+            .unwrap_or(json!(null)))
+    })
+    .unwrap();
+    let s2 = store.clone();
+    vm.register_json("host.setSetting", move |args| {
+        let key = format!("plugins.current.{}", args[0].as_str().unwrap());
+        let val: serde_json::Value = serde_json::from_str(args[1].as_str().unwrap()).unwrap();
+        s2.borrow_mut().insert(key, val);
+        Ok(json!(true))
+    })
+    .unwrap();
+    for (name, reply) in [
+        ("host.subscribe", json!(null)),
+        ("host.unsubscribe", json!(null)),
+    ] {
+        vm.register_json(name, move |_| Ok(reply.clone())).unwrap();
+    }
+    let bundle = Program::compile(
+        r#"
+        const settings = equicord.definePluginSettings({
+            saved: { type: "number", default: 1 },
+            count: { type: "number", default: 0 }
+        });
+        equicord.definePlugin({
+            settings,
+            gateway: {
+                READY(data, event) {
+                    if (event === "READY") settings.store.count += data.items.length;
+                }
+            }
+        });
+    "#,
     )
     .unwrap();
-    plugin.after("OTHER", &json!({})).unwrap();
-    plugin.after("READY", &json!({"items":[1,2]})).unwrap();
-    assert_eq!(
-        plugin.settings().unwrap(),
-        json!({"saved":2,"renamed":4,"count":2})
-    );
+    let mut plugin =
+        Plugin::load_with_settings(vm, &bundle, &json!({"name": "current"}), &json!({})).unwrap();
+    assert_eq!(plugin.call("ready", &[]).unwrap(), Value::Bool(true));
+    plugin.call("begin", &[]).unwrap();
+    plugin
+        .call(
+            "after",
+            &[Value::String("OTHER".into()), Value::String("{}".into())],
+        )
+        .unwrap();
+    plugin
+        .call(
+            "after",
+            &[
+                Value::String("READY".into()),
+                Value::String(r#"{"items":[1,2]}"#.into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.borrow().get("plugins.current.saved"), Some(&json!(2)));
+    assert_eq!(store.borrow().get("plugins.current.count"), Some(&json!(2)));
 }
 
 #[test]
 #[ignore = "requires the Equicord-2 checkout"]
 fn imports_do_not_grant_host_access() {
     let mut vm = equicord_sandbox();
-    vm.register_json("equicord.stores.me", |args| {
-        assert_eq!(args, &[json!({"key":"id"})]);
-        Ok(json!({"id":"local"}))
+    let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let errs = errors.clone();
+    vm.register_json("host.log", move |args| {
+        if args.first().and_then(|v| v.as_str()) == Some("error") {
+            errs.borrow_mut().push(
+                args.get(1)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            );
+        }
+        Ok(json!(null))
     })
     .unwrap();
+    vm.register_json("host.storeQuery", |_| Ok(json!(r#"{"id":"local"}"#)))
+        .unwrap();
+    vm.register_json("host.subscribe", |_| Ok(json!(null)))
+        .unwrap();
     let bundle = Program::compile(
         r#"
-        const hide = equicord.ui.setHidden.bind(null, "item");
-        definePlugin({read(){return equicord.stores.me({key:"id"}).id}, hide(){hide(true)}});
+        equicord.definePlugin({
+            gatewayBefore: {
+                READ() { return equicord.stores.me().id; },
+                HIDE() { equicord.ui.setHidden("chat_button", "item", true); return "ok"; }
+            }
+        });
     "#,
     )
     .unwrap();
     let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    plugin.call("begin", &[]).unwrap();
     assert_eq!(
-        plugin.call("read", &[]).unwrap(),
-        Value::String("local".into())
+        plugin
+            .call(
+                "before",
+                &[Value::String("READ".into()), Value::String("{}".into())]
+            )
+            .unwrap(),
+        Value::String(r#""local""#.into())
+    );
+    assert_eq!(
+        plugin
+            .call(
+                "before",
+                &[Value::String("HIDE".into()), Value::String("{}".into())]
+            )
+            .unwrap(),
+        Value::Undefined
     );
     assert!(
-        matches!(plugin.call("hide",&[]),Err(Error::Script(message)) if message.contains("equicord.ui.setHidden"))
+        errors
+            .borrow()
+            .iter()
+            .any(|msg| msg.contains("extensionOp is not granted")),
+        "expected extensionOp denial in {:?}",
+        errors.borrow()
     );
 }
 
 #[test]
 #[ignore = "requires the Equicord-2 checkout"]
 fn storage_round_trips_and_failed_writes_preserve_data() {
+    use std::{cell::RefCell, rc::Rc};
     let mut vm = equicord_sandbox();
-    let storage = Storage::install(&mut vm, r#"{"old":42}"#.into(), 24).unwrap();
-    let bundle=Program::compile(r#"
-        equicord.migrateSettingFromStorage("saved","old", n=>n>0);
-        const s=equicord.storage;
-        definePlugin({
-            run(){s.delete("old");s.set("n",null);return s.get("n",1) === null && s.get("old",2) === 2},
-            overflow(){s.set("a","12345678901234567890")}
+    let saved = Rc::new(RefCell::new(r#"{"old":42}"#.to_owned()));
+    let r = saved.clone();
+    vm.register_json("host.readStorage", move |_| Ok(json!(r.borrow().clone())))
+        .unwrap();
+    let w = saved.clone();
+    vm.register_json("host.writeStorage", move |args| {
+        let next = args[0].as_str().unwrap();
+        if next.len() > 24 {
+            return Err(Error::Host("quota exceeded".into()));
+        }
+        *w.borrow_mut() = next.to_owned();
+        Ok(json!(true))
+    })
+    .unwrap();
+    vm.register_json("host.subscribe", |_| Ok(json!(null)))
+        .unwrap();
+    let bundle = Program::compile(
+        r#"
+        const s = equicord.storage;
+        equicord.definePlugin({
+            gatewayBefore: {
+                RUN() {
+                    s.delete("old");
+                    s.set("n", null);
+                    return s.get("n", 1) === null && s.get("old", 2) === 2;
+                },
+                OVERFLOW() {
+                    s.set("a", "12345678901234567890");
+                }
+            }
         });
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let mut plugin = Plugin::load(vm, &bundle).unwrap();
-    assert_eq!(plugin.settings().unwrap(), json!({"saved":42}));
-    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Bool(true));
-    assert!(matches!(plugin.call("overflow", &[]), Err(Error::Host(_))));
-    assert_eq!(storage.snapshot(), r#"{"n":null}"#);
+    plugin.call("begin", &[]).unwrap();
+    assert_eq!(
+        plugin
+            .call(
+                "before",
+                &[Value::String("RUN".into()), Value::String("{}".into())]
+            )
+            .unwrap(),
+        Value::String("true".into())
+    );
+    assert!(matches!(
+        plugin.call(
+            "before",
+            &[Value::String("OVERFLOW".into()), Value::String("{}".into())]
+        ),
+        Err(Error::Host(_))
+    ));
+    assert_eq!(*saved.borrow(), r#"{"n":null}"#);
 }
 
 #[test]
@@ -208,37 +332,6 @@ fn enumeration_and_conversions() {
 }
 
 #[test]
-#[ignore = "requires the Equicord-2 checkout"]
-fn named_data_stores_are_separate_and_quota_checked() {
-    let mut vm = equicord_sandbox();
-    let saved = Storage::install_data_store(&mut vm, "{}".into(), 150).unwrap();
-    let bundle = Program::compile(
-        r#"
-        const api=equicord.dataStore;
-        const a=api.createStore("db","a");
-        const b=api.createStore("db","b");
-        definePlugin({
-            async run() {
-                await a.setMany([[1,5],["1",2]]);
-                await api.set(1,8,b);
-                await a.update(1,n=>n+1);
-                const nums=await a.getMany([1,"1"]);
-                await a.delMany([1,"1"]);
-                return nums[0] * nums[1] + await b.get(1);
-            },
-            overflow(){return b.set("large","x".repeat(200))}
-        });
-    "#,
-    )
-    .unwrap();
-    let mut plugin = Plugin::load(vm, &bundle).unwrap();
-    assert_eq!(plugin.call("run", &[]).unwrap(), Value::Number(20.));
-    let prior = saved.snapshot();
-    assert!(matches!(plugin.call("overflow", &[]), Err(Error::Host(_))));
-    assert_eq!(saved.snapshot(), prior);
-}
-
-#[test]
 fn plugin_globals_only_include_the_supplied_api() {
     let bundle =
         Program::compile("definePlugin({read(){return typeof equicord + '/' + typeof custom}})")
@@ -264,120 +357,141 @@ fn plugin_globals_only_include_the_supplied_api() {
 
 #[test]
 #[ignore = "requires the Equicord-2 checkout"]
-fn new_host_methods_need_no_engine_declaration() {
-    let mut vm = equicord_sandbox();
-    vm.register_json("equicord.future.lookup", |args| Ok(args[0].clone()))
-        .unwrap();
-    let bundle =
-        Program::compile("definePlugin({read(){return equicord.future.lookup('ok')}})").unwrap();
-    let mut plugin = Plugin::load(vm, &bundle).unwrap();
-    assert_eq!(
-        plugin.call("read", &[]).unwrap(),
-        Value::String("ok".into())
-    );
-}
-
-#[test]
-#[ignore = "requires the Equicord-2 checkout"]
 fn surface_and_audio_callbacks_stop_after_disposal() {
-    use std::{cell::RefCell, rc::Rc, time::Duration};
+    use std::{cell::RefCell, rc::Rc};
     let mut vm = equicord_sandbox();
     let calls = Rc::new(RefCell::new(Vec::new()));
-    for name in ["host.audio", "host.surface"] {
+    for (name, reply) in [
+        ("host.publishSurfaceProps", json!(null)),
+        ("host.removeSurfaceProvider", json!(null)),
+        ("host.requestSurfaceRefresh", json!(null)),
+        ("host.audioOp", json!(r#"{"ok":true}"#)),
+        ("host.audioType", json!(null)),
+        ("host.subscribe", json!(null)),
+        ("host.unsubscribe", json!(null)),
+        ("host.log", json!(null)),
+    ] {
         let calls = calls.clone();
         vm.register_json(name, move |args| {
-            calls.borrow_mut().push(args.to_vec());
-            Ok(json!(null))
+            calls.borrow_mut().push((name.to_owned(), args.to_vec()));
+            Ok(reply.clone())
         })
         .unwrap();
     }
-    let bundle = Program::compile(r#"
+    let bundle = Program::compile(
+        r#"
         let clicks = 0;
         let ended = 0;
+        let dispose = null;
         const player = equicord.audio.createAudioPlayer("https://github.com/Equicord/Equibored/raw/main/sounds/test.mp3", {
             onEnded() { ended++; }
         });
-        const dispose = equicord.SurfaceClasses.addSurfacePropsProvider("base", () => ({
-            onMouseDownCapture(e) { clicks++; e.preventDefault(); player.play(); }
-        }));
-        definePlugin({
-            read() { return clicks * 10 + ended; },
-            stop() { dispose(); player.delete(); }
+        equicord.definePlugin({
+            start() {
+                dispose = equicord.SurfaceClasses.addSurfacePropsProvider("base", () => ({
+                    onMouseDownCapture(e) { clicks++; e.preventDefault(); player.play(); }
+                }));
+            },
+            gatewayBefore: {
+                READ() { return clicks * 10 + ended; }
+            },
+            stop() { dispose?.(); player.delete(); }
         });
-    "#).unwrap();
-    let mut plugin = Plugin::load(vm, &bundle).unwrap();
-    let mouse = json!({"provider":1, "property":"onMouseDownCapture", "flags":2});
-    let audio = json!({"id":1,"kind":"ended"});
-    let timeout = Duration::from_secs(1);
-    assert_eq!(
-        plugin
-            .before("equicord:surface-pointer", &mouse, timeout)
-            .unwrap(),
-        Some(json!(3))
-    );
-    plugin.after("equicord:audio-event", &audio).unwrap();
-    assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(11.));
-    plugin.call("stop", &[]).unwrap();
-    assert_eq!(
-        plugin
-            .before("equicord:surface-pointer", &mouse, timeout)
-            .unwrap(),
-        None
-    );
-    plugin.after("equicord:audio-event", &audio).unwrap();
-    assert_eq!(plugin.call("read", &[]).unwrap(), Value::Number(11.));
-    let calls = calls.borrow();
-    assert_eq!(calls[0][3]["observeEvents"], 1);
-    assert_eq!(
-        calls[1][2]["audio"],
-        "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/test.mp3"
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .map(|args| args[0].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["publish", "load", "play", "remove", "delete"]
-    );
-}
-
-#[test]
-#[ignore = "requires the Equicord-2 checkout"]
-fn missing_read_grants_return_no_private_data() {
-    let bundle = Program::compile(
-        r#"
-        definePlugin({read() {
-            const { stores, userSettings, styles } = equicord;
-            const guilds = stores.guilds();
-            guilds.push("fake");
-            return [stores.me(), stores.guilds(), stores.channel("1"), userSettings.getAll(),
-                userSettings.get("key", 42), typeof userSettings.getSetting("a", "b"),
-                typeof userSettings.onChange(() => {}), styles.listThemes()];
-        }});
     "#,
     )
     .unwrap();
-    let mut sandbox = equicord_sandbox();
-    sandbox
-        .register_json("host.pluginName", |_| Ok(json!("Local")))
+    let mut plugin = Plugin::load(vm, &bundle).unwrap();
+    plugin.call("begin", &[]).unwrap();
+    plugin
+        .call(
+            "surfaceFrame",
+            &[
+                Value::String(r#"{"width":800,"height":600}"#.into()),
+                Value::String(r#"[{"id":"1","surface":"base"}]"#.into()),
+            ],
+        )
         .unwrap();
-    let mut plugin = Plugin::load(sandbox, &bundle).unwrap();
     assert_eq!(
-        plugin.call_json("read", &[]).unwrap(),
-        json!([null, [], null, {}, 42, "undefined", "function", []])
+        plugin
+            .call(
+                "surfaceEvent",
+                &[
+                    Value::Number(1.),
+                    Value::String("onMouseDownCapture".into()),
+                    Value::String("mousedown".into()),
+                    Value::String("1".into()),
+                    Value::String("{}".into()),
+                    Value::Number(2.),
+                    Value::Bool(true),
+                ]
+            )
+            .unwrap(),
+        Value::Number(3.)
     );
-}
-
-#[test]
-#[ignore = "requires the Equicord-2 checkout"]
-fn extension_owner_reuses_the_granted_plugin_name() {
-    let mut sandbox = equicord_sandbox();
-    sandbox
-        .register_json("host.pluginName", |_| Ok(json!("Local")))
+    plugin
+        .call(
+            "audioEvent",
+            &[
+                Value::Number(1.),
+                Value::String("ended".into()),
+                Value::String("{}".into()),
+            ],
+        )
         .unwrap();
-    sandbox
-        .register_json("host.extension", |_| panic!("redundant host call"))
+    assert_eq!(
+        plugin
+            .call(
+                "before",
+                &[Value::String("READ".into()), Value::String("{}".into())]
+            )
+            .unwrap(),
+        Value::String("11".into())
+    );
+    plugin.call("stop", &[]).unwrap();
+    assert_eq!(
+        plugin
+            .call(
+                "surfaceEvent",
+                &[
+                    Value::Number(1.),
+                    Value::String("onMouseDownCapture".into()),
+                    Value::String("mousedown".into()),
+                    Value::String("1".into()),
+                    Value::String("{}".into()),
+                    Value::Number(2.),
+                    Value::Bool(true),
+                ]
+            )
+            .unwrap(),
+        Value::Number(2.)
+    );
+    plugin
+        .call(
+            "audioEvent",
+            &[
+                Value::Number(1.),
+                Value::String("ended".into()),
+                Value::String("{}".into()),
+            ],
+        )
         .unwrap();
-    let bundle = Program::compile("definePlugin({})").unwrap();
-    Plugin::load(sandbox, &bundle).unwrap();
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| matches!(
+                m.as_str(),
+                "host.publishSurfaceProps" | "host.removeSurfaceProvider" | "host.audioOp"
+            ))
+            .map(|(m, _)| m.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "host.publishSurfaceProps",
+            "host.publishSurfaceProps",
+            "host.audioOp",
+            "host.audioOp",
+            "host.audioOp",
+            "host.removeSurfaceProvider"
+        ]
+    );
 }

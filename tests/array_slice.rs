@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use stardust::{Limits, Plugin, Program, Sandbox, Value};
 
 mod support;
@@ -31,39 +31,58 @@ fn message_logger_handles_attachments() {
         std::path::PathBuf::from(root).join("dist/plugins/messageLogger.js"),
     )
     .unwrap();
-    let mut sandbox = support::equicord_sandbox().with_registration_budget(4_000_000);
-    sandbox
-        .register_json("host.pluginName", |_| Ok(json!("MessageLogger")))
-        .unwrap();
-    sandbox
-        .register_json("host.styleOp", |_| Ok(json!("{}")))
-        .unwrap();
-    sandbox
-        .register_json("equicord.PluginManager.isPluginEnabled", |_| {
-            Ok(json!(false))
-        })
-        .unwrap();
-    sandbox
-        .register_json("host.extension", |_| Ok(json!(true)))
-        .unwrap();
-    let mut plugin = Plugin::load(sandbox, &Program::compile(&source).unwrap()).unwrap();
-    plugin.call_optional("start", &[]).unwrap();
+    let sandbox = support::equicord_full_sandbox("MessageLogger", &[], &[]);
+    let mut plugin = Plugin::load_with_settings(
+        sandbox,
+        &Program::compile(&source).unwrap(),
+        &json!({"name": "MessageLogger"}),
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(plugin.call("ready", &[]).unwrap(), Value::Bool(true));
+    plugin.call("begin", &[]).unwrap();
     plugin
-        .after(
-            "READY",
-            &json!({"user":{"id":"1"},"guilds":[],"merged_members":[]}),
+        .call(
+            "after",
+            &[
+                Value::String("READY".into()),
+                Value::String(r#"{"user":{"id":"1"},"guilds":[],"merged_members":[]}"#.into()),
+            ],
         )
         .unwrap();
-    let limit = std::time::Duration::from_millis(500);
-    plugin.before("MESSAGE_CREATE", &json!({"id":"2","channel_id":"3","author":{"id":"4"},"timestamp":"2026-01-01T00:00:00Z","content":"hello","attachments":[{"id":"5"}]}), limit).unwrap();
-    let updated = plugin
-        .before(
-            "MESSAGE_UPDATE",
-            &json!({"id":"2","channel_id":"3","attachments":[]}),
-            limit,
+    plugin
+        .call(
+            "before",
+            &[
+                Value::String("MESSAGE_CREATE".into()),
+                Value::String(
+                    json!({
+                        "id": "2",
+                        "channel_id": "3",
+                        "author": {"id": "4"},
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "content": "hello",
+                        "attachments": [{"id": "5"}]
+                    })
+                    .to_string()
+                    .into(),
+                ),
+            ],
+        )
+        .unwrap();
+    let Value::String(updated) = plugin
+        .call(
+            "before",
+            &[
+                Value::String("MESSAGE_UPDATE".into()),
+                Value::String(r#"{"id":"2","channel_id":"3","attachments":[]}"#.into()),
+            ],
         )
         .unwrap()
-        .unwrap();
-    assert_eq!(updated["attachments"], json!([{"id":"5"}]));
-    plugin.call_optional("stop", &[]).unwrap();
+    else {
+        panic!("expected MESSAGE_UPDATE replacement");
+    };
+    let updated: Json = serde_json::from_str(&updated).unwrap();
+    assert_eq!(updated["attachments"], json!([{"id": "5"}]));
+    plugin.call("stop", &[]).unwrap();
 }
