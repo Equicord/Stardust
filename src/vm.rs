@@ -40,6 +40,8 @@ mod json;
 mod loops;
 #[path = "maps.rs"]
 mod maps;
+#[path = "objects.rs"]
+mod objects;
 #[path = "properties.rs"]
 mod properties;
 #[path = "prototypes.rs"]
@@ -72,7 +74,7 @@ const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 512;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
-const BUILTINS: [&str; 16] = [
+const BUILTINS: [&str; 28] = [
     "Array",
     "String",
     "Number",
@@ -81,6 +83,18 @@ const BUILTINS: [&str; 16] = [
     "Map",
     "Set",
     "Function",
+    "Object",
+    "Boolean",
+    "RegExp",
+    "WeakMap",
+    "ArrayBuffer",
+    "DataView",
+    "Uint8Array",
+    "Uint16Array",
+    "Uint32Array",
+    "Int32Array",
+    "URL",
+    "URLSearchParams",
     "Error",
     "TypeError",
     "RangeError",
@@ -98,7 +112,10 @@ const DATE: usize = 4;
 const MAP: usize = 5;
 const SET: usize = 6;
 const FUNCTION: usize = 7;
-const ERROR: usize = 8;
+const OBJECT: usize = 8;
+const BOOLEAN: usize = 9;
+const REGEXP: usize = 10;
+const ERROR: usize = 20;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -271,13 +288,21 @@ impl Heap {
                     parents.pop();
                     return Ok(());
                 }
-                Kind::Object | Kind::Map(_) if !self.node(*id)?.fields.contains("toString") => {
-                    "[object Object]".into()
+                Kind::Instance(parent) if parent == self.prototypes[REGEXP] => {
+                    let (source, flags) = (self.get(value, "source")?, self.get(value, "flags")?);
+                    format!("/{}/{}", source.text()?, flags.text()?).into()
                 }
-                Kind::Instance(_) if self.descends(*id, self.prototypes[ERROR])? => {
-                    return self.append_error(*id, out, parents, fuel);
+                _ => {
+                    let method = self.inherited(*id, "toString")?;
+                    let owner = |slot| self.property(&self.prototype(slot), "toString");
+                    if method == owner(OBJECT)? {
+                        self.tagged(value)?
+                    } else if method == owner(ERROR)? {
+                        return self.append_error(*id, out, parents, fuel);
+                    } else {
+                        value.text()?
+                    }
                 }
-                _ => value.text()?,
             }
         } else {
             value.text()?
@@ -478,7 +503,10 @@ impl Heap {
         };
         let node = self.node(*id)?;
         let value = match &node.kind {
-            Kind::Object => node.fields.get(key).or(Some(&Value::Undefined)),
+            Kind::Object => node
+                .fields
+                .get(key)
+                .or((!objects::inherited(key)).then_some(&Value::Undefined)),
             Kind::Array(array) if *key == "length" => {
                 return Ok(Some(Value::Number(array.len as f64)));
             }
@@ -633,7 +661,7 @@ impl Heap {
                     if let Some(value) = self.node(*id)?.fields.get(name) {
                         return Ok(value.clone());
                     }
-                    return self.property(&self.prototype(ARRAY), name);
+                    return self.inherited(self.prototypes[ARRAY], name);
                 }
                 _ => {}
             }
@@ -664,13 +692,10 @@ impl Heap {
                         None => Ok(Value::Undefined),
                     };
                 }
-                let proto = self.prototype(STRING);
-                self.property(&proto, name)
+                self.inherited(self.prototypes[STRING], name)
             }
-            Value::Number(_) => {
-                let proto = self.prototype(NUMBER);
-                self.property(&proto, name)
-            }
+            Value::Number(_) => self.inherited(self.prototypes[NUMBER], name),
+            Value::Bool(_) => self.inherited(self.prototypes[BOOLEAN], name),
             Value::Bytes(b) if key == "length" => Ok(Value::Number(b.len() as f64)),
             Value::Bytes(b) => Ok(key
                 .parse::<usize>()
@@ -1212,11 +1237,13 @@ impl Sandbox {
             ..Heap::default()
         };
         let global = heap.alloc(Kind::Global)?;
+        heap.object_prototype()?;
         heap.function_prototype()?;
         heap.errors()?;
-        let object = heap.alloc(Kind::Object)?;
+        let Value::Ref(object) = heap.get(&Value::Ref(global), "Object")? else {
+            return Err(Error::InvalidBytecode);
+        };
         let freeze = heap.alloc(Kind::Freeze)?;
-        heap.put(global, "Object", Value::Ref(object), false)?;
         heap.put(object, "freeze", Value::Ref(freeze), false)?;
         let keys = heap.alloc(Kind::Keys)?;
         heap.put(object, "keys", Value::Ref(keys), false)?;
@@ -1275,12 +1302,7 @@ impl Sandbox {
             static PROGRAM: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("objects.js"),"\n",include_str!("intl.js")));
         }
         PROGRAM.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
-        for (slot, name) in BUILTINS.into_iter().enumerate() {
-            let constructor = vm.heap.get(&Value::Ref(0), name)?;
-            if let Value::Ref(proto) = vm.heap.get(&constructor, "prototype")? {
-                vm.heap.prototypes[slot] = proto;
-            }
-        }
+        vm.heap.builtin_prototypes()?;
         let proto = vm.heap.prototypes[ARRAY];
         let natives = arrays::METHODS
             .iter()

@@ -1,6 +1,6 @@
 use super::{
-    ARRAY, DATE, ERROR, Error, FIELD_BYTES, FUNCTION, Heap, Kind, MAP, Name, PROMISE, SET, Value,
-    errors,
+    ARRAY, DATE, ERROR, Error, FIELD_BYTES, FUNCTION, Heap, Kind, MAP, Name, OBJECT, PROMISE, SET,
+    Value, errors,
 };
 
 const MAX_DEPTH: usize = 64;
@@ -14,6 +14,12 @@ impl Heap {
             Kind::DateValue(_) => DATE,
             Kind::Map(map) if map.is_set() => SET,
             Kind::Map(_) => MAP,
+            Kind::Buffer(_) => return Ok(Some(self.builtin_prototype("ArrayBuffer"))),
+            Kind::View(view) => return Ok(Some(self.builtin_prototype(view.name))),
+            Kind::WeakMap(_) => return Ok(Some(self.builtin_prototype("WeakMap"))),
+            Kind::UrlValue => return Ok(Some(self.builtin_prototype("URL"))),
+            Kind::ParamsValue(_) => return Ok(Some(self.builtin_prototype("URLSearchParams"))),
+            Kind::Object | Kind::Global if id != self.prototypes[OBJECT] => OBJECT,
             _ if self.type_of(&Value::Ref(id))? == "function" => FUNCTION,
             _ => return Ok(None),
         };
@@ -148,14 +154,26 @@ impl Heap {
         if self.type_of(&Value::Ref(class))? != "function" {
             return Err(Error::Script("expected constructor".into()));
         }
-        let (Some(prototype), Value::Ref(id)) = (self.prototype_of(class)?, value) else {
-            return Ok(false);
+        let id = match value {
+            Value::Ref(id) => *id,
+            Value::Bytes(_) => {
+                let bytes = self.builtin_prototype("Uint8Array");
+                return Ok(self.prototype_of(class)? == Some(bytes));
+            }
+            _ => return Ok(false),
         };
-        self.descends(*id, prototype)
+        match self.prototype_of(class)? {
+            Some(prototype) => self.descends(id, prototype),
+            None => Err(Error::Script("expected constructor".into())),
+        }
     }
 
     pub(super) fn descends(&self, mut id: usize, prototype: usize) -> Result<bool, Error> {
         for _ in 0..MAX_DEPTH {
+            if let Kind::Proxy(target, _) = self.node(id)?.kind {
+                id = target;
+                continue;
+            }
             match self.parent(id)? {
                 Some(parent) if parent == prototype => return Ok(true),
                 Some(parent) => id = parent,

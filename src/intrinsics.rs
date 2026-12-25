@@ -17,13 +17,12 @@ impl Heap {
             "String",
             "BigInt",
             "Boolean",
-            "Array",
             "JSON",
             "Math",
             "WeakMap",
         ] {
             let id = self.alloc(match name {
-                "Array" | "JSON" | "Math" => Kind::Object,
+                "JSON" | "Math" => Kind::Object,
                 _ => Kind::Builtin(name),
             })?;
             self.put(0, name, Value::Ref(id), false)?;
@@ -38,7 +37,6 @@ impl Heap {
                     &["isFinite", "isInteger", "isNaN", "parseInt"]
                 }
                 "Uint8Array" => &["fromBase64"],
-                "Array" => &["isArray"],
                 "JSON" => {
                     for (name, kind) in [
                         ("parse", Kind::Json("parseJson")),
@@ -60,6 +58,20 @@ impl Heap {
                     for method in strings::METHODS {
                         let f = self.alloc(Kind::StringMethod(method))?;
                         self.put(proto, *method, Value::Ref(f), false)?;
+                    }
+                    &[]
+                }
+                "WeakMap" => {
+                    let proto = self.alloc(Kind::Object)?;
+                    self.put(id, "prototype", Value::Ref(proto), false)?;
+                    for (key, op) in [
+                        ("get", "weakGet"),
+                        ("set", "weakSet"),
+                        ("has", "weakHas"),
+                        ("delete", "weakDelete"),
+                    ] {
+                        let f = self.alloc(Kind::Builtin(op))?;
+                        self.put(proto, key, Value::Ref(f), false)?;
                     }
                     &[]
                 }
@@ -101,18 +113,7 @@ impl Heap {
                 if !matches!(arg, Value::Undefined | Value::Null) {
                     return Err(Error::Unsupported("WeakMap iterable".into()));
                 }
-                let id = self.alloc(Kind::WeakMap(Default::default()))?;
-                for (key, op) in [
-                    ("get", "weakGet"),
-                    ("set", "weakSet"),
-                    ("has", "weakHas"),
-                    ("delete", "weakDelete"),
-                ] {
-                    let f = self.alloc(Kind::Builtin(op))?;
-                    self.put(id, key, Value::Ref(f), false)?;
-                }
-                self.hide_fields(id)?;
-                Value::Ref(id)
+                Value::Ref(self.alloc(Kind::WeakMap(Default::default()))?)
             }
             "weakGet" | "weakSet" | "weakHas" | "weakDelete" => {
                 let Value::Ref(id) = receiver else {

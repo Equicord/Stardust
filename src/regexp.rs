@@ -1,4 +1,4 @@
-use super::{Array, Error, Heap, Kind, Value};
+use super::{Array, Error, Heap, Kind, REGEXP, Value};
 use regex::RegexBuilder;
 use regex_automata::{nfa::thompson, util::syntax};
 use std::ops::Range;
@@ -186,7 +186,7 @@ impl Heap {
                 "duplicate or unsupported regular expression flag".into(),
             ));
         }
-        let object = self.alloc(Kind::Object)?;
+        let object = self.alloc(Kind::Instance(self.prototypes[REGEXP]))?;
         let test = self.alloc(Kind::RegexTest)?;
         self.put(object, "source", Value::String(pattern), false)?;
         self.put(object, "flags", Value::String(canonical.into()), false)?;

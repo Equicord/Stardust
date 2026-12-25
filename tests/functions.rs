@@ -213,7 +213,7 @@ fn code_cannot_be_created_from_text() {
     );
     assert_eq!(
         caught("(() => 1).constructor('return 1')()"),
-        "not a function"
+        "functions cannot be created from text"
     );
 }
 

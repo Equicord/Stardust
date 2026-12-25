@@ -170,7 +170,7 @@ fn callbacks_can_change_what_is_walked() {
         ),
         (
             "let e; try{JSON.parse('[1,2]',function(k,v){if(k==='0')this[1]=globalThis; return k==='1' ? v : undefined})}catch(x){e='caught'} e+typeof JSON+typeof Object",
-            "caughtobjectobject",
+            "caughtobjectfunction",
         ),
         (
             "let e=''; for(const o of [globalThis,JSON,/x/,new URL('https://a.b')]) try{JSON.removeField(o,'parse')}catch(x){e+='1'} e+typeof JSON.parse",
