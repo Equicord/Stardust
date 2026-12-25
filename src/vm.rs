@@ -2999,9 +2999,7 @@ impl Sandbox {
                                             });
                                         }
                                         let array = self.heap.array_mut(id)?;
-                                        if fuel
-                                            .nth(array.items.len().saturating_sub(len))
-                                            .is_none()
+                                        if fuel.nth(array.items.len().saturating_sub(len)).is_none()
                                         {
                                             return Err(Error::InstructionLimit);
                                         }
