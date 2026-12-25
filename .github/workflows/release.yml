@@ -127,13 +127,13 @@ jobs:
               run: >-
                   cargo test --locked -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --test-threads=1
 
-            - name: Build the Equicord-2 loader
+            - name: Check the Equicord-2 loader
               if: '!matrix.loader_tests'
               working-directory: target/Equicord-2
               env:
                   STARDUST_DIR: ${{ env.PACKAGE }}
               run: >-
-                  cargo build --locked -p equicord-loader --no-default-features --features stardust
+                  cargo check --locked -p equicord-loader --no-default-features --features stardust
 
             - name: Upload archive
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
