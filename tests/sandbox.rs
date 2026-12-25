@@ -23,7 +23,6 @@ fn separate_globals_and_no_ambient_host() {
         "WebSocket",
         "host",
         "eval",
-        "Function",
     ] {
         assert_eq!(
             second.eval(&format!("typeof {name}")).unwrap(),

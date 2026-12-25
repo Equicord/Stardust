@@ -59,27 +59,26 @@ impl Heap {
         Ok(())
     }
 
-    pub(super) fn inherited(&self, id: usize, key: &Str) -> Result<Option<&Field>, Error> {
-        let node = self.node(id)?;
-        let Kind::Instance(class) = node.kind else {
-            return Ok(None);
-        };
-        let class = self.node(class)?;
-        let methods = match (&class.kind, class.fields.get("prototype")) {
-            (Kind::Class(_, methods, _), _) => *methods,
-            (_, Some(Value::Ref(prototype))) => *prototype,
-            _ => return Ok(None),
-        };
-        let fields = &self.node(methods)?.fields;
-        let field = fields.find(key).and_then(|index| fields.at(index));
-        if field.is_some_and(|field| !field.mutable) && node.fields.contains(key) {
-            return Ok(None);
+    pub(super) fn inherited_field(&self, mut id: usize, key: &Str) -> Result<Option<&Field>, Error> {
+        for _ in 0..64 {
+            let Kind::Instance(parent) = self.node(id)?.kind else {
+                return Ok(None);
+            };
+            let fields = &self.node(parent)?.fields;
+            if let Some(index) = fields.find(key) {
+                return Ok(fields.at(index));
+            }
+            id = parent;
         }
-        Ok(field)
+        Err(Error::Script("prototype chain is too long".into()))
     }
 
     pub(super) fn assign(&mut self, id: usize, key: &Str, value: Value) -> Result<(), Error> {
-        if self.inherited(id, key)?.is_some_and(|field| !field.mutable) {
+        if self
+            .inherited_field(id, key)?
+            .is_some_and(|field| !field.mutable)
+            && !self.node(id)?.fields.contains(key)
+        {
             return Err(Error::Script(format!("cannot assign to {key}")));
         }
         self.put(id, key, value, true)
@@ -129,7 +128,7 @@ fn accessor_of(
     let fields = &heap.node(id)?.fields;
     let field = match fields.find(&key) {
         Some(index) => fields.at(index),
-        None => heap.inherited(id, &key)?,
+        None => heap.inherited_field(id, &key)?,
     };
     let Some(field) = field else {
         return Ok(Value::Undefined);
@@ -154,7 +153,7 @@ fn can_write(
     let node = heap.node(id)?;
     let field = match node.fields.find(&key) {
         Some(index) => node.fields.at(index),
-        None => heap.inherited(id, &key)?,
+        None => heap.inherited_field(id, &key)?,
     };
     Ok(Value::Bool(
         !node.frozen && field.is_none_or(|field| field.mutable),

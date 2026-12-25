@@ -13,6 +13,9 @@ pub(crate) struct Draft {
     pub this: Option<usize>,
     pub params: Vec<usize>,
     pub rest: Option<usize>,
+    pub arguments: Option<usize>,
+    pub name: Option<usize>,
+    pub length: usize,
     pub arrow: bool,
     pub is_async: bool,
     pub code: Vec<Op>,
@@ -99,7 +102,12 @@ pub(crate) fn resolve(
         let draft = &drafts[function];
         if function != 0 {
             let mut bindings = IndexMap::new();
-            let fixed = draft.this.iter().chain(&draft.params).chain(&draft.rest);
+            let fixed = draft
+                .this
+                .iter()
+                .chain(&draft.params)
+                .chain(&draft.rest)
+                .chain(&draft.arguments);
             for (index, name) in fixed.enumerate() {
                 bindings.insert(
                     *name,
@@ -168,6 +176,7 @@ pub(crate) fn resolve(
             draft.params.len()
                 + usize::from(draft.this.is_some())
                 + usize::from(draft.rest.is_some())
+                + usize::from(draft.arguments.is_some())
         } else {
             scopes[parent].registers
         };
@@ -207,6 +216,9 @@ pub(crate) fn resolve(
             bind_this: draft.this.is_some(),
             is_async: draft.is_async,
             rest: draft.rest.is_some(),
+            arguments: draft.arguments.is_some(),
+            name: draft.name,
+            length: draft.length,
         })
         .collect())
 }

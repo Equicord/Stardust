@@ -71,8 +71,18 @@ fn main() {
             writeln!(
                 generated,
                 "Function {{ globals: vec!{:?}, params: {}, registers: {}, arrow: {},
-                bind_this: {}, is_async: {}, rest: {}, code: {{{start}",
-                f.globals, f.params, f.registers, f.arrow, f.bind_this, f.is_async, f.rest
+                bind_this: {}, is_async: {}, rest: {}, arguments: {}, name: {:?}, length: {},
+                code: {{{start}",
+                f.globals,
+                f.params,
+                f.registers,
+                f.arrow,
+                f.bind_this,
+                f.is_async,
+                f.rest,
+                f.arguments,
+                f.name,
+                f.length
             )
             .unwrap();
             for op in f.code.iter() {

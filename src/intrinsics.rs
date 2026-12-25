@@ -368,6 +368,11 @@ impl Heap {
                 self.string_value(arg, fuel)?.into()
             }),
             "Boolean" => Value::Bool(arg.truthy()),
+            "Function" => {
+                return Err(Error::Script(
+                    "functions cannot be created from text".into(),
+                ));
+            }
             "BigInt" => Value::BigInt(match arg {
                 Value::BigInt(n) => n.clone(),
                 Value::Bool(b) => i128::from(*b).into(),

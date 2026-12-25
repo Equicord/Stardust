@@ -30,6 +30,9 @@ pub(crate) struct Function {
     pub bind_this: bool,
     pub is_async: bool,
     pub rest: bool,
+    pub arguments: bool,
+    pub name: Option<usize>,
+    pub length: usize,
     pub code: std::borrow::Cow<'static, [Op]>,
 }
 
@@ -114,7 +117,7 @@ pub(crate) enum Op {
     ShortCircuit(LogicalOperator, usize),
     Closure(usize),
     Class(bool),
-    Construct(bool),
+    Construct,
     FinishNew,
     Call(usize),
     Step(Loop),

@@ -106,6 +106,7 @@ struct Compiler {
     vars: BTreeSet<String>,
     var_binding: bool,
     uses_this: bool,
+    uses_arguments: bool,
     functions: Vec<Draft>,
     code: Vec<Op>,
     depth: usize,
@@ -165,12 +166,38 @@ impl Compiler {
         Ok(skip)
     }
 
-    fn default_value(&mut self, expr: &E<'_>) -> Result<()> {
+    fn named(&mut self, expr: &E<'_>, name: usize) -> Result<()> {
+        self.expr(expr)?;
+        let anonymous = match expr {
+            E::ArrowFunctionExpression(_) => true,
+            E::FunctionExpression(f) => f.id.is_none(),
+            E::ClassExpression(class) => class.id.is_none(),
+            _ => false,
+        };
+        if anonymous {
+            self.name_function(name);
+        }
+        Ok(())
+    }
+
+    fn name_function(&mut self, name: usize) {
+        if let Some(function) = self.functions.last_mut() {
+            function.name = Some(name);
+        }
+    }
+
+    fn default_value(&mut self, expr: &E<'_>, target: &ast::BindingPattern<'_>) -> Result<()> {
         self.code
             .extend([Op::Dup(0), Op::Undefined, Op::Binary(B::StrictEquality)]);
         let defined = self.jump(Op::JumpFalse(0));
         self.code.push(Op::Pop);
-        self.expr(expr)?;
+        match target {
+            ast::BindingPattern::BindingIdentifier(id) => {
+                let name = self.strings.intern(id.name.as_str());
+                self.named(expr, name)?
+            }
+            _ => self.expr(expr)?,
+        }
         self.patch(defined);
         Ok(())
     }
@@ -192,7 +219,7 @@ impl Compiler {
                 .code
                 .push(Op::Declare(self.strings.intern(id.name.as_str()), mutable)),
             AssignmentPattern(p) => {
-                self.default_value(&p.right)?;
+                self.default_value(&p.right, &p.left)?;
                 self.binding(&p.left, mutable)?;
             }
             ObjectPattern(pattern) => {
@@ -268,7 +295,13 @@ impl Compiler {
     fn variables(&mut self, decl: &ast::VariableDeclaration<'_>) -> Result<()> {
         for d in &decl.declarations {
             if let Some(v) = &d.init {
-                self.expr(v)?;
+                match &d.id {
+                    ast::BindingPattern::BindingIdentifier(id) => {
+                        let name = self.strings.intern(id.name.as_str());
+                        self.named(v, name)?
+                    }
+                    _ => self.expr(v)?,
+                }
             } else if decl.kind.is_var() {
                 let ast::BindingPattern::BindingIdentifier(id) = &d.id else {
                     return Err(Error::Syntax("missing initializer".into()));
@@ -727,7 +760,12 @@ impl Compiler {
             false,
             f.r#async,
             None,
-        )
+        )?;
+        if let Some(id) = &f.id {
+            let name = self.strings.intern(id.name.as_str());
+            self.name_function(name);
+        }
+        Ok(())
     }
 
     fn class(&mut self, class: &ast::Class<'_>) -> Result<()> {
@@ -767,8 +805,10 @@ impl Compiler {
                 Element::MethodDefinition(m) if m.r#static => {}
                 Element::MethodDefinition(m) if dynamic => self.method(m)?,
                 Element::MethodDefinition(m) => {
-                    keys.push(self.static_key(&m.key)?);
+                    let key = self.static_key(&m.key)?;
+                    keys.push(key);
                     self.function(&m.value)?;
+                    self.name_function(key);
                 }
                 Element::PropertyDefinition(field)
                     if field.r#static || !field.key.is_computed() => {}
@@ -791,6 +831,10 @@ impl Compiler {
             false,
             Some((class, false)),
         )?;
+        if let Some(id) = &class.id {
+            let name = self.strings.intern(id.name.as_str());
+            self.name_function(name);
+        }
         self.code.push(Op::Class(error));
         if let Some(id) = name {
             let name = self.strings.intern(id.name.as_str());
@@ -864,6 +908,7 @@ impl Compiler {
         let outer = std::mem::take(&mut self.code);
         let vars = std::mem::take(&mut self.vars);
         let outer_this = std::mem::replace(&mut self.uses_this, class.is_some());
+        let outer_arguments = std::mem::take(&mut self.uses_arguments);
         let var_binding = std::mem::take(&mut self.var_binding);
         let loops = std::mem::take(&mut self.loops);
         let catches = std::mem::take(&mut self.catches);
@@ -884,7 +929,7 @@ impl Compiler {
             self.code.push(Op::Load(self.strings.intern(arg.as_str())));
             params.push(arg);
             if let Some(expr) = &p.initializer {
-                self.default_value(expr)?;
+                self.default_value(expr, &p.pattern)?;
             }
             self.binding(&p.pattern, true)?;
         }
@@ -948,7 +993,12 @@ impl Compiler {
                 self.code.push(Op::Load(self.strings.intern("this")));
                 self.member_key(&field.key)?;
                 if let Some(value) = &field.value {
-                    self.expr(value)?
+                    if !field.key.is_computed() {
+                        let key = self.static_key(&field.key)?;
+                        self.named(value, key)?;
+                    } else {
+                        self.expr(value)?;
+                    }
                 } else {
                     self.code.push(Op::Undefined)
                 }
@@ -969,6 +1019,15 @@ impl Compiler {
         self.var_binding = var_binding;
         let bind_this = !arrow && self.uses_this;
         self.uses_this = outer_this || (arrow && self.uses_this);
+        let arguments = !arrow && self.uses_arguments && !params.iter().any(|p| p == "arguments");
+        self.uses_arguments = outer_arguments || (arrow && self.uses_arguments);
+        let rest = rest.or_else(|| arguments.then(|| "@rest".to_owned()));
+        let length = parameters.map_or(0, |p| {
+            p.items
+                .iter()
+                .take_while(|p| p.initializer.is_none())
+                .count()
+        });
         let code = std::mem::replace(&mut self.code, outer);
         let vars = std::mem::replace(&mut self.vars, vars);
         self.code.push(Op::Closure(self.functions.len()));
@@ -977,6 +1036,9 @@ impl Compiler {
             this: bind_this.then(|| self.strings.intern("this")),
             params: params.into_iter().map(|s| self.strings.intern(s)).collect(),
             rest: rest.map(|s| self.strings.intern(s)),
+            arguments: arguments.then(|| self.strings.intern("arguments")),
+            name: None,
+            length,
             arrow,
             is_async,
             code,
@@ -1114,7 +1176,10 @@ impl Compiler {
                         .ok_or_else(|| unsupported("unpaired surrogate"))?,
                 ),
             ),
-            E::Identifier(id) => Op::Load(self.strings.intern(id.name.as_str())),
+            E::Identifier(id) => {
+                self.uses_arguments |= id.name == "arguments";
+                Op::Load(self.strings.intern(id.name.as_str()))
+            }
             E::ThisExpression(_) => {
                 self.uses_this = true;
                 Op::Load(self.strings.intern("this"))
@@ -1160,6 +1225,7 @@ impl Compiler {
                 if v.operator == U::Typeof
                     && let E::Identifier(id) = &v.argument
                 {
+                    self.uses_arguments |= id.name == "arguments";
                     Op::TypeofName(self.strings.intern(id.name.as_str()))
                 } else {
                     self.expr(&v.argument)?;
@@ -1233,7 +1299,13 @@ impl Compiler {
                     } else {
                         keys.push(self.static_key(&p.key)?);
                     }
-                    self.expr(&p.value)?;
+                    match p.key.static_name().filter(|_| !p.key.is_computed()) {
+                        Some(key) => {
+                            let name = self.strings.intern(key.as_str().unwrap_or_default());
+                            self.named(&p.value, name)?
+                        }
+                        None => self.expr(&p.value)?,
+                    }
                     if dynamic {
                         self.code.push(match p.kind {
                             ast::PropertyKind::Get => Op::Getter(true),
@@ -1250,46 +1322,8 @@ impl Compiler {
                 Op::Object(self.objects.len() - 1)
             }
             E::NewExpression(c) => {
-                let supported = match &c.callee {
-                    E::Identifier(i) => matches!(
-                        i.name.as_str(),
-                        "ArrayBuffer"
-                            | "DataView"
-                            | "Int32Array"
-                            | "Uint16Array"
-                            | "Uint32Array"
-                            | "Uint8Array"
-                            | "Promise"
-                            | "Proxy"
-                            | "TextEncoder"
-                            | "TextDecoder"
-                            | "Set"
-                            | "Map"
-                            | "WeakMap"
-                            | "URL"
-                            | "URLSearchParams"
-                            | "Date"
-                            | "RegExp"
-                            | "Error"
-                    ),
-                    E::StaticMemberExpression(m) => {
-                        let intl = match &m.object {
-                            E::Identifier(id) => id.name == "Intl",
-                            E::StaticMemberExpression(parent) => {
-                                matches!(&parent.object,E::Identifier(id) if id.name=="globalThis")
-                                    && parent.property.name == "Intl"
-                            }
-                            _ => false,
-                        };
-                        intl && matches!(
-                            m.property.name.as_str(),
-                            "DateTimeFormat" | "NumberFormat" | "Segmenter"
-                        )
-                    }
-                    _ => false,
-                };
                 self.expr(&c.callee)?;
-                self.code.push(Op::Construct(supported));
+                self.code.push(Op::Construct);
                 let call = self.arguments(&c.arguments, true)?;
                 self.code.push(call);
                 Op::FinishNew
@@ -1372,7 +1406,10 @@ impl Compiler {
                     self.depth -= 1;
                     return Ok(());
                 }
-                self.expr(&v.right)?;
+                match store {
+                    Op::Store(name) if v.operator.is_assign() => self.named(&v.right, name)?,
+                    _ => self.expr(&v.right)?,
+                }
                 if let Some(op) = v.operator.to_binary_operator() {
                     self.code.push(Op::Binary(op));
                 }
@@ -1480,7 +1517,16 @@ impl Compiler {
                         }
                     }
                     E::ClassExpression(class) => self.class(class)?,
-                    E::FunctionExpression(f) => self.function(f)?,
+                    E::FunctionExpression(f) => match &f.id {
+                        Some(id) => {
+                            let name = self.strings.intern(id.name.as_str());
+                            self.code.push(Op::Enter(0));
+                            self.function(f)?;
+                            self.code
+                                .extend([Op::Declare(name, false), Op::Load(name), Op::Leave]);
+                        }
+                        None => self.function(f)?,
+                    },
                     E::ArrowFunctionExpression(f) => match &f.body {
                         ast::ArrowFunctionBody::FunctionBody(b) => self.closure(
                             Some(&f.params),

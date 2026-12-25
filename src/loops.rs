@@ -38,6 +38,9 @@ pub(super) fn program(kind: Loop) -> Program {
         bind_this: false,
         is_async: false,
         rest: false,
+        arguments: false,
+        name: None,
+        length: 0,
         code: vec![Op::Step(kind), Op::Call(count), Op::Step(kind), Op::Return].into(),
     };
     let code = Bytecode {

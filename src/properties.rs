@@ -26,7 +26,7 @@ impl Heap {
         let fields = &self.node(id)?.fields;
         let field = match fields.find(key) {
             Some(index) => fields.at(index),
-            None => self.inherited(id, key)?,
+            None => self.inherited_field(id, key)?,
         };
         match field {
             Some(field) if !field.mutable => {

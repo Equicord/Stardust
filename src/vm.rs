@@ -22,6 +22,8 @@ mod date;
 mod extra;
 #[path = "fields.rs"]
 mod fields;
+#[path = "functions.rs"]
+mod functions;
 #[path = "globals.rs"]
 mod globals;
 #[path = "import.rs"]
@@ -38,6 +40,8 @@ mod loops;
 mod maps;
 #[path = "properties.rs"]
 mod properties;
+#[path = "prototypes.rs"]
+mod prototypes;
 #[path = "proxy.rs"]
 mod proxy;
 #[path = "regexp.rs"]
@@ -66,7 +70,9 @@ const MAP_BYTES: usize = 512;
 const CHECK_STEPS: u64 = 512;
 const CHECK_BYTES: usize = 64 << 10;
 const LARGE_TEXT: usize = 1024;
-const BUILTINS: [&str; 7] = ["Array", "String", "Number", "Promise", "Date", "Map", "Set"];
+const BUILTINS: [&str; 8] = [
+    "Array", "String", "Number", "Promise", "Date", "Map", "Set", "Function",
+];
 const ARRAY: usize = 0;
 const STRING: usize = 1;
 const NUMBER: usize = 2;
@@ -74,6 +80,7 @@ const PROMISE: usize = 3;
 const DATE: usize = 4;
 const MAP: usize = 5;
 const SET: usize = 6;
+const FUNCTION: usize = 7;
 const SETTINGS: u8 = 1;
 const HOOKS: u8 = 2;
 
@@ -82,7 +89,7 @@ enum Kind {
     Global,
     Env(usize, Vec<Option<Value>>),
     Object,
-    Class(usize, usize, bool),
+    Class(usize, usize),
     Instance(usize),
     Array(Array),
     Closure(Program, usize, usize),
@@ -108,6 +115,7 @@ enum Kind {
     Getter(Option<usize>, Option<usize>),
     Bound(Box<(usize, Value, Vec<Value>)>),
     Bind,
+    Forward(bool),
     StringMethod(&'static str),
     Builtin(&'static str),
     Native(Native, Option<usize>),
@@ -133,9 +141,9 @@ struct Heap {
     tenured_bytes: usize,
     collect_below: usize,
     remaining: usize,
-    bind: usize,
     engine: usize,
     prototypes: [usize; BUILTINS.len()],
+    names: Rc<std::collections::HashMap<usize, (Str, usize)>>,
     timers: timers::Timers,
     regexes: std::collections::VecDeque<regexp::Cached>,
     keys: Vec<Str>,
@@ -485,7 +493,9 @@ impl Heap {
                 return Ok(true);
             }
         }
-        Ok(node.fields.contains(key))
+        Ok(node.fields.contains(key)
+            || (matches!(key.text(), "name" | "length")
+                && self.type_of(&Value::Ref(id))? == "function"))
     }
 
     fn scope(&self, mut id: usize, depth: u16) -> Result<usize, Error> {
@@ -569,9 +579,6 @@ impl Heap {
 
     fn get<N: Name + ?Sized>(&self, receiver: &Value, name: &N) -> Result<Value, Error> {
         let key = name.text();
-        if key == "bind" && self.type_of(receiver)? == "function" {
-            return Ok(Value::Ref(self.bind));
-        }
         if let Value::Ref(id) = receiver {
             match self.node(*id)?.kind {
                 Kind::Buffer(ref b) if key == "byteLength" => {
@@ -612,46 +619,12 @@ impl Heap {
         }
         match receiver {
             Value::Ref(id)
-                if matches!(self.node(*id)?.kind, Kind::Instance(_))
-                    && !self.node(*id)?.fields.contains(name) =>
+                if key == "size"
+                    && let Kind::Map(map) = &self.node(*id)?.kind =>
             {
-                let Kind::Instance(class) = self.node(*id)?.kind else {
-                    return Err(Error::InvalidBytecode);
-                };
-                let methods = match self.node(class)?.kind {
-                    Kind::Class(_, methods, _) => Value::Ref(methods),
-                    Kind::Closure(..) => self.property(&Value::Ref(class), "prototype")?,
-                    _ => return Err(Error::InvalidBytecode),
-                };
-                self.property(&methods, name)
+                Ok(Value::Number(map.len() as f64))
             }
-            Value::Ref(id)
-                if matches!(self.node(*id)?.kind, Kind::Promise(_) | Kind::Pending(_))
-                    && matches!(key, "then" | "catch") =>
-            {
-                let proto = self.prototype(PROMISE);
-                self.property(&proto, name)
-            }
-            Value::Ref(id)
-                if matches!(self.node(*id)?.kind, Kind::DateValue(_))
-                    && !self.node(*id)?.fields.contains(name) =>
-            {
-                let prototype = self.prototype(DATE);
-                self.property(&prototype, name)
-            }
-
-            Value::Ref(id) if let Kind::Map(map) = &self.node(*id)?.kind => {
-                if key == "size" {
-                    return Ok(Value::Number(map.len() as f64));
-                }
-                let own = self.property(receiver, name)?;
-                if own != Value::Undefined {
-                    return Ok(own);
-                }
-                let proto = self.prototype(if map.is_set() { SET } else { MAP });
-                self.property(&proto, name)
-            }
-            Value::Ref(_) => self.property(receiver, name),
+            Value::Ref(id) => self.inherited(*id, name),
             Value::String(s) if key == "length" => Ok(Value::Number(s.units() as f64)),
             Value::String(s) => {
                 if let Some(index) = array_index(key) {
@@ -702,6 +675,7 @@ impl Heap {
                         | Kind::NewPromise
                         | Kind::Settle(..)
                         | Kind::Bind
+                        | Kind::Forward(_)
                         | Kind::Bound(_)
                         | Kind::Date
                         | Kind::DateMethod(_)
@@ -869,7 +843,7 @@ impl Heap {
         limit: usize,
     ) -> Result<(), Error> {
         let mut promote = self.timers.next().is_none()
-            && !matches!(result, Value::Ref(id) if Some(*id) != plugin && *id != 0 && *id != self.bind);
+            && !matches!(result, Value::Ref(id) if Some(*id) != plugin && *id != 0);
         if promote
             && !self.tenured.is_empty()
             && plugin.is_none_or(|id| self.tenured.get(id) == Some(&true))
@@ -892,8 +866,9 @@ impl Heap {
         let mut seen = std::mem::take(&mut self.tenured);
         seen.clear();
         seen.resize(self.nodes.len(), false);
-        let mut todo = vec![0, self.bind, self.engine];
+        let mut todo = vec![0, self.engine];
         todo.extend(self.prototypes);
+        todo.extend(self.names.keys());
         todo.extend(plugin);
         if let Value::Ref(id) = result {
             todo.push(*id);
@@ -945,7 +920,7 @@ impl Heap {
             if let Kind::Instance(class) = node.kind {
                 todo.push(class)
             }
-            if let Kind::Class(ctor, methods, _) = node.kind {
+            if let Kind::Class(ctor, methods) = node.kind {
                 todo.extend([ctor, methods])
             }
             if let Kind::Native(_, Some(id)) | Kind::Loop(_, _, Some(id)) = node.kind {
@@ -1216,7 +1191,7 @@ impl Sandbox {
             ..Heap::default()
         };
         let global = heap.alloc(Kind::Global)?;
-        heap.bind = heap.alloc(Kind::Bind)?;
+        heap.function_prototype()?;
         let object = heap.alloc(Kind::Object)?;
         let freeze = heap.alloc(Kind::Freeze)?;
         heap.put(global, "Object", Value::Ref(object), false)?;
@@ -1303,6 +1278,7 @@ impl Sandbox {
             fields.insert(name.into(), Value::Ref(id), false);
         }
         vm.heap.attach_array_fallbacks()?;
+        vm.heap.name_natives()?;
         vm.heap.seal()?;
         Ok(vm.heap)
     }
@@ -1681,6 +1657,12 @@ impl Sandbox {
             stack.push(
                 self.heap
                     .new_array(args[given..].iter().cloned().map(Some).collect())?,
+            );
+        }
+        if f.arguments {
+            stack.push(
+                self.heap
+                    .new_array(args.iter().cloned().map(Some).collect())?,
             );
         }
         stack.resize(base + f.registers, Value::Undefined);
@@ -2277,23 +2259,7 @@ impl Sandbox {
                                             ),
                                     )
                                 } else if *op == BinaryOperator::Instanceof {
-                                    let Value::Ref(class) = right else {
-                                        return Err(Error::Script("expected constructor".into()));
-                                    };
-                                    let mut result = false;
-                                    if let Value::Ref(id) = left
-                                        && let Kind::Instance(actual) = self.heap.node(id)?.kind
-                                    {
-                                        result = actual == class
-                                            || (matches!(
-                                                self.heap.node(actual)?.kind,
-                                                Kind::Class(_, _, true)
-                                            ) && self
-                                                .heap
-                                                .get(&Value::Ref(self.heap.engine), "Error")?
-                                                == right);
-                                    }
-                                    Value::Bool(result)
+                                    Value::Bool(self.heap.instance_of(&left, &right)?)
                                 } else {
                                     return Err(Error::InvalidBytecode);
                                 }
@@ -2414,7 +2380,7 @@ impl Sandbox {
                                 else {
                                     return Err(Error::InvalidBytecode);
                                 };
-                                Value::Ref(self.heap.alloc(Kind::Class(ctor, methods, *error))?)
+                                self.heap.class(ctor, methods, *error)?
                             }
                             Op::FinishNew => {
                                 let returned = pop(&mut stack)?;
@@ -2427,39 +2393,14 @@ impl Sandbox {
                                     receiver
                                 }
                             }
-                            Op::Construct(builtin) => {
+                            Op::Construct => {
                                 let Value::Ref(id) = pop(&mut stack)? else {
-                                    return Err(Error::Script("expected constructor".into()));
+                                    return Err(Error::Script("not a constructor".into()));
                                 };
-                                if let Kind::Class(ctor, ..) = self.heap.node(id)?.kind {
-                                    let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
-                                    stack.extend([instance.clone(), instance]);
-                                    Value::Ref(ctor)
-                                } else if let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                    && !p.0.functions[*index].arrow
-                                    && !p.0.functions[*index].is_async
-                                {
-                                    let instance = Value::Ref(self.heap.alloc(Kind::Instance(id))?);
-                                    stack.extend([instance.clone(), instance]);
-                                    Value::Ref(id)
-                                } else if *builtin
-                                    || matches!(
-                                        self.heap.node(id)?.kind,
-                                        Kind::Builtin(
-                                            "Uint8Array"
-                                                | "Uint16Array"
-                                                | "Uint32Array"
-                                                | "Int32Array"
-                                                | "DataView"
-                                                | "ArrayBuffer"
-                                        )
-                                    )
-                                {
-                                    stack.extend([Value::Undefined, Value::Undefined]);
-                                    Value::Ref(id)
-                                } else {
-                                    return Err(Error::Unsupported("constructor".into()));
-                                }
+                                let max_args = self.limits.stack_bytes / size_of::<Value>();
+                                let (ctor, receiver) = self.heap.construct(id, max_args, fuel)?;
+                                stack.extend([receiver.clone(), receiver]);
+                                Value::Ref(ctor)
                             }
                             Op::Closure(index) => Value::Ref(self.heap.alloc(Kind::Closure(
                                 program.clone(),
@@ -2572,13 +2513,8 @@ impl Sandbox {
                                 }
                                 if key == "prototype"
                                     && let Value::Ref(id) = *receiver
-                                    && let Kind::Closure(p, index, _) = &self.heap.node(id)?.kind
-                                    && !p.0.functions[*index].arrow
-                                    && !p.0.functions[*index].is_async
-                                    && !self.heap.node(id)?.fields.contains(key)
                                 {
-                                    let proto = self.heap.alloc(Kind::Object)?;
-                                    self.heap.put(id, key, Value::Ref(proto), true)?;
+                                    self.heap.prototype_of(id)?;
                                 }
 
                                 if self.heap.is_proxy(receiver)? {
@@ -2646,6 +2582,12 @@ impl Sandbox {
                                     frame.pc = pc;
                                     callers.push(std::mem::replace(&mut frame, next));
                                     continue 'frame;
+                                }
+                                if matches!(&*key, "name" | "length")
+                                    && self.heap.type_of(&Value::Ref(id))? == "function"
+                                    && !self.heap.node(id)?.fields.contains(&key)
+                                {
+                                    return Err(Error::Script(format!("cannot assign to {key}")));
                                 }
                                 if key == "length"
                                     && matches!(self.heap.node(id)?.kind, Kind::Array(_))
@@ -2832,27 +2774,18 @@ impl Sandbox {
                                 let Value::Ref(mut id) = callee else {
                                     return Err(Error::Script("not a function".into()));
                                 };
-                                while let Kind::Bound(bound) = &self.heap.node(id)?.kind {
-                                    if fuel.nth(args.len()).is_none() {
-                                        return Err(Error::InstructionLimit);
-                                    }
-                                    if (args.len() + bound.2.len()) * size_of::<Value>()
-                                        > self.limits.stack_bytes
-                                    {
-                                        return Err(Error::StackLimit);
-                                    }
-                                    let (target, context, mut prefix) = *bound.clone();
-                                    self.heap.charge(
-                                        payload(&context)
-                                            + prefix
-                                                .iter()
-                                                .map(|v| payload(v) + size_of::<Value>())
-                                                .sum::<usize>(),
+                                if matches!(
+                                    self.heap.node(id)?.kind,
+                                    Kind::Bound(_) | Kind::Forward(_)
+                                ) {
+                                    let max_args = self.limits.stack_bytes / size_of::<Value>();
+                                    id = self.heap.redirect(
+                                        id,
+                                        &mut receiver,
+                                        &mut args,
+                                        max_args,
+                                        fuel,
                                     )?;
-                                    prefix.append(&mut args);
-                                    args = prefix;
-                                    receiver = context;
-                                    id = target;
                                 }
                                 if payload(&receiver) + args.iter().map(payload).sum::<usize>()
                                     > LARGE_TEXT
@@ -2868,6 +2801,11 @@ impl Sandbox {
                                                 "bind requires a function".into(),
                                             ));
                                         };
+                                        if self.heap.type_of(&receiver)? != "function" {
+                                            return Err(Error::Script(
+                                                "bind requires a function".into(),
+                                            ));
+                                        }
                                         let mut args = std::mem::take(&mut args).into_iter();
                                         let context = args.next().unwrap_or(Value::Undefined);
                                         let prefix: Vec<_> = args.collect();
@@ -2882,16 +2820,7 @@ impl Sandbox {
                                         self.heap.url_method(method, &receiver, &args)?
                                     }
                                     Kind::Date => {
-                                        if !self.heap.node(id)?.fields.contains("prototype") {
-                                            let prototype = self.heap.date_prototype()?;
-                                            self.heap.prototypes[DATE] = prototype;
-                                            self.heap.put(
-                                                id,
-                                                "prototype",
-                                                Value::Ref(prototype),
-                                                false,
-                                            )?;
-                                        }
+                                        self.heap.prototype_of(id)?;
                                         self.heap.date(&args)?
                                     }
                                     Kind::DateMethod(method) => {
