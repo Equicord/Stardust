@@ -100,6 +100,13 @@ const applyReplacements = function (parts, replace) {
     return text;
 };
 
+const applyGetter = (get, receiver) => get === undefined ? get : get.bind(receiver)();
+const applySetter = (set, receiver, value) => {
+    set.bind(receiver)(value);
+    return value;
+};
+const typeofGlobal = name => typeof globalThis[name];
+
 function Error(message) {
     return { name: "Error", message: message === undefined ? "" : "" + message };
 }
@@ -209,6 +216,14 @@ Uint8Array.from = Uint16Array.from = Uint32Array.from = Int32Array.from = functi
     else if (visit || !Array.isArray(source) && source.buffer === undefined) source = Array.from(source);
     if (visit) for (let i = 0; i < source.length; i++) source[i] = visit(source[i], i);
     return new this(source);
+};
+Object.defineProperty = function (target, key, descriptor) {
+    const fields = {};
+    for (const name of ["enumerable", "configurable", "value", "writable", "get", "set"]) {
+        const value = descriptor[name];
+        if (value !== undefined || name in descriptor) fields[name] = value;
+    }
+    return Object.defineField(target, key, fields);
 };
 Object.entries = function (source) {
     return Object.keys(source).map(key => [key, source[key]]);

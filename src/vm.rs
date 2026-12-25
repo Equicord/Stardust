@@ -28,6 +28,8 @@ mod jobs;
 mod loops;
 #[path = "maps.rs"]
 mod maps;
+#[path = "properties.rs"]
+mod properties;
 #[path = "regexp.rs"]
 mod regexp;
 #[path = "rest.rs"]
@@ -90,7 +92,7 @@ enum Kind {
     RegExp,
     RegexTest,
     RegexExec,
-    Getter(usize),
+    Getter(Option<usize>, Option<usize>),
     Bound(Box<(usize, Value, Vec<Value>)>),
     Bind,
     StringMethod(&'static str),
@@ -440,7 +442,7 @@ impl Heap {
             _ => None,
         };
         Ok(match value {
-            Some(Value::Ref(id)) if matches!(self.node(*id)?.kind, Kind::Getter(_)) => None,
+            Some(Value::Ref(id)) if matches!(self.node(*id)?.kind, Kind::Getter(..)) => None,
             value => value.cloned(),
         })
     }
@@ -519,7 +521,12 @@ impl Heap {
             );
         }
         let named = keys.len();
-        keys.extend(node.fields.iter().map(|field| field.key.clone()));
+        keys.extend(
+            node.fields
+                .iter()
+                .filter(|field| field.enumerable)
+                .map(|field| field.key.clone()),
+        );
         if keys[named..].iter().any(|key| array_index(key).is_some()) {
             keys.sort_by_key(|key| array_index(key).unwrap_or(usize::MAX));
         }
@@ -782,7 +789,7 @@ impl Heap {
                         let mut map = serde_json::Map::new();
                         for field in &node.fields {
                             let (key, item) = (&field.key, &field.value);
-                            if matches!(item, Value::Undefined) {
+                            if !field.enumerable || matches!(item, Value::Undefined) {
                                 continue;
                             }
                             *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;
@@ -907,10 +914,12 @@ impl Heap {
             if let Kind::Class(ctor, methods, _) = node.kind {
                 todo.extend([ctor, methods])
             }
-            if let Kind::Getter(id) | Kind::Native(_, Some(id)) | Kind::Loop(_, _, Some(id)) =
-                node.kind
-            {
+            if let Kind::Native(_, Some(id)) | Kind::Loop(_, _, Some(id)) = node.kind {
                 todo.push(id);
+            }
+            if let Kind::Getter(get, set) = node.kind {
+                todo.extend(get);
+                todo.extend(set);
             }
             if let Kind::Map(map) = &node.kind {
                 used += map.trace(&mut todo);
@@ -1180,6 +1189,13 @@ impl Sandbox {
         heap.put(object, "freeze", Value::Ref(freeze), false)?;
         let keys = heap.alloc(Kind::Keys)?;
         heap.put(object, "keys", Value::Ref(keys), false)?;
+        for (name, native) in [
+            ("defineField", properties::define as Native),
+            ("hasOwn", properties::has_own),
+        ] {
+            let func = heap.alloc(Kind::Native(native, None))?;
+            heap.put(object, name, Value::Ref(func), false)?;
+        }
         let date = heap.alloc(Kind::Date)?;
         heap.put(global, "Date", Value::Ref(date), false)?;
         for name in ["now", "parse", "UTC"] {
@@ -1644,6 +1660,33 @@ impl Sandbox {
         })
     }
 
+    fn helper(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        stack: &mut Vec<Value>,
+    ) -> Result<Frame, Error> {
+        let Value::Ref(id) = self.heap.property(&Value::Ref(0), name)? else {
+            return Err(Error::InvalidBytecode);
+        };
+        self.frame(id, Value::Undefined, args, stack)
+    }
+
+    fn getter(
+        &mut self,
+        get: Option<usize>,
+        receiver: Value,
+        stack: &mut Vec<Value>,
+    ) -> Result<Frame, Error> {
+        if let Some(id) = get
+            && matches!(self.heap.node(id)?.kind, Kind::Closure(..))
+        {
+            return self.frame(id, receiver, &[], stack);
+        }
+        let get = get.map_or(Value::Undefined, Value::Ref);
+        self.helper("applyGetter", &[get, receiver], stack)
+    }
+
     fn run(&mut self, frame: Frame, stack: Vec<Value>, timeout: Duration) -> Result<Value, Error> {
         self.run_with_fuel(
             frame,
@@ -1976,12 +2019,29 @@ impl Sandbox {
                                     self.heap.node(0)?.fields.get(key).ok_or_else(|| {
                                         Error::Script(format!("{key} is not defined"))
                                     })?;
+                                if let Value::Ref(id) = value
+                                    && let Kind::Getter(get, _) = self.heap.node(*id)?.kind
+                                {
+                                    let next = self.getter(get, Value::Ref(0), &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 stack.push(value.clone());
                                 continue;
                             }
                             Op::TypeofName(key) => {
                                 let key = &program.0.strings[*key];
                                 let value = self.heap.node(0)?.fields.get(key);
+                                if let Some(Value::Ref(id)) = value
+                                    && matches!(self.heap.node(*id)?.kind, Kind::Getter(..))
+                                {
+                                    let name = Value::String(key.clone());
+                                    let next = self.helper("typeofGlobal", &[name], &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 Value::String(Str::common(
                                     self.heap.type_of(value.unwrap_or(&Value::Undefined))?,
                                 ))
@@ -1990,6 +2050,9 @@ impl Sandbox {
                                 let key = &program.0.strings[*key];
                                 let v = pop(&mut stack)?;
                                 self.heap.put(0, key, v, *mutable)?;
+                                if !*mutable {
+                                    self.heap.node_mut(0)?.fields.configure(key, true, false);
+                                }
                                 continue;
                             }
                             Op::Store(key) => {
@@ -1997,12 +2060,21 @@ impl Sandbox {
                                 if !self.heap.node(0)?.fields.contains(key) {
                                     return Err(Error::Script(format!("{key} is not defined")));
                                 }
-                                self.heap.put(
-                                    0,
-                                    key,
-                                    stack.last().ok_or(Error::InvalidBytecode)?.clone(),
-                                    true,
-                                )?;
+                                let value = stack.last().ok_or(Error::InvalidBytecode)?.clone();
+                                if let Err(error) = self.heap.put(0, key, value, true) {
+                                    let Some(set) = self.heap.setter(0, key)? else {
+                                        return Err(error);
+                                    };
+                                    let value = pop(&mut stack)?;
+                                    let next = self.helper(
+                                        "applySetter",
+                                        &[Value::Ref(set), Value::Ref(0), value],
+                                        &mut stack,
+                                    )?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 continue;
                             }
                             Op::Enter(count) => {
@@ -2463,10 +2535,9 @@ impl Sandbox {
                                     self.heap.get(receiver, key)?
                                 };
                                 if let Value::Ref(id) = value
-                                    && let Kind::Getter(getter) = self.heap.node(id)?.kind
+                                    && let Kind::Getter(get, _) = self.heap.node(id)?.kind
                                 {
-                                    let next =
-                                        self.frame(getter, receiver.clone(), &[], &mut stack)?;
+                                    let next = self.getter(get, receiver.clone(), &mut stack)?;
                                     frame.pc = pc;
                                     callers.push(std::mem::replace(&mut frame, next));
                                     continue 'frame;
@@ -2492,11 +2563,14 @@ impl Sandbox {
                                         stack.as_slice()
                                     && matches!(self.heap.node(*id)?.kind, Kind::Object)
                                 {
-                                    self.heap.put_field(*id, key, value.clone(), true)?;
-                                    let value = pop(&mut stack)?;
-                                    stack.pop();
-                                    *stack.last_mut().ok_or(Error::InvalidBytecode)? = value;
-                                    continue;
+                                    let result = self.heap.put_field(*id, key, value.clone(), true);
+                                    if result.is_ok() || self.heap.setter(*id, key)?.is_none() {
+                                        result?;
+                                        let value = pop(&mut stack)?;
+                                        stack.pop();
+                                        *stack.last_mut().ok_or(Error::InvalidBytecode)? = value;
+                                        continue;
+                                    }
                                 }
                                 let value = pop(&mut stack)?;
                                 let key = pop(&mut stack)?.into_text()?;
@@ -2510,8 +2584,9 @@ impl Sandbox {
                                     let Value::Ref(func) = value else {
                                         return Err(Error::InvalidBytecode);
                                     };
-                                    let getter = self.heap.alloc(Kind::Getter(func))?;
+                                    let getter = self.heap.alloc(Kind::Getter(Some(func), None))?;
                                     self.heap.put(id, &key, Value::Ref(getter), false)?;
+                                    self.heap.node_mut(id)?.fields.configure(&key, true, true);
                                 } else {
                                     if key == "length"
                                         && matches!(self.heap.node(id)?.kind, Kind::Array(_))
@@ -2558,8 +2633,20 @@ impl Sandbox {
                                         view.set(&mut self.heap, i, &value)?;
                                     } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
                                         self.heap.url_set(id, &key, &value)?;
-                                    } else {
-                                        self.heap.put(id, &key, value.clone(), true)?;
+                                    } else if let Err(error) =
+                                        self.heap.put(id, &key, value.clone(), true)
+                                    {
+                                        let Some(set) = self.heap.setter(id, &key)? else {
+                                            return Err(error);
+                                        };
+                                        let next = self.helper(
+                                            "applySetter",
+                                            &[Value::Ref(set), Value::Ref(id), value],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
                                     }
                                 }
                                 value

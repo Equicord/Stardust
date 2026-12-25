@@ -159,7 +159,7 @@ impl Heap {
                     if node.fields.len() > 1024 {
                         return Err(Error::HeapLimit);
                     }
-                    for field in &node.fields {
+                    for field in node.fields.iter().filter(|field| field.enumerable) {
                         pairs.push((field.key.clone(), field.value.text()?));
                     }
                 }

@@ -87,7 +87,12 @@ impl Heap {
                     return Ok(());
                 }
                 spend(fuel, node.fields.len())?;
-                let keys: Vec<_> = node.fields.iter().map(|field| field.key.clone()).collect();
+                let keys: Vec<_> = node
+                    .fields
+                    .iter()
+                    .filter(|field| field.enumerable)
+                    .map(|field| field.key.clone())
+                    .collect();
                 if let Kind::Array(array) = &node.kind {
                     let count = array.items.len();
                     spend(fuel, count)?;

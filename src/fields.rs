@@ -7,6 +7,8 @@ pub(super) struct Field {
     pub key: Str,
     pub value: Value,
     pub mutable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
 }
 
 #[derive(Clone, Default)]
@@ -133,11 +135,20 @@ impl Fields {
         }
     }
 
+    pub fn configure<N: Name + ?Sized>(&mut self, name: &N, enumerable: bool, configurable: bool) {
+        if let Some(index) = self.find(name) {
+            self.entries[index].enumerable = enumerable;
+            self.entries[index].configurable = configurable;
+        }
+    }
+
     pub fn push(&mut self, key: Str, value: Value, mutable: bool) {
         self.entries.push(Field {
             key,
             value,
             mutable,
+            enumerable: true,
+            configurable: mutable,
         });
         if self.entries.len() > SCANNED {
             if self.entries.len() * 2 > self.table.len() {
