@@ -202,6 +202,14 @@ Array.from = function (source, fn) {
     for(let i=0; i<end; i++) out[i]=fn === undefined ? source[i] : fn(source[i],i);
     return out;
 };
+Uint8Array.from = Uint16Array.from = Uint32Array.from = Int32Array.from = function (source, fn, receiver) {
+    const visit = fn === undefined ? fn : fn.bind(receiver);
+    if (typeof source === "string") source = [...source];
+    else if (source.length === undefined) source = source.size === undefined ? [] : [...source];
+    else if (visit || !Array.isArray(source) && source.buffer === undefined) source = Array.from(source);
+    if (visit) for (let i = 0; i < source.length; i++) source[i] = visit(source[i], i);
+    return new this(source);
+};
 Object.entries = function (source) {
     return Object.keys(source).map(key => [key, source[key]]);
 };
