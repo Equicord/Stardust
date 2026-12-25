@@ -121,6 +121,7 @@ impl Heap {
         self.put(object, "exec", Value::Ref(exec), false)?;
         self.put(object, "test", Value::Ref(test), false)?;
         self.put(object, "lastIndex", Value::Number(0.0), true)?;
+        self.hide_fields(object)?;
         self.node_mut(object)?
             .fields
             .configure("lastIndex", false, false);

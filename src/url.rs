@@ -184,6 +184,7 @@ impl Heap {
             let method = self.alloc(Kind::UrlMethod(name))?;
             self.put(id, name, Value::Ref(method), false)?;
         }
+        self.hide_fields(id)?;
         Ok(Value::Ref(id))
     }
 
@@ -223,6 +224,7 @@ impl Heap {
             self.put(id, "toString", Value::Ref(stringify), false)?;
             self.put(id, "toJSON", Value::Ref(stringify), false)?;
             self.sync_url(id, &url)?;
+            self.hide_fields(id)?;
             return Ok(Value::Ref(id));
         }
         let text = self.url_text(receiver)?;

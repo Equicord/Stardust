@@ -105,6 +105,63 @@ const applySetter = (set, receiver, value) => {
     set.bind(receiver)(value);
     return value;
 };
+const stringifyJson = function (root, replacer, gap) {
+    const replace = typeof replacer === "function" ? replacer : undefined;
+    let names;
+    if (Array.isArray(replacer)) {
+        const unique = new Set();
+        for (const name of replacer) {
+            if (typeof name === "string" || typeof name === "number") unique.add(String(name));
+        }
+        names = [...unique];
+    }
+    const parents = [];
+    function write(holder, key, indent) {
+        let value = holder[key];
+        if (value !== null && (typeof value === "object" || typeof value === "function")) {
+            const toJSON = value.toJSON;
+            if (typeof toJSON === "function") value = toJSON.bind(value)(key);
+        }
+        if (replace) value = replace.bind(holder)(key, value);
+        if (typeof value === "function") return;
+        if (value === null || typeof value !== "object") return JSON.stringify(value);
+        if (parents.includes(value)) throw new Error("cannot convert a circular object to JSON");
+        if (parents.length > 64) throw new Error("JSON is nested too deeply");
+        parents.push(value);
+        const inner = gap && indent + gap;
+        const parts = [];
+        const list = Array.isArray(value);
+        if (list) {
+            const end = value.length;
+            for (let i = 0; i < end; i++) parts.push(write(value, String(i), inner) ?? "null");
+        } else {
+            for (const name of names ?? Object.keys(value)) {
+                const text = write(value, name, inner);
+                if (text !== undefined) parts.push(JSON.stringify(name) + (gap ? ": " : ":") + text);
+            }
+        }
+        parents.pop();
+        const body = parts.length ? inner + parts.join("," + inner) + (gap && indent) : "";
+        return list ? "[" + body + "]" : "{" + body + "}";
+    }
+    return write({ "": root }, "", "\n");
+};
+const parseJson = function (root, revive) {
+    function visit(holder, key, depth) {
+        const value = holder[key];
+        if (value !== null && typeof value === "object") {
+            if (depth > 64) throw new Error("JSON is nested too deeply");
+            const names = Array.isArray(value) ? Array.from(value, (_, i) => String(i)) : Object.keys(value);
+            for (const name of names) {
+                const item = visit(value, name, depth + 1);
+                if (item === undefined) JSON.removeField(value, name);
+                else value[name] = item;
+            }
+        }
+        return revive.bind(holder)(key, value);
+    }
+    return visit({ "": root }, "", 0);
+};
 const typeofGlobal = name => typeof globalThis[name];
 
 function Error(message) {

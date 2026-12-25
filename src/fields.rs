@@ -142,6 +142,12 @@ impl Fields {
         }
     }
 
+    pub fn hide(&mut self) {
+        for field in &mut self.entries {
+            field.enumerable = false;
+        }
+    }
+
     pub fn push(&mut self, key: Str, value: Value, mutable: bool) {
         self.entries.push(Field {
             key,

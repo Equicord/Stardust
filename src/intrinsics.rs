@@ -1,4 +1,4 @@
-use super::{Error, Heap, Kind, Value, maps, strings};
+use super::{Error, Heap, Kind, Value, json, maps, strings};
 
 impl Heap {
     pub(super) fn intrinsics(&mut self) -> Result<(), Error> {
@@ -39,7 +39,17 @@ impl Heap {
                 }
                 "Uint8Array" => &["fromBase64"],
                 "Array" => &["isArray"],
-                "JSON" => &["parse", "stringify"],
+                "JSON" => {
+                    for (name, kind) in [
+                        ("parse", Kind::Json("parseJson")),
+                        ("stringify", Kind::Json("stringifyJson")),
+                        ("removeField", Kind::Native(json::remove_field, None)),
+                    ] {
+                        let f = self.alloc(kind)?;
+                        self.put(id, name, Value::Ref(f), false)?;
+                    }
+                    &[]
+                }
                 "Math" => &[
                     "floor", "ceil", "abs", "trunc", "round", "min", "max", "sin", "cos", "sqrt",
                     "pow",
@@ -101,6 +111,7 @@ impl Heap {
                     let f = self.alloc(Kind::Builtin(op))?;
                     self.put(id, key, Value::Ref(f), false)?;
                 }
+                self.hide_fields(id)?;
                 Value::Ref(id)
             }
             "weakGet" | "weakSet" | "weakHas" | "weakDelete" => {
@@ -196,6 +207,7 @@ impl Heap {
                 let f = self.alloc(Kind::Builtin(name))?;
                 self.put(id, name, Value::Ref(f), false)?;
                 self.put(id, "encoding", Value::String("utf-8".into()), false)?;
+                self.hide_fields(id)?;
                 Value::Ref(id)
             }
             "fromBase64" => {
@@ -375,13 +387,6 @@ impl Heap {
             "isInteger" => Value::Bool(matches!(arg,Value::Number(n) if n.fract()==0.0)),
             "isFinite" => Value::Bool(matches!(arg,Value::Number(n) if n.is_finite())),
             "isNaN" => Value::Bool(matches!(arg,Value::Number(n) if n.is_nan())),
-            "parse" => self.parse_json(&arg.borrowed_text()?)?,
-            "stringify" if matches!(arg, Value::Undefined) => Value::Undefined,
-            "stringify" => {
-                let mut budget = self.remaining;
-                let data = self.export(arg, 0, &mut budget)?;
-                Value::String(data.to_string().into())
-            }
             _ => return Err(Error::InvalidBytecode),
         })
     }

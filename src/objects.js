@@ -156,37 +156,6 @@ const proxyApply = (target, receiver, args) => {
     return target.bind(receiver)(...args);
 };
 
-const proxyPlain = (value, key, seen) => {
-    if (isObject(value)) {
-        const toJson = value.toJSON;
-        if (typeof toJson === "function") value = toJson.bind(value)(key);
-    }
-    if (!isObject(value)) return value;
-    if (typeof value === "function") return undefined;
-    if (seen.has(value)) refuse("circular structure");
-    seen.add(value);
-    try {
-        if (Array.isArray(value)) {
-            const out = [];
-            const len = toLen(value.length);
-            for (let i = 0; i < len; i++) {
-                const item = proxyPlain(value[i], String(i), seen);
-                out.push(item === undefined ? null : item);
-            }
-            return out;
-        }
-        const out = {};
-        for (const name of Object.keys(value)) {
-            const item = proxyPlain(value[name], name, seen);
-            if (item !== undefined) out[name] = item;
-        }
-        return out;
-    } finally {
-        seen.delete(value);
-    }
-};
-const proxyStringify = value => stringifyPlain(proxyPlain(value, "", new Set()));
-
 const proxyTyped = (ctor, source) => new ctor(arrayFrom(source));
 const proxyMap = source => {
     const map = new Map();

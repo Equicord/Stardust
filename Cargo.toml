@@ -17,7 +17,7 @@ regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 time = { version = "0.3", features = ["parsing","formatting"] }
 serde = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 base64 = "0.22"
 

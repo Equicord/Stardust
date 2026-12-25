@@ -270,7 +270,6 @@ fn hostile_proxies_are_bounded() {
         "const p=new Proxy({},{ownKeys:()=>new Proxy([],{get:(t,k)=>k==='length'?1e9:'k'+k})}); Reflect.ownKeys(p)",
         "const p=new Proxy([],{get:(t,k)=>k==='length'?1e9:1}); [...p]",
         "const p=new Proxy([],{get:(t,k)=>k==='length'?1e9:1}); JSON.stringify(p)",
-        "const h={get:(t,k)=>k==='a'?new Proxy({},h):undefined,ownKeys:()=>['a'],getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true,value:1})}; JSON.stringify(new Proxy({},h))",
         "const p=new Proxy([1],{get(t,k){if(k==='length') return t.push(1); return t[k]}}); for(const x of p){}",
         "let p={}; for(let i=0;i<2000;i++) p=new Proxy(p,{}); typeof p",
         "let p=[]; for(let i=0;i<100000;i++) p=new Proxy(p,{}); Array.isArray(p)",
@@ -293,8 +292,12 @@ fn hostile_proxies_are_bounded() {
     }
 
     check(&[(
-        "const t={}; const p=new Proxy(t,{get:()=>p,ownKeys:()=>['a'],getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true,value:p})}); let e=''; try{JSON.stringify(p)}catch(err){e=err} e",
-        "circular structure",
+        "const t={}; const p=new Proxy(t,{get:()=>p,ownKeys:()=>['a'],getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true,value:p})}); let e=''; try{JSON.stringify(p)}catch(err){e=err.message} e",
+        "cannot convert a circular object to JSON",
+    )]);
+    check(&[(
+        "const h={get:(t,k)=>k==='a'?new Proxy({},h):undefined,ownKeys:()=>['a'],getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true,value:1})}; let e=''; try{JSON.stringify(new Proxy({},h))}catch(err){e=err.message} e",
+        "JSON is nested too deeply",
     )]);
     check(&[(
         "const a=[1,2,3]; const p=new Proxy(a,{get(t,k){if(k==='0') t.length=1; return t[k]}}); [...p].join()",

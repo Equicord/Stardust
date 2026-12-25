@@ -28,6 +28,8 @@ mod import;
 mod intrinsics;
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "json.rs"]
+mod json;
 #[path = "loops.rs"]
 mod loops;
 #[path = "maps.rs"]
@@ -85,6 +87,7 @@ enum Kind {
     Host(Host),
     Timer(Option<bool>),
     JsonHost(JsonHost),
+    Json(&'static str),
     Pending(Vec<Job>),
     Promise(Result<Value, Value>),
     NewPromise,
@@ -493,6 +496,11 @@ impl Heap {
         Ok(id)
     }
 
+    fn hide_fields(&mut self, id: usize) -> Result<(), Error> {
+        self.node_mut(id)?.fields.hide();
+        Ok(())
+    }
+
     fn slot(&mut self, id: usize, slot: usize) -> Result<&mut Option<Value>, Error> {
         let Kind::Env(_, slots) = &mut self.node_mut(id)?.kind else {
             return Err(Error::InvalidBytecode);
@@ -519,6 +527,14 @@ impl Heap {
     fn keys(&mut self, obj: usize, hidden: bool) -> Result<Value, Error> {
         let node = self.node(obj)?;
         let mut keys = Vec::with_capacity(node.fields.len());
+        if let Kind::View(view) = &node.kind
+            && view.name != "DataView"
+        {
+            if view.len() > self.remaining / (ITEM_BYTES + Str::OVERHEAD) {
+                return Err(Error::HeapLimit);
+            }
+            keys.extend((0..view.len()).map(|i| Str::from(i.to_string())));
+        }
         if let Kind::Array(array) = &node.kind {
             if array.items.len() > self.remaining / (ITEM_BYTES + Str::OVERHEAD) {
                 return Err(Error::HeapLimit);
@@ -678,6 +694,7 @@ impl Heap {
                     Kind::Host(_)
                         | Kind::Timer(_)
                         | Kind::JsonHost(_)
+                        | Kind::Json(_)
                         | Kind::Closure(..)
                         | Kind::Class(..)
                         | Kind::NewPromise
@@ -2917,6 +2934,19 @@ impl Sandbox {
                                         }
                                         result
                                     }
+                                    Kind::Json(helper) => {
+                                        let helper = *helper;
+                                        match self.heap.json(helper, &mut args, fuel)? {
+                                            Some(value) => value,
+                                            None => {
+                                                let next =
+                                                    self.helper(helper, &args, &mut stack)?;
+                                                frame.pc = pc;
+                                                callers.push(std::mem::replace(&mut frame, next));
+                                                continue 'frame;
+                                            }
+                                        }
+                                    }
                                     Kind::Builtin(method)
                                         if matches!(
                                             *method,
@@ -2937,25 +2967,7 @@ impl Sandbox {
                                         continue 'frame;
                                     }
                                     Kind::Builtin(method) => {
-                                        let method = *method;
-                                        match self.heap.builtin(method, &receiver, &args, fuel) {
-                                            Ok(value) => value,
-                                            Err(Error::Script(_))
-                                                if method == "stringify"
-                                                    && let Some(arg) = args.first()
-                                                    && self.heap.contains_proxy(arg, fuel)? =>
-                                            {
-                                                let next = self.helper(
-                                                    "proxyStringify",
-                                                    std::slice::from_ref(arg),
-                                                    &mut stack,
-                                                )?;
-                                                frame.pc = pc;
-                                                callers.push(std::mem::replace(&mut frame, next));
-                                                continue 'frame;
-                                            }
-                                            Err(error) => return Err(error),
-                                        }
+                                        self.heap.builtin(method, &receiver, &args, fuel)?
                                     }
                                     Kind::Native(native, Some(fallback))
                                         if !matches!(&receiver, Value::Ref(target) if matches!(self.heap.node(*target)?.kind, Kind::Array(_)))

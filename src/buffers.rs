@@ -146,6 +146,7 @@ impl Heap {
             let f = self.alloc(Kind::Builtin(method))?;
             self.put(id, *method, Value::Ref(f), false)?;
         }
+        self.hide_fields(id)?;
         Ok(Value::Ref(id))
     }
 

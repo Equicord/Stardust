@@ -122,7 +122,7 @@ impl Heap {
     }
 
     pub(super) fn date_method(
-        &mut self,
+        &self,
         method: &str,
         receiver: &Value,
         args: &[Value],
