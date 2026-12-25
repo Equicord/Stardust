@@ -41,46 +41,133 @@ const runExecutor = function (executor, promise, fulfill, reject) {
     return promise;
 };
 
-Promise.resolve = function (value) { return new Promise(resolve => resolve(value)); };
-Promise.reject = function (error) { return new Promise((resolve, reject) => reject(error)); };
-Promise.all = function (values) {
-    return new Promise((resolve, reject) => {
-        const results = [];
-        let remaining = 1;
-        for (const value of values) {
-            const index = results.length;
-            results.push(undefined);
-            remaining++;
-            Promise.resolve(value).then(item => {
-                results[index] = item;
-                if (--remaining === 0) resolve(results);
-            }, reject);
-        }
-        if (--remaining === 0) resolve(results);
-    });
-};
-Promise.prototype = Object.freeze({
-    async then(success, failure) {
+const resolvePromise = (value, promise, fulfill, reject) =>
+    runExecutor(resolve => resolve(value), promise, fulfill, reject);
+
+const resolveThenable = value => Promise.resolve(value);
+
+(() => {
+    const isPromise = __isPromise;
+    const followPromise = async function (promise, success, failure) {
         let value;
         try {
-            value = await this;
+            value = await promise;
         } catch (error) {
             if (typeof failure === "function") return failure(error);
             throw error;
         }
         if (typeof success === "function") return success(value);
         return value;
-    },
-    async catch(failure) {
-        try {
-            return await this;
-        } catch (error) {
-            if (typeof failure === "function") return failure(error);
-            throw error;
+    };
+    Promise.resolve = function (value) {
+        if (isPromise(value) && value.constructor === Promise) return value;
+        return new Promise(resolve => resolve(value));
+    };
+    Promise.reject = function (error) { return new Promise((resolve, reject) => reject(error)); };
+    Promise.all = function (values) {
+        return new Promise((resolve, reject) => {
+            const results = [];
+            let remaining = 1;
+            for (const value of values) {
+                const index = results.length;
+                results.push(undefined);
+                remaining++;
+                let called = false;
+                Promise.resolve(value).then(item => {
+                    if (called) return;
+                    called = true;
+                    results[index] = item;
+                    if (--remaining === 0) resolve(results);
+                }, reject);
+            }
+            if (--remaining === 0) resolve(results);
+        });
+    };
+    Promise.allSettled = function (values) {
+        return new Promise((resolve, reject) => {
+            const results = [];
+            let remaining = 1;
+            for (const value of values) {
+                const index = results.length;
+                results.push(undefined);
+                remaining++;
+                let called = false;
+                Promise.resolve(value).then(
+                    item => {
+                        if (called) return;
+                        called = true;
+                        results[index] = { status: "fulfilled", value: item };
+                        if (--remaining === 0) resolve(results);
+                    },
+                    reason => {
+                        if (called) return;
+                        called = true;
+                        results[index] = { status: "rejected", reason };
+                        if (--remaining === 0) resolve(results);
+                    }
+                );
+            }
+            if (--remaining === 0) resolve(results);
+        });
+    };
+    Promise.race = function (values) {
+        return new Promise((resolve, reject) => {
+            for (const value of values) {
+                Promise.resolve(value).then(resolve, reject);
+            }
+        });
+    };
+    Promise.any = function (values) {
+        return new Promise((resolve, reject) => {
+            const errors = [];
+            let remaining = 1;
+            for (const value of values) {
+                const index = errors.length;
+                errors.push(undefined);
+                remaining++;
+                let called = false;
+                Promise.resolve(value).then(
+                    resolve,
+                    reason => {
+                        if (called) return;
+                        called = true;
+                        errors[index] = reason;
+                        if (--remaining === 0) reject(new AggregateError(errors, "All promises were rejected"));
+                    }
+                );
+            }
+            if (--remaining === 0) reject(new AggregateError(errors, "All promises were rejected"));
+        });
+    };
+    Promise.withResolvers = function () {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+    Promise.prototype = Object.freeze({
+        then(success, failure) {
+            if (!isPromise(this)) throw new TypeError("expected a Promise");
+            return followPromise(this, success, failure);
+        },
+        catch(failure) {
+            return this.then(undefined, failure);
+        },
+        finally(onFinally) {
+            if (this === null || (typeof this !== "object" && typeof this !== "function")) {
+                throw new TypeError("expected an object");
+            }
+            if (typeof onFinally !== "function") return this.then(onFinally, onFinally);
+            return this.then(
+                value => Promise.resolve(onFinally()).then(() => value),
+                reason => Promise.resolve(onFinally()).then(() => { throw reason; })
+            );
         }
-    }
-});
-Object.freeze(Promise);
+    });
+    Object.freeze(Promise);
+})();
 
 String.raw = function (template, ...values) {
     const raw = template.raw;

@@ -30,11 +30,12 @@ fn rejected_jobs_resume_the_correct_catch_block() {
         sandbox.eval("Promise.reject(6).catch(n=>n*7)").unwrap(),
         Value::Number(42.)
     );
-    assert!(matches!(
-        sandbox.eval("Promise.reject('bad'); 0"),
-        Err(Error::Script(_))
-    ));
-    assert!(matches!(sandbox.eval("1"), Err(Error::Closed)));
+    assert_eq!(
+        sandbox.eval("Promise.reject('bad'); 0").unwrap(),
+        Value::Number(0.)
+    );
+    assert_eq!(sandbox.take_unhandled_rejections(), vec!["bad"]);
+    assert_eq!(sandbox.eval("1").unwrap(), Value::Number(1.));
 }
 
 #[test]
@@ -145,10 +146,14 @@ fn executor_errors_and_limits_are_not_swallowed() {
         vm().eval("new Promise(()=>{})"),
         Err(Error::Script(_))
     ));
-    assert!(matches!(
-        vm().eval("new Promise((_,reject)=>reject('bad')); 0"),
-        Err(Error::Script(_))
-    ));
+    let mut rejected = vm();
+    assert_eq!(
+        rejected
+            .eval("new Promise((_,reject)=>reject('bad')); 0")
+            .unwrap(),
+        Value::Number(0.)
+    );
+    assert_eq!(rejected.take_unhandled_rejections(), vec!["bad"]);
     let mut sandbox = Sandbox::new(Limits {
         instructions: 1000,
         ..Limits::default()

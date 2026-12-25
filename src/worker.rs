@@ -90,11 +90,15 @@ impl CancellationHandle {
     }
 }
 
+#[derive(Default)]
+struct Rejections(Vec<String>);
+
 pub struct Worker {
     pub before_events: Vec<String>,
     pub after_events: Vec<String>,
     pub subscriptions_changed: bool,
     pub startup_result: Option<Value>,
+    unhandled_rejections: Option<Box<Rejections>>,
     cancellation: CancellationHandle,
     send: Option<SyncSender<Arc<Vec<u8>>>>,
     replies: Receiver<Value>,
@@ -103,9 +107,11 @@ pub struct Worker {
 }
 
 type SettingsListener = Box<dyn FnMut(&serde_json::Map<String, Value>, &[Value]) + Send>;
+type RejectionListener = Box<dyn FnMut(&str) + Send>;
 
 pub struct PendingWorker {
     pub on_settings: Option<SettingsListener>,
+    pub on_rejection: Option<RejectionListener>,
     child: Option<Child>,
     elapsed: Duration,
     pub initial_before: Option<(String, Value)>,
@@ -143,6 +149,7 @@ impl PendingWorker {
             child: Some(child),
             initial_before: None,
             on_settings: None,
+            on_rejection: None,
             elapsed: start.elapsed(),
         })
     }
@@ -174,6 +181,7 @@ impl PendingWorker {
             after_events: Vec::new(),
             subscriptions_changed: false,
             startup_result: None,
+            unhandled_rejections: None,
             cancellation: CancellationHandle {
                 cancelled: cancelled.clone(),
                 child: Arc::new(Mutex::new(Some(child))),
@@ -198,10 +206,12 @@ impl PendingWorker {
         );
         let allowed: Vec<_> = grants.iter().map(|s| s.to_string()).collect();
         let mut listener = self.on_settings.take();
-        let load = if listener.is_some() {
-            "loadWatchingSettings"
-        } else {
-            "load"
+        let mut rejection_listener = self.on_rejection.take();
+        let load = match (listener.is_some(), rejection_listener.is_some()) {
+            (false, false) => "load",
+            (true, false) => "loadWatchingSettings",
+            (false, true) => "loadWatchingRejections",
+            (true, true) => "loadWatchingSettingsAndRejections",
         };
         worker.reader = Some(
             std::thread::Builder::new()
@@ -234,6 +244,15 @@ impl PendingWorker {
                                 break;
                             }
                             listener(values, removed);
+                        } else if let Some(reason) =
+                            message.get("rejection").and_then(Value::as_str)
+                        {
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some(listener) = rejection_listener.as_mut() {
+                                listener(reason);
+                            }
                         } else if let Some(method) = message.get("call").and_then(Value::as_str) {
                             let Some(args) = message.get("args").and_then(Value::as_array) else {
                                 break;
@@ -283,6 +302,13 @@ impl PendingWorker {
 impl Worker {
     pub fn cancellation_handle(&self) -> CancellationHandle {
         self.cancellation.clone()
+    }
+
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        self.unhandled_rejections
+            .take()
+            .map(|items| items.0)
+            .unwrap_or_default()
     }
 
     pub fn start(
@@ -402,6 +428,19 @@ impl Worker {
             let Value::Object(mut result) = response else {
                 return Err(Error::Closed);
             };
+            if let Some(Value::Array(items)) = result.remove("rejections") {
+                let list = &mut self
+                    .unhandled_rejections
+                    .get_or_insert_with(Default::default)
+                    .0;
+                for item in items {
+                    if let Value::String(reason) = item
+                        && list.len() < 64
+                    {
+                        list.push(reason);
+                    }
+                }
+            }
             if let Some(Value::String(reason)) = result.remove("error") {
                 if result.get("timeout") == Some(&Value::Bool(true)) {
                     return Err(Error::Timeout);

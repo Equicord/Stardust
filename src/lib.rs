@@ -191,6 +191,10 @@ impl Plugin {
         self.sandbox.next_timer()
     }
 
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        self.sandbox.take_unhandled_rejections()
+    }
+
     pub fn event_names(&self, group: &str) -> Result<Vec<String>, Error> {
         let mut names = Vec::new();
         self.refresh_event_names(group, &mut names)?;

@@ -42,6 +42,8 @@ mod loops;
 mod maps;
 #[path = "objects.rs"]
 mod objects;
+#[path = "promises.rs"]
+mod promises;
 #[path = "properties.rs"]
 mod properties;
 #[path = "prototypes.rs"]
@@ -1097,6 +1099,7 @@ pub struct Sandbox {
     prelude: Option<Program>,
     registration_instructions: u64,
     wildcards: Vec<(String, Option<String>)>,
+    unhandled_rejections: Vec<String>,
     closed: bool,
 }
 
@@ -1277,8 +1280,10 @@ impl Sandbox {
         }
 
         let promise = heap.alloc(Kind::NewPromise)?;
+        let is_promise = heap.alloc(Kind::Native(promises::is_promise, None))?;
         for (name, value) in [
             ("Promise", Value::Ref(promise)),
+            ("__isPromise", Value::Ref(is_promise)),
             ("globalThis", Value::Ref(global)),
             ("this", Value::Ref(global)),
             ("undefined", Value::Undefined),
@@ -1302,6 +1307,10 @@ impl Sandbox {
             static PROGRAM: Result<Program,Error> = Program::compile(concat!(include_str!("builtins.js"),"\n",include_str!("objects.js"),"\n",include_str!("intl.js")));
         }
         PROGRAM.with(|p| vm.execute(p.as_ref().map_err(Clone::clone)?))?;
+        vm.heap
+            .node_mut(0)?
+            .fields
+            .retain(|field| field.key != "__isPromise");
         vm.heap.builtin_prototypes()?;
         let proto = vm.heap.prototypes[ARRAY];
         let natives = arrays::METHODS
@@ -1335,9 +1344,14 @@ impl Sandbox {
             prelude: None,
             registration_instructions: limits.instructions,
             wildcards: Vec::new(),
+            unhandled_rejections: Vec::new(),
             scratch: Scratch::default(),
             closed: false,
         }
+    }
+
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unhandled_rejections)
     }
 
     pub fn register(
@@ -1806,11 +1820,12 @@ impl Sandbox {
                 self.run_job(job, &mut queue, fuel, end)?;
             }
             if !await_timers
-                || !queue.rejected.is_empty()
                 || !matches!(result, Value::Ref(id) if matches!(self.heap.node(id)?.kind, Kind::Pending(_)))
             {
                 break;
             }
+            self.heap
+                .record_rejections(&mut queue.rejected, &mut self.unhandled_rejections)?;
             let Some((due, id)) = self.heap.timers.next() else {
                 break;
             };
@@ -1842,18 +1857,24 @@ impl Sandbox {
             match &self.heap.node(id)?.kind {
                 Kind::Promise(Ok(v)) => v.clone(),
                 Kind::Promise(Err(v)) => {
+                    queue.rejected.remove(&id);
                     let text = self.heap.thrown_text(v, "promise rejected");
+                    self.heap
+                        .record_rejections(&mut queue.rejected, &mut self.unhandled_rejections)?;
                     return Err(Error::Script(text.into()));
                 }
-                Kind::Pending(_) => return Err(Error::Script("unresolved promise".into())),
+                Kind::Pending(_) => {
+                    self.heap
+                        .record_rejections(&mut queue.rejected, &mut self.unhandled_rejections)?;
+                    return Err(Error::Script("unresolved promise".into()));
+                }
                 _ => result,
             }
         } else {
             result
         };
-        if !queue.rejected.is_empty() {
-            return Err(Error::Script("unhandled promise rejection".into()));
-        }
+        self.heap
+            .record_rejections(&mut queue.rejected, &mut self.unhandled_rejections)?;
         Ok(value)
     }
 
@@ -3187,6 +3208,37 @@ impl Sandbox {
                                 let depth = callers.len();
                                 let start = handlers.partition_point(|h| h.0 < depth);
                                 if let Some(promise) = frame.promise {
+                                    if let Value::Ref(id) = result
+                                        && self.heap.maybe_thenable(id)?
+                                    {
+                                        if matches!(op, Op::Await) {
+                                            let next = self.helper(
+                                                "resolveThenable",
+                                                &[result],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc - 1;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        stack.truncate(frame.base);
+                                        handlers.truncate(start);
+                                        let fulfill =
+                                            self.heap.alloc(Kind::Settle(promise, true))?;
+                                        let reject =
+                                            self.heap.alloc(Kind::Settle(promise, false))?;
+                                        frame = self.helper(
+                                            "resolvePromise",
+                                            &[
+                                                result,
+                                                Value::Ref(promise),
+                                                Value::Ref(fulfill),
+                                                Value::Ref(reject),
+                                            ],
+                                            &mut stack,
+                                        )?;
+                                        continue 'frame;
+                                    }
                                     let adopting = matches!(op, Op::Return)
                                         && matches!(&result,Value::Ref(id) if matches!(self.heap.node(*id)?.kind,Kind::Promise(_) | Kind::Pending(_)));
                                     if adopting && result == Value::Ref(promise) {

@@ -1,5 +1,5 @@
 use super::{Error, Frame, Heap, Kind, Value, payload};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 pub(super) type Handler = (usize, usize, usize, usize);
 
@@ -14,7 +14,8 @@ pub(super) struct Job {
 #[derive(Default)]
 pub(super) struct Queue {
     pub ready: VecDeque<Job>,
-    pub rejected: HashSet<usize>,
+    pub rejected: HashMap<usize, u64>,
+    next_rejection: u64,
 }
 
 impl Queue {
@@ -42,13 +43,22 @@ impl Queue {
         result: Result<Value, Value>,
     ) -> Result<Value, Error> {
         heap.charge(payload(result.as_ref().unwrap_or_else(|v| v)))?;
+        let waiting_empty = {
+            let node = heap.node(id)?;
+            let Kind::Pending(waiting) = &node.kind else {
+                return Err(Error::InvalidBytecode);
+            };
+            waiting.is_empty()
+        };
+        if result.is_err() && waiting_empty {
+            heap.charge(size_of::<(usize, u64)>() + 16)?;
+            self.rejected.insert(id, self.next_rejection);
+            self.next_rejection += 1;
+        }
         let node = heap.node_mut(id)?;
         let Kind::Pending(waiting) = &mut node.kind else {
             return Err(Error::InvalidBytecode);
         };
-        if result.is_err() && waiting.is_empty() {
-            self.rejected.insert(id);
-        }
         self.ready.extend(std::mem::take(waiting));
         node.kind = Kind::Promise(result);
         Ok(Value::Ref(id))

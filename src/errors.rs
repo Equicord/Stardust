@@ -105,6 +105,7 @@ fn class(error: &Error) -> usize {
         RANGE
     } else if starts(&["cannot ", "expected ", "not a ", "invalid ", "missing "])
         || message.contains(" must be ")
+        || message.contains(" cannot ")
         || message.contains(" requires a ")
         || message.ends_with(" is not a function")
         || message.ends_with(" is not iterable")

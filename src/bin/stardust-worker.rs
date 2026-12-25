@@ -48,6 +48,33 @@ fn publish_settings(plugin: &mut Plugin, previous: &mut Option<Value>) -> io::Re
     Ok(())
 }
 
+fn publish_rejections(
+    plugin: &mut Plugin,
+    watch: bool,
+    queued: &mut Vec<String>,
+) -> io::Result<()> {
+    let reasons = plugin.take_unhandled_rejections();
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    if watch {
+        let mut output = io::BufWriter::new(io::stdout().lock());
+        for reason in reasons {
+            serde_json::to_writer(&mut output, &json!({"rejection": reason}))?;
+            writeln!(output)?;
+        }
+        output.flush()?;
+    } else {
+        for reason in reasons {
+            if queued.len() >= 64 {
+                break;
+            }
+            queued.push(reason);
+        }
+    }
+    Ok(())
+}
+
 fn read_frame() -> Option<Vec<u8>> {
     let mut line = Vec::new();
     io::stdin()
@@ -83,6 +110,8 @@ fn main() -> io::Result<()> {
     let mut plugin: Option<Plugin> = None;
     let mut subscriptions = None;
     let mut previous = None;
+    let mut watch_rejections = false;
+    let mut pending_rejections = Vec::new();
     let mut output = io::BufWriter::new(io::stdout());
     loop {
         if let Some(p) = plugin.as_mut()
@@ -94,6 +123,7 @@ fn main() -> io::Result<()> {
             p.poll_timers(start, Limits::default().timeout)
                 .map_err(io::Error::other)?;
             publish_settings(p, &mut previous)?;
+            publish_rejections(p, watch_rejections, &mut pending_rejections)?;
             let busy = start.elapsed().saturating_sub(waited.get());
             rested = Instant::now() + busy * TIMER_REST;
         }
@@ -156,7 +186,22 @@ fn main() -> io::Result<()> {
                         Value::Array(config),
                     ],
                     None,
-                ) if cmd == "load" || cmd == "loadWatchingSettings" => {
+                ) if matches!(
+                    cmd.as_str(),
+                    "load"
+                        | "loadWatchingSettings"
+                        | "loadWatchingRejections"
+                        | "loadWatchingSettingsAndRejections"
+                ) =>
+                {
+                    let watch_settings = matches!(
+                        cmd.as_str(),
+                        "loadWatchingSettings" | "loadWatchingSettingsAndRejections"
+                    );
+                    watch_rejections = matches!(
+                        cmd.as_str(),
+                        "loadWatchingRejections" | "loadWatchingSettingsAndRejections"
+                    );
                     let [
                         settings,
                         Value::Array(grants),
@@ -220,7 +265,7 @@ fn main() -> io::Result<()> {
                     let program = Program::compile_with_stack(source, COMPILE_STACK)?;
                     let mut loaded =
                         Plugin::load_with_settings(sandbox, &program, settings, &json!({}))?;
-                    if cmd == "loadWatchingSettings" {
+                    if watch_settings {
                         let mut baseline = loaded.settings_defaults()?;
                         if let (Some(defaults), Some(current)) =
                             (baseline.as_object_mut(), settings.as_object())
@@ -284,6 +329,7 @@ fn main() -> io::Result<()> {
             && let Some(p) = &mut plugin
         {
             publish_settings(p, &mut previous)?;
+            publish_rejections(p, watch_rejections, &mut pending_rejections)?;
         }
         let done = result.is_err() || args.len() == 1;
         let mut reply = json!({});
@@ -294,6 +340,9 @@ fn main() -> io::Result<()> {
                 reply = json!({"error":Error::Timeout.to_string(), "timeout": true})
             }
             Err(e) => reply["error"] = Value::String(e.to_string()),
+        }
+        if !watch_rejections && !pending_rejections.is_empty() {
+            reply["rejections"] = json!(std::mem::take(&mut pending_rejections));
         }
         if !done && let Some(p) = &mut plugin {
             let initial = subscriptions.is_none();
