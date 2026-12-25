@@ -248,23 +248,12 @@ impl Heap {
         out.put("{")?;
         out.parents.push(id);
         let mut first = true;
-        let mut indexed = Vec::new();
-        for field in &node.fields {
-            if field.key == *"toJSON" && self.callable(&field.value)? {
-                return Err(Stop::Callbacks);
-            }
-            if field.enumerable
-                && let Some(index) = array_index(&field.key)
-            {
-                indexed.push((index, field));
-            }
+        if let Some(hook) = node.fields.get("toJSON")
+            && self.callable(hook)?
+        {
+            return Err(Stop::Callbacks);
         }
-        indexed.sort_unstable_by_key(|(index, _)| *index);
-        let named = node
-            .fields
-            .iter()
-            .filter(|field| field.enumerable && array_index(&field.key).is_none());
-        for field in indexed.into_iter().map(|(_, field)| field).chain(named) {
+        for field in node.fields.listed() {
             if matches!(field.value, Value::Undefined) {
                 continue;
             }

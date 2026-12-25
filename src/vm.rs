@@ -819,9 +819,9 @@ impl Heap {
                             *budget = budget.checked_sub(MAP_BYTES).ok_or(Error::HeapLimit)?;
                         }
                         let mut map = serde_json::Map::new();
-                        for field in &node.fields {
+                        for field in node.fields.listed() {
                             let (key, item) = (&field.key, &field.value);
-                            if !field.enumerable || matches!(item, Value::Undefined) {
+                            if matches!(item, Value::Undefined) {
                                 continue;
                             }
                             *budget = budget.checked_sub(key.len()).ok_or(Error::HeapLimit)?;

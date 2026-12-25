@@ -213,7 +213,7 @@ fn json_conversion_is_charged_to_the_heap() {
     assert_eq!(
         vm.eval(r#"let e=''; try { JSON.parse('{"a":1} x') } catch(x) { e='caught' } e + JSON.stringify(JSON.parse(' {"b":[1,null,"x"],"a":{"c":1.5},"a":true} '))"#)
             .unwrap(),
-        Value::String(r#"caught{"a":true,"b":[1,null,"x"]}"#.into())
+        Value::String(r#"caught{"b":[1,null,"x"],"a":true}"#.into())
     );
 }
 

@@ -166,7 +166,6 @@ impl<'de> Visitor<'de> for Input<'_> {
                 .map_err(|e| self.fail(e))?;
             fields.insert(key, value, true);
         }
-        fields.sort();
         self.heap.node_mut(id).map_err(DeError::custom)?.fields = fields;
         Ok(Value::Ref(id))
     }

@@ -1,4 +1,4 @@
-use super::{Str, Value};
+use super::{Str, Value, array_index};
 
 const SCANNED: usize = 8;
 
@@ -89,6 +89,19 @@ impl Fields {
         self.entries.iter()
     }
 
+    pub fn listed(&self) -> impl Iterator<Item = &Field> {
+        let listed = self.entries.iter().filter(|field| field.enumerable);
+        let mut indexed: Vec<_> = listed
+            .clone()
+            .filter_map(|field| Some((array_index(&field.key)?, field)))
+            .collect();
+        indexed.sort_unstable_by_key(|(index, _)| *index);
+        indexed
+            .into_iter()
+            .map(|(_, field)| field)
+            .chain(listed.filter(|field| array_index(&field.key).is_none()))
+    }
+
     #[inline(always)]
     pub fn find<N: Name + ?Sized>(&self, name: &N) -> Option<usize> {
         if self.table.is_empty() {
@@ -172,12 +185,6 @@ impl Fields {
 
     pub fn retain(&mut self, keep: impl FnMut(&Field) -> bool) {
         self.entries.retain(keep);
-        self.index();
-    }
-
-    pub fn sort(&mut self) {
-        self.entries
-            .sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         self.index();
     }
 

@@ -22,7 +22,7 @@ fn raw_events_preserve_key_order_and_hook_isolation() {
     let data = br#"{"z":1,"b":[null,true,"hello\n",-2,2.5],"z":3,"a":{}}"#;
     assert_eq!(
         plugin.dispatch_raw("READY", data, true).unwrap(),
-        Some(json!([["a", "b", "z"],{"z":3,"b":[null,true,"hello\n",-2,2.5],"a":{}}]))
+        Some(json!([["z", "b", "a"],{"z":3,"b":[null,true,"hello\n",-2,2.5],"a":{}}]))
     );
 }
 

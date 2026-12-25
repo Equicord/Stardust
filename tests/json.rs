@@ -220,3 +220,45 @@ fn limits_hold() {
         );
     }
 }
+
+#[test]
+fn keys_keep_their_order() {
+    check(&[
+        (
+            "const o=JSON.parse('{\"b\":1,\"10\":1,\"a\":2,\"2\":1,\"b\":3,\"01\":1}'); Object.keys(o).join()+JSON.stringify(o)",
+            r#"2,10,b,a,01{"2":1,"10":1,"b":3,"a":2,"01":1}"#,
+        ),
+        (
+            "const o={}; for(let i=30;i>0;i--)o['k'+i]=i; Object.keys(JSON.parse(JSON.stringify(o))).join()===Object.keys(o).join() ? 'same' : 'differs'",
+            "same",
+        ),
+    ]);
+}
+
+#[test]
+fn keys_keep_their_order_across_the_host_boundary() {
+    let mut vm = Sandbox::new(Limits::default()).unwrap();
+    vm.register_json("host.echo", |args| {
+        assert_eq!(
+            args[0].to_string(),
+            r#"{"1":0,"3":0,"b":1,"a":{"d":1,"c":2}}"#
+        );
+        Ok(serde_json::from_str(r#"{"z":1,"y":{"n":1,"m":2},"4":1}"#).unwrap())
+    })
+    .unwrap();
+    assert_eq!(
+        vm.eval("const r=host.echo({b:1,3:0,a:{d:1,c:2},1:0}); Object.keys(r).join()+Object.keys(r.y).join()")
+            .unwrap(),
+        Value::String("4,z,yn,m".into())
+    );
+    for value in ["{f(){}}", "new Date(0)", "new Map()", "1n"] {
+        let mut vm = Sandbox::new(Limits::default()).unwrap();
+        vm.register_json("host.fail", |_| Ok(serde_json::Value::Null))
+            .unwrap();
+        let result = vm.eval(&format!("host.fail({value})"));
+        assert!(
+            matches!(result, Err(Error::Script(_))),
+            "{value}: {result:?}"
+        );
+    }
+}
