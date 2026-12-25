@@ -85,7 +85,7 @@ impl Heap {
                 self.put(0, "nextEntry", Value::Ref(f), false)?;
             }
         }
-        Ok(())
+        self.extra()
     }
 
     pub(super) fn builtin(
@@ -145,7 +145,7 @@ impl Heap {
             "ArrayBuffer" | "DataView" | "Uint8Array" | "Uint16Array" | "Uint32Array"
             | "Int32Array" => self.typed(method, args, fuel)?,
             "getUint8" | "getUint16" | "getUint32" | "setUint8" | "setUint16" | "setUint32"
-            | "set" | "subarray" => self.view_method(method, receiver, args, fuel)?,
+            | "set" | "subarray" | "fill" => self.view_method(method, receiver, args, fuel)?,
             "min" | "max" => {
                 let mut result = if method == "min" {
                     f64::INFINITY

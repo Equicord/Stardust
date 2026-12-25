@@ -29,7 +29,7 @@ pub(super) fn receiver(heap: &Heap, value: &Value) -> Result<usize, Error> {
     }
 }
 
-fn dense(heap: &mut Heap, value: &Value, fuel: &mut Range<u64>) -> Result<usize, Error> {
+pub(super) fn dense(heap: &mut Heap, value: &Value, fuel: &mut Range<u64>) -> Result<usize, Error> {
     let id = receiver(heap, value)?;
     let (node, array) = (heap.node(id)?, heap.array(id)?);
     let missing = array.len - array.items.len();
@@ -57,7 +57,7 @@ fn dense(heap: &mut Heap, value: &Value, fuel: &mut Range<u64>) -> Result<usize,
     Ok(id)
 }
 
-fn position(value: Option<&Value>, len: usize) -> Result<usize, Error> {
+pub(super) fn position(value: Option<&Value>, len: usize) -> Result<usize, Error> {
     let index = value.map_or(Ok(0.0), Value::number)?.trunc();
     Ok(if index < 0.0 {
         (len as f64 + index).max(0.0) as usize

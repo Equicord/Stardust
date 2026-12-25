@@ -138,9 +138,9 @@ impl Heap {
                 "setUint32",
             ]
         } else if view.name == "Uint8Array" {
-            &["set", "subarray", "toBase64"]
+            &["set", "subarray", "fill", "toBase64"]
         } else {
-            &["set", "subarray"]
+            &["set", "subarray", "fill"]
         };
         for method in methods {
             let f = self.alloc(Kind::Builtin(method))?;
@@ -226,20 +226,35 @@ impl Heap {
         let Kind::View(view) = self.node(*id)?.kind else {
             return Err(bounds());
         };
-        if method == "subarray" {
+        if matches!(method, "subarray" | "fill") {
             let relative = |arg: Option<&Value>, default: usize| -> Result<usize, Error> {
                 let Some(v) = arg.filter(|v| !matches!(v, Value::Undefined)) else {
                     return Ok(default);
                 };
-                let n = v.number()?.trunc() as isize;
+                let n = v
+                    .number()
+                    .map_err(|_| Error::Script("expected a number".into()))?
+                    .trunc() as isize;
                 Ok(if n < 0 {
                     view.len().saturating_sub(n.unsigned_abs())
                 } else {
                     (n as usize).min(view.len())
                 })
             };
-            let start = relative(args.first(), 0)?;
-            let end = relative(args.get(1), view.len())?;
+            let at = usize::from(method == "fill");
+            let start = relative(args.get(at), 0)?;
+            let end = relative(args.get(at + 1), view.len())?;
+            if method == "fill" {
+                let value = args.first().unwrap_or(&Value::Undefined);
+                let value = value
+                    .number()
+                    .map_err(|_| Error::Script("expected a number".into()))?;
+                super::collections::spend(fuel, end.saturating_sub(start))?;
+                for i in start..end {
+                    view.set(self, i, &Value::Number(value))?
+                }
+                return Ok(receiver.clone());
+            }
             let w = width(view.name);
             return self.view(View {
                 start: view.start + start * w,

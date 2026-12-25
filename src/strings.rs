@@ -21,6 +21,9 @@ pub(super) const METHODS: &[&str] = &[
     "replaceAll",
     "charAt",
     "charCodeAt",
+    "codePointAt",
+    "toLocaleLowerCase",
+    "toLocaleUpperCase",
     "at",
     "repeat",
     "padStart",
@@ -46,7 +49,7 @@ fn boundary(text: &str, units: usize) -> (usize, bool) {
     (text.len(), offset == units)
 }
 
-fn whitespace(c: char) -> bool {
+pub(super) fn whitespace(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
@@ -90,6 +93,36 @@ impl Heap {
             }
             "toLowerCase" => s.to_lowercase(),
             "toUpperCase" => s.to_uppercase(),
+            "toLocaleLowerCase" | "toLocaleUpperCase" => {
+                match arg(0) {
+                    Value::Undefined => {}
+                    Value::String(locale) if matches!(locale.as_str(), "en" | "en-US") => {}
+                    _ => return Err(Error::Script("unsupported locale".into())),
+                }
+                if method == "toLocaleLowerCase" {
+                    s.to_lowercase()
+                } else {
+                    s.to_uppercase()
+                }
+            }
+            "codePointAt" => {
+                let index = arg(0)
+                    .number()
+                    .map_err(|err| match err {
+                        Error::Unsupported(s) => Error::Script(s),
+                        err => err,
+                    })?
+                    .trunc();
+                if index < 0. {
+                    return Ok(Value::Undefined);
+                }
+                let units = s.encode_utf16().skip(index as usize);
+                return Ok(match char::decode_utf16(units).next() {
+                    None => Value::Undefined,
+                    Some(Ok(ch)) => Value::Number(u32::from(ch).into()),
+                    Some(Err(err)) => Value::Number(err.unpaired_surrogate().into()),
+                });
+            }
             "charCodeAt" | "charAt" | "at" => {
                 let raw = arg(0).number()?.trunc();
                 let index = if method == "at" && raw < 0. {

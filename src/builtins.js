@@ -285,6 +285,34 @@ const readDescriptor = function (descriptor) {
 Object.defineProperty = function (target, key, descriptor) {
     return defineField(target, key, readDescriptor(descriptor));
 };
+Object.assign = function (target, ...sources) {
+    if (target === null || typeof target !== "object" && typeof target !== "function") {
+        throw new Error("expected object");
+    }
+    for (let source of sources) {
+        if (typeof source === "string") {
+            const chars = [...source];
+            if (chars.length !== source.length) throw new Error("unpaired surrogate");
+            source = chars;
+        }
+        if (source === null || typeof source !== "object" && typeof source !== "function") continue;
+        for (const key of Object.keys(source)) target[key] = source[key];
+    }
+    return target;
+};
+Object.create = function (proto, fields) {
+    if (proto !== null) throw new Error("only a null prototype is supported");
+    const obj = {};
+    if (fields !== undefined) {
+        if (fields === null || typeof fields === "string" && fields.length) {
+            throw new Error("expected object");
+        }
+        if (typeof fields === "object" || typeof fields === "function") {
+            for (const key of Object.keys(fields)) Object.defineProperty(obj, key, fields[key]);
+        }
+    }
+    return obj;
+};
 Object.entries = function (source) {
     return Object.keys(source).map(key => [key, source[key]]);
 };
@@ -292,8 +320,13 @@ Object.values = function (source) {
     return Object.keys(source).map(key => source[key]);
 };
 Object.fromEntries = function (entries) {
-    const obj={};
-    for(const pair of entries) obj[pair[0]]=pair[1];
+    const obj = {};
+    for (const pair of entries) {
+        if (pair === null || typeof pair !== "object" && typeof pair !== "function") {
+            throw new Error("expected entry object");
+        }
+        obj[pair[0]] = pair[1];
+    }
     return obj;
 };
 

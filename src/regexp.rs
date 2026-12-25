@@ -293,13 +293,20 @@ impl Heap {
         let (Some(m), Some(captures)) = (found, captures) else {
             return Ok(Value::Null);
         };
+        let index = input[..m.start()].encode_utf16().count();
+        let result = self.match_result(&regex, &captures, index)?;
+        self.put(result, "input", Value::String(input.into()), true)?;
+        Ok(Value::Ref(result))
+    }
+
+    pub(super) fn match_result(
+        &mut self,
+        regex: &regex::Regex,
+        captures: &regex::Captures,
+        index: usize,
+    ) -> Result<usize, Error> {
         let result = self.alloc(Kind::Array(Array::default()))?;
-        self.put(
-            result,
-            "index",
-            Value::Number(input[..m.start()].encode_utf16().count() as f64),
-            true,
-        )?;
+        self.put(result, "index", Value::Number(index as f64), true)?;
         let mut groups = Value::Undefined;
         for (i, name) in regex.capture_names().enumerate() {
             let value = captures
@@ -316,7 +323,6 @@ impl Heap {
             self.put_item(result, i, value)?;
         }
         self.put(result, "groups", groups, true)?;
-        self.put(result, "input", Value::String(input.into()), true)?;
-        Ok(Value::Ref(result))
+        Ok(result)
     }
 }

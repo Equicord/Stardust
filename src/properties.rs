@@ -3,7 +3,7 @@ use std::ops::Range;
 
 type Accessor = (Option<usize>, Option<usize>);
 
-fn same(a: &Value, b: &Value) -> bool {
+pub(super) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
             a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())

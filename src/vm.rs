@@ -18,6 +18,8 @@ mod buffers;
 mod collections;
 #[path = "date.rs"]
 mod date;
+#[path = "extra.rs"]
+mod extra;
 #[path = "fields.rs"]
 mod fields;
 #[path = "globals.rs"]
@@ -1285,6 +1287,7 @@ impl Sandbox {
         let proto = vm.heap.prototypes[ARRAY];
         let natives = arrays::METHODS
             .iter()
+            .chain(extra::ARRAY)
             .map(|(name, native)| (*name, Kind::Native(*native, None)));
         let loops = loops::METHODS
             .iter()
