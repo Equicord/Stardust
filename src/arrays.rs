@@ -156,7 +156,7 @@ fn splice(
     heap.new_array(removed)
 }
 
-fn concat(
+pub(super) fn concat(
     heap: &mut Heap,
     this: &Value,
     args: &[Value],
@@ -301,7 +301,7 @@ fn reverse(
     Ok(this.clone())
 }
 
-fn flat(
+pub(super) fn flat(
     heap: &mut Heap,
     this: &Value,
     args: &[Value],
@@ -323,12 +323,17 @@ fn flat(
         let Some(value) = item.clone() else {
             continue;
         };
-        if open.len() as f64 <= depth && receiver(heap, &value).is_ok() {
-            if open.len() == NESTED {
-                return Err(Error::StackLimit);
+        if open.len() as f64 <= depth {
+            if heap.is_proxy(&value)? {
+                return Ok(Value::Undefined);
             }
-            open.push((dense(heap, &value, fuel)?, 0));
-            continue;
+            if receiver(heap, &value).is_ok() {
+                if open.len() == NESTED {
+                    return Err(Error::StackLimit);
+                }
+                open.push((dense(heap, &value, fuel)?, 0));
+                continue;
+            }
         }
         if out.len() >= heap.remaining / ITEM_BYTES {
             return Err(Error::HeapLimit);

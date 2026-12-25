@@ -93,7 +93,11 @@ impl Heap {
         let Value::Ref(id) = source else {
             return Ok(false);
         };
-        let fields = &self.node(*id)?.fields;
+        let node = self.node(*id)?;
+        if matches!(node.kind, Kind::Proxy(..)) {
+            return Ok(true);
+        }
+        let fields = &node.fields;
         spend(fuel, fields.len() / 8)?;
         for field in fields {
             if !field.mutable && field.enumerable && self.accessor(&field.value)?.is_some() {

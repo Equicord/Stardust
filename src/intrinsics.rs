@@ -371,9 +371,7 @@ impl Heap {
                     .into(),
                 _ => return Err(Error::Script("invalid BigInt".into())),
             }),
-            "isArray" => Value::Bool(
-                matches!(arg,Value::Ref(id) if matches!(self.node(*id)?.kind,Kind::Array(_))),
-            ),
+            "isArray" => Value::Bool(self.is_array(arg, fuel)?),
             "isInteger" => Value::Bool(matches!(arg,Value::Number(n) if n.fract()==0.0)),
             "isFinite" => Value::Bool(matches!(arg,Value::Number(n) if n.is_finite())),
             "isNaN" => Value::Bool(matches!(arg,Value::Number(n) if n.is_nan())),

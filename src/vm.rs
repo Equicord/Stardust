@@ -34,6 +34,8 @@ mod loops;
 mod maps;
 #[path = "properties.rs"]
 mod properties;
+#[path = "proxy.rs"]
+mod proxy;
 #[path = "regexp.rs"]
 mod regexp;
 #[path = "remove.rs"]
@@ -701,6 +703,9 @@ impl Heap {
             {
                 "function"
             }
+            Value::Ref(id) if matches!(self.node(*id)?.kind, Kind::Proxy(..)) => {
+                return self.proxy_type_of(*id);
+            }
             Value::Ref(_) | Value::Bytes(_) | Value::Null => "object",
             Value::Undefined => "undefined",
             Value::Bool(_) => "boolean",
@@ -1199,14 +1204,13 @@ impl Sandbox {
         heap.put(object, "freeze", Value::Ref(freeze), false)?;
         let keys = heap.alloc(Kind::Keys)?;
         heap.put(object, "keys", Value::Ref(keys), false)?;
-        for (parent, name, native) in [
-            (global, "defineField", properties::define as Native),
-            (object, "hasOwn", properties::has_own),
-        ] {
-            let func = heap.alloc(Kind::Native(native, None))?;
-            heap.put(parent, name, Value::Ref(func), false)?;
-        }
-        for (name, native) in accessors::HELPERS.iter().chain(remove::HELPERS) {
+        let func = heap.alloc(Kind::Native(properties::define, None))?;
+        heap.put(global, "defineField", Value::Ref(func), false)?;
+        for (name, native) in accessors::HELPERS
+            .iter()
+            .chain(remove::HELPERS)
+            .chain(proxy::HELPERS)
+        {
             let func = heap.alloc(Kind::Native(*native, None))?;
             heap.put(global, *name, Value::Ref(func), false)?;
         }
@@ -1278,6 +1282,7 @@ impl Sandbox {
             let fields = &mut vm.heap.node_mut(proto)?.fields;
             fields.insert(name.into(), Value::Ref(id), false);
         }
+        vm.heap.attach_array_fallbacks()?;
         vm.heap.seal()?;
         Ok(vm.heap)
     }
@@ -2234,6 +2239,16 @@ impl Sandbox {
                                         ));
                                     };
                                     let key = left.into_text()?;
+                                    if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
+                                        let next = self.helper(
+                                            "proxyHas",
+                                            &[right, Value::String(key)],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
                                     Value::Bool(
                                         self.heap.has(id, &key)?
                                             || !matches!(
@@ -2275,6 +2290,15 @@ impl Sandbox {
                                 }
                             }
                             Op::Keys => match pop(&mut stack)? {
+                                Value::Ref(id)
+                                    if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) =>
+                                {
+                                    let next =
+                                        self.helper("proxyKeys", &[Value::Ref(id)], &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 Value::Ref(id) => self.heap.keys(id, false)?,
                                 Value::Null | Value::Undefined => {
                                     let empty = self.heap.alloc(Kind::Object)?;
@@ -2286,6 +2310,12 @@ impl Sandbox {
                             },
                             Op::Iterate => {
                                 let source = pop(&mut stack)?;
+                                if self.heap.is_proxy(&source)? {
+                                    let next = self.helper("proxyValues", &[source], &mut stack)?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 if let Value::Ref(id) = source
                                     && matches!(self.heap.node(id)?.kind, Kind::Map(_))
                                 {
@@ -2531,29 +2561,21 @@ impl Sandbox {
                                     self.heap.put(id, key, Value::Ref(proto), true)?;
                                 }
 
-                                let value = if let Value::Ref(id) = *receiver
-                                    && let Kind::Proxy(target, traps) = self.heap.node(id)?.kind
-                                {
-                                    let handler = Value::Ref(traps);
-                                    if let Value::Ref(func) = self.heap.get(&handler, "get")? {
-                                        let next = self.frame(
-                                            func,
-                                            handler,
-                                            &[
-                                                Value::Ref(target),
-                                                Value::String(key.clone()),
-                                                receiver.clone(),
-                                            ],
-                                            &mut stack,
-                                        )?;
-                                        frame.pc = pc;
-                                        callers.push(std::mem::replace(&mut frame, next));
-                                        continue 'frame;
-                                    }
-                                    self.heap.get(&Value::Ref(target), key)?
-                                } else {
-                                    self.heap.get(receiver, key)?
-                                };
+                                if self.heap.is_proxy(receiver)? {
+                                    let next = self.helper(
+                                        "proxyGet",
+                                        &[
+                                            receiver.clone(),
+                                            Value::String(key.clone()),
+                                            receiver.clone(),
+                                        ],
+                                        &mut stack,
+                                    )?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
+                                let value = self.heap.get(receiver, key)?;
                                 if let Value::Ref(id) = value
                                     && let Kind::Getter(get, _) = self.heap.node(id)?.kind
                                 {
@@ -2596,7 +2618,14 @@ impl Sandbox {
                                     return Err(Error::Script("expected object".into()));
                                 };
                                 if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
-                                    return Err(Error::Unsupported("proxy write".into()));
+                                    let next = self.helper(
+                                        "applySet",
+                                        &[Value::Ref(id), Value::String(key), value],
+                                        &mut stack,
+                                    )?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
                                 }
                                 if key == "length"
                                     && matches!(self.heap.node(id)?.kind, Kind::Array(_))
@@ -2888,12 +2917,59 @@ impl Sandbox {
                                         }
                                         result
                                     }
-                                    Kind::Builtin(method) => {
-                                        self.heap.builtin(method, &receiver, &args, fuel)?
+                                    Kind::Builtin(method)
+                                        if matches!(
+                                            *method,
+                                            "Uint8Array"
+                                                | "Uint16Array"
+                                                | "Uint32Array"
+                                                | "Int32Array"
+                                        ) && let Some(arg) = args.first()
+                                            && self.heap.is_proxy(arg)? =>
+                                    {
+                                        let next = self.helper(
+                                            "proxyTyped",
+                                            &[Value::Ref(id), arg.clone()],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
                                     }
-                                    Kind::Native(_, Some(fallback))
-                                    | Kind::Loop(_, _, Some(fallback))
-                                        if !matches!(&receiver, Value::Ref(target) if matches!(&self.heap.node(*target)?.kind, Kind::Array(array) if array.len > 0 || matches!(self.heap.node(id)?.kind, Kind::Native(..)))) =>
+                                    Kind::Builtin(method) => {
+                                        let method = *method;
+                                        match self.heap.builtin(method, &receiver, &args, fuel) {
+                                            Ok(value) => value,
+                                            Err(Error::Script(_))
+                                                if method == "stringify"
+                                                    && let Some(arg) = args.first()
+                                                    && self.heap.contains_proxy(arg, fuel)? =>
+                                            {
+                                                let next = self.helper(
+                                                    "proxyStringify",
+                                                    std::slice::from_ref(arg),
+                                                    &mut stack,
+                                                )?;
+                                                frame.pc = pc;
+                                                callers.push(std::mem::replace(&mut frame, next));
+                                                continue 'frame;
+                                            }
+                                            Err(error) => return Err(error),
+                                        }
+                                    }
+                                    Kind::Native(native, Some(fallback))
+                                        if !matches!(&receiver, Value::Ref(target) if matches!(self.heap.node(*target)?.kind, Kind::Array(_)))
+                                            || self
+                                                .heap
+                                                .needs_proxy_fallback(*native, &args)? =>
+                                    {
+                                        let next =
+                                            self.frame(*fallback, receiver, &args, &mut stack)?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
+                                    }
+                                    Kind::Loop(_, _, Some(fallback)) if !matches!(&receiver, Value::Ref(target) if matches!(&self.heap.node(*target)?.kind, Kind::Array(array) if array.len > 0)) =>
                                     {
                                         let next =
                                             self.frame(*fallback, receiver, &args, &mut stack)?;
@@ -2917,8 +2993,33 @@ impl Sandbox {
                                         callers.push(std::mem::replace(&mut frame, next));
                                         continue 'frame;
                                     }
-                                    Kind::Native(native, _) => {
-                                        native(&mut self.heap, &receiver, &args, fuel)?
+                                    Kind::Native(native, fallback) => {
+                                        let (native, fallback) = (*native, *fallback);
+                                        if let Some(helper) =
+                                            self.heap.proxy_native(native, &args)?
+                                        {
+                                            let next = self.helper(
+                                                helper,
+                                                &[args[0].clone()],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        let result =
+                                            native(&mut self.heap, &receiver, &args, fuel)?;
+                                        if let Some(fallback) = fallback
+                                            && result == Value::Undefined
+                                            && std::ptr::fn_addr_eq(native, arrays::flat as Native)
+                                        {
+                                            let next =
+                                                self.frame(fallback, receiver, &args, &mut stack)?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
+                                        result
                                     }
                                     Kind::Host(callback) => {
                                         let mut remaining = self.heap.remaining;
@@ -2959,6 +3060,16 @@ impl Sandbox {
                                         let Some(Value::Ref(obj)) = args.first() else {
                                             return Err(Error::Script("expected object".into()));
                                         };
+                                        if matches!(self.heap.node(*obj)?.kind, Kind::Proxy(..)) {
+                                            let next = self.helper(
+                                                "proxyKeys",
+                                                &[Value::Ref(*obj)],
+                                                &mut stack,
+                                            )?;
+                                            frame.pc = pc;
+                                            callers.push(std::mem::replace(&mut frame, next));
+                                            continue 'frame;
+                                        }
                                         self.heap.keys(*obj, false)?
                                     }
                                     Kind::Freeze => {
@@ -3027,6 +3138,19 @@ impl Sandbox {
                                         }
                                         self.plugin = Some(*object);
                                         Value::Ref(*object)
+                                    }
+                                    Kind::Proxy(..) if self.heap.proxy_callable(id, fuel)? => {
+                                        let list = self
+                                            .heap
+                                            .new_array(args.drain(..).map(Some).collect())?;
+                                        let next = self.helper(
+                                            "proxyApply",
+                                            &[Value::Ref(id), receiver, list],
+                                            &mut stack,
+                                        )?;
+                                        frame.pc = pc;
+                                        callers.push(std::mem::replace(&mut frame, next));
+                                        continue 'frame;
                                     }
                                     Kind::Closure(..) => {
                                         let next = self.frame(id, receiver, &args, &mut stack)?;
