@@ -737,33 +737,49 @@ impl Compiler {
             Some(E::Identifier(id)) if id.name == "Error" => true,
             _ => return Err(unsupported("class inheritance")),
         };
+        let initialized = class.body.body.iter().any(|member| match member {
+            Element::PropertyDefinition(field) => field.r#static,
+            Element::StaticBlock(_) => true,
+            _ => false,
+        });
+        let name = class
+            .id
+            .as_ref()
+            .filter(|_| initialized || !class.is_declaration());
+        if name.is_some() {
+            self.code.push(Op::Enter(0));
+        }
+        let dynamic = class.body.body.iter().any(|member| {
+            matches!(member, Element::MethodDefinition(m) if !m.r#static
+                && (m.key.is_computed() || matches!(m.kind, Method::Get | Method::Set)))
+        });
+        if dynamic {
+            self.objects.push(Box::default());
+            self.code.push(Op::Object(self.objects.len() - 1));
+        }
         let mut constructor = None;
         let mut keys = Vec::new();
         for member in &class.body.body {
             match member {
-                Element::MethodDefinition(m)
-                    if !m.r#static && !m.key.is_computed() && m.kind == Method::Constructor =>
-                {
+                Element::MethodDefinition(m) if m.kind == Method::Constructor => {
                     constructor = Some(&m.value);
                 }
-                Element::MethodDefinition(m)
-                    if !m.r#static && !m.key.is_computed() && m.kind == Method::Method =>
-                {
-                    let key = m
-                        .key
-                        .static_name()
-                        .and_then(|s| s.as_str().map(|name| self.strings.intern(name)))
-                        .ok_or_else(|| unsupported("method name"))?;
-                    keys.push(key);
+                Element::MethodDefinition(m) if m.r#static => {}
+                Element::MethodDefinition(m) if dynamic => self.method(m)?,
+                Element::MethodDefinition(m) => {
+                    keys.push(self.static_key(&m.key)?);
                     self.function(&m.value)?;
                 }
                 Element::PropertyDefinition(field)
-                    if !field.r#static && !field.key.is_computed() => {}
+                    if field.r#static || !field.key.is_computed() => {}
+                Element::StaticBlock(_) => {}
                 _ => return Err(unsupported("class member")),
             }
         }
-        self.objects.push(keys.into());
-        self.code.push(Op::Object(self.objects.len() - 1));
+        if !dynamic {
+            self.objects.push(keys.into());
+            self.code.push(Op::Object(self.objects.len() - 1));
+        }
         let body = constructor
             .and_then(|f| f.body.as_ref())
             .map_or(&[][..], |b| b.statements.as_slice());
@@ -773,9 +789,62 @@ impl Compiler {
             None,
             false,
             false,
-            Some(class),
+            Some((class, false)),
         )?;
         self.code.push(Op::Class(error));
+        if let Some(id) = name {
+            let name = self.strings.intern(id.name.as_str());
+            self.code.extend([Op::Dup(0), Op::Declare(name, false)]);
+        }
+        for member in &class.body.body {
+            if let Element::MethodDefinition(m) = member
+                && m.r#static
+            {
+                self.method(m)?;
+            }
+        }
+        if initialized {
+            self.code.push(Op::Dup(0));
+            self.closure(None, &[], None, false, false, Some((class, true)))?;
+            self.code.extend([Op::Invoke(0), Op::Pop]);
+        }
+        if name.is_some() {
+            self.code.push(Op::Leave);
+        }
+        Ok(())
+    }
+
+    fn method(&mut self, method: &ast::MethodDefinition<'_>) -> Result<()> {
+        self.code.push(Op::Dup(0));
+        self.member_key(&method.key)?;
+        self.function(&method.value)?;
+        self.code.push(match method.kind {
+            ast::MethodDefinitionKind::Get => Op::Getter(false),
+            ast::MethodDefinitionKind::Set => Op::Setter(false),
+            _ => Op::Define(false),
+        });
+        Ok(())
+    }
+
+    fn static_key(&mut self, key: &ast::PropertyKey<'_>) -> Result<usize> {
+        let name = key
+            .static_name()
+            .ok_or_else(|| unsupported("computed property"))?;
+        let name = name
+            .as_str()
+            .ok_or_else(|| unsupported("unpaired surrogate"))?;
+        Ok(self.strings.intern(name))
+    }
+
+    fn member_key(&mut self, key: &ast::PropertyKey<'_>) -> Result<()> {
+        if key.is_computed() {
+            return self.expr(
+                key.as_expression()
+                    .ok_or_else(|| unsupported("computed key"))?,
+            );
+        }
+        let key = self.static_key(key)?;
+        self.code.push(Op::String(key));
         Ok(())
     }
 
@@ -786,7 +855,7 @@ impl Compiler {
         expression: Option<&E<'_>>,
         arrow: bool,
         is_async: bool,
-        class: Option<&ast::Class<'_>>,
+        class: Option<(&ast::Class<'_>, bool)>,
     ) -> Result<()> {
         if self.depth >= 64 {
             return Err(unsupported("nesting depth"));
@@ -830,8 +899,8 @@ impl Compiler {
         if !self.code.is_empty() {
             self.code.push(Op::Enter(0));
         }
-        if let Some(class) = class {
-            if class.heritage.is_some() {
+        if let Some((class, statics)) = class {
+            if class.heritage.is_some() && !statics {
                 let Some((S::ExpressionStatement(stmt), tail)) = body.split_first() else {
                     return Err(unsupported("Error constructor"));
                 };
@@ -864,22 +933,26 @@ impl Compiler {
                 body = tail;
             }
             for member in &class.body.body {
-                let ast::ClassElement::PropertyDefinition(field) = member else {
-                    continue;
+                let field = match member {
+                    ast::ClassElement::PropertyDefinition(field) if field.r#static == statics => {
+                        field
+                    }
+                    ast::ClassElement::StaticBlock(block) if statics => {
+                        self.code.push(Op::Enter(0));
+                        self.statements(&block.body)?;
+                        self.code.push(Op::Leave);
+                        continue;
+                    }
+                    _ => continue,
                 };
-                let key = field
-                    .key
-                    .static_name()
-                    .and_then(|s| s.as_str().map(|name| self.strings.intern(name)))
-                    .ok_or_else(|| unsupported("field name"))?;
-                self.code
-                    .extend([Op::Load(self.strings.intern("this")), Op::String(key)]);
+                self.code.push(Op::Load(self.strings.intern("this")));
+                self.member_key(&field.key)?;
                 if let Some(value) = &field.value {
                     self.expr(value)?
                 } else {
                     self.code.push(Op::Undefined)
                 }
-                self.code.extend([Op::Set, Op::Pop]);
+                self.code.push(Op::Define(true));
             }
             self.statements(body)?;
             self.code.push(Op::Load(self.strings.intern("this")));
@@ -1138,7 +1211,7 @@ impl Compiler {
                 let dynamic = v.properties.iter().any(|item| match item {
                     ast::ObjectPropertyKind::SpreadProperty(_) => true,
                     ast::ObjectPropertyKind::ObjectProperty(p) => {
-                        p.key.is_computed() || p.kind == ast::PropertyKind::Get
+                        p.key.is_computed() || p.kind != ast::PropertyKind::Init
                     }
                 });
                 if dynamic {
@@ -1154,43 +1227,19 @@ impl Compiler {
                         }
                         ast::ObjectPropertyKind::ObjectProperty(p) => p,
                     };
-                    if p.kind == ast::PropertyKind::Set {
-                        return Err(unsupported("accessor"));
-                    }
                     if dynamic {
                         self.code.push(Op::Dup(0));
-                    }
-                    if p.key.is_computed() {
-                        self.expr(
-                            p.key
-                                .as_expression()
-                                .ok_or_else(|| unsupported("computed key"))?,
-                        )?;
+                        self.member_key(&p.key)?;
                     } else {
-                        let key = p
-                            .key
-                            .static_name()
-                            .ok_or_else(|| unsupported("computed property"))?;
-                        let key = self.strings.intern(
-                            key.as_str()
-                                .ok_or_else(|| unsupported("unpaired surrogate"))?,
-                        );
-                        if dynamic {
-                            self.code.push(Op::String(key));
-                        } else {
-                            keys.push(key);
-                        }
+                        keys.push(self.static_key(&p.key)?);
                     }
                     self.expr(&p.value)?;
                     if dynamic {
-                        self.code.extend([
-                            if p.kind == ast::PropertyKind::Get {
-                                Op::Getter
-                            } else {
-                                Op::Set
-                            },
-                            Op::Pop,
-                        ]);
+                        self.code.push(match p.kind {
+                            ast::PropertyKind::Get => Op::Getter(true),
+                            ast::PropertyKind::Set => Op::Setter(true),
+                            ast::PropertyKind::Init => Op::Define(true),
+                        });
                     }
                 }
                 if dynamic {

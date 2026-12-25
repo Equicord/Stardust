@@ -2,21 +2,29 @@ use serde_json::json;
 use stardust::{Error, Limits, Plugin, Program, Sandbox, Value};
 
 const HELPERS: &[&str] = &[
+    "accessorOf",
     "applyDelete",
     "applyGetter",
     "applyReplacements",
     "applySetter",
     "arrayFrom",
+    "canWrite",
     "checkLocale",
+    "copyProperties",
+    "defineKey",
     "defineField",
     "deleteKey",
+    "describeField",
+    "fieldNames",
     "fireTimer",
     "nextEntry",
     "proxyParts",
     "proxyTrap",
+    "readDescriptor",
     "refuse",
     "removeField",
     "runExecutor",
+    "setKey",
     "typeofGlobal",
 ];
 

@@ -217,13 +217,16 @@ Uint8Array.from = Uint16Array.from = Uint32Array.from = Int32Array.from = functi
     if (visit) for (let i = 0; i < source.length; i++) source[i] = visit(source[i], i);
     return new this(source);
 };
-Object.defineProperty = function (target, key, descriptor) {
+const readDescriptor = function (descriptor) {
     const fields = {};
     for (const name of ["enumerable", "configurable", "value", "writable", "get", "set"]) {
         const value = descriptor[name];
         if (value !== undefined || name in descriptor) fields[name] = value;
     }
-    return defineField(target, key, fields);
+    return fields;
+};
+Object.defineProperty = function (target, key, descriptor) {
+    return defineField(target, key, readDescriptor(descriptor));
 };
 Object.entries = function (source) {
     return Object.keys(source).map(key => [key, source[key]]);

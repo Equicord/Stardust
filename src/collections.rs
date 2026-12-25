@@ -104,7 +104,7 @@ impl Heap {
                 }
                 for key in keys {
                     let value = self.get(source, &key)?;
-                    self.put(*target, &key, value, true)?;
+                    self.member(&super::Op::Define(true), *target, &key, value)?;
                 }
             }
             Value::Bytes(bytes) => {

@@ -1,4 +1,4 @@
-use super::{Error, FIELD_BYTES, Heap, Kind, Name, Str, Value, array_index, freed, payload};
+use super::{Error, FIELD_BYTES, Heap, Kind, Str, Value, array_index, freed, payload};
 use std::ops::Range;
 
 type Accessor = (Option<usize>, Option<usize>);
@@ -13,7 +13,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 impl Heap {
-    fn accessor(&self, value: &Value) -> Result<Option<Accessor>, Error> {
+    pub(super) fn accessor(&self, value: &Value) -> Result<Option<Accessor>, Error> {
         if let Value::Ref(id) = value
             && let Kind::Getter(get, set) = self.node(*id)?.kind
         {
@@ -22,13 +22,13 @@ impl Heap {
         Ok(None)
     }
 
-    pub(super) fn setter<N: Name + ?Sized>(
-        &self,
-        id: usize,
-        key: &N,
-    ) -> Result<Option<usize>, Error> {
+    pub(super) fn setter(&self, id: usize, key: &Str) -> Result<Option<usize>, Error> {
         let fields = &self.node(id)?.fields;
-        match fields.find(key).and_then(|index| fields.at(index)) {
+        let field = match fields.find(key) {
+            Some(index) => fields.at(index),
+            None => self.inherited(id, key)?,
+        };
+        match field {
             Some(field) if !field.mutable => {
                 Ok(self.accessor(&field.value)?.and_then(|(_, set)| set))
             }
@@ -54,7 +54,7 @@ pub(super) fn define(
     args: &[Value],
     _: &mut Range<u64>,
 ) -> Result<Value, Error> {
-    let [Value::Ref(id), key, Value::Ref(descriptor)] = args else {
+    let [Value::Ref(id), key, Value::Ref(descriptor), quiet @ ..] = args else {
         return Err(Error::Script("expected object".into()));
     };
     let id = *id;
@@ -130,6 +130,9 @@ pub(super) fn define(
                 }
         }
     };
+    if !allowed && !quiet.is_empty() {
+        return Ok(Value::Bool(false));
+    }
     if !allowed {
         return Err(Error::Script(format!("cannot define {key}")));
     }

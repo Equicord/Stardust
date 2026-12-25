@@ -8,6 +8,8 @@ use serde_json::Value as Json;
 
 use std::cell::Cell;
 use std::rc::Rc;
+#[path = "accessors.rs"]
+mod accessors;
 #[path = "arrays.rs"]
 mod arrays;
 #[path = "buffers.rs"]
@@ -512,7 +514,7 @@ impl Heap {
         Value::Ref(self.prototypes[builtin])
     }
 
-    fn keys(&mut self, obj: usize) -> Result<Value, Error> {
+    fn keys(&mut self, obj: usize, hidden: bool) -> Result<Value, Error> {
         let node = self.node(obj)?;
         let mut keys = Vec::with_capacity(node.fields.len());
         if let Kind::Array(array) = &node.kind {
@@ -524,12 +526,15 @@ impl Heap {
                     .filter(|i| array.items[*i].is_some())
                     .map(|i| Str::from(i.to_string())),
             );
+            if hidden {
+                keys.push("length".into());
+            }
         }
         let named = keys.len();
         keys.extend(
             node.fields
                 .iter()
-                .filter(|field| field.enumerable)
+                .filter(|field| hidden || field.enumerable)
                 .map(|field| field.key.clone()),
         );
         if keys[named..].iter().any(|key| array_index(key).is_some()) {
@@ -1201,7 +1206,7 @@ impl Sandbox {
             let func = heap.alloc(Kind::Native(native, None))?;
             heap.put(parent, name, Value::Ref(func), false)?;
         }
-        for (name, native) in remove::HELPERS {
+        for (name, native) in accessors::HELPERS.iter().chain(remove::HELPERS) {
             let func = heap.alloc(Kind::Native(*native, None))?;
             heap.put(global, *name, Value::Ref(func), false)?;
         }
@@ -2270,10 +2275,10 @@ impl Sandbox {
                                 }
                             }
                             Op::Keys => match pop(&mut stack)? {
-                                Value::Ref(id) => self.heap.keys(id)?,
+                                Value::Ref(id) => self.heap.keys(id, false)?,
                                 Value::Null | Value::Undefined => {
                                     let empty = self.heap.alloc(Kind::Object)?;
-                                    self.heap.keys(empty)?
+                                    self.heap.keys(empty, false)?
                                 }
                                 _ => {
                                     return Err(Error::Unsupported("primitive enumeration".into()));
@@ -2559,10 +2564,9 @@ impl Sandbox {
                                 }
                                 value
                             }
-                            Op::Getter | Op::Set => {
-                                if matches!(op, Op::Set)
-                                    && let [.., Value::Ref(id), Value::Number(index), value] =
-                                        stack.as_slice()
+                            Op::Set => {
+                                if let [.., Value::Ref(id), Value::Number(index), value] =
+                                    stack.as_slice()
                                     && *index as u32 as f64 == *index
                                     && *index < u32::MAX as f64
                                     && matches!(self.heap.node(*id)?.kind, Kind::Array(_))
@@ -2573,9 +2577,8 @@ impl Sandbox {
                                     *stack.last_mut().ok_or(Error::InvalidBytecode)? = value;
                                     continue;
                                 }
-                                if matches!(op, Op::Set)
-                                    && let [.., Value::Ref(id), Value::String(key), value] =
-                                        stack.as_slice()
+                                if let [.., Value::Ref(id), Value::String(key), value] =
+                                    stack.as_slice()
                                     && matches!(self.heap.node(*id)?.kind, Kind::Object)
                                 {
                                     let result = self.heap.put_field(*id, key, value.clone(), true);
@@ -2595,78 +2598,71 @@ impl Sandbox {
                                 if matches!(self.heap.node(id)?.kind, Kind::Proxy(..)) {
                                     return Err(Error::Unsupported("proxy write".into()));
                                 }
-                                if matches!(op, Op::Getter) {
-                                    let Value::Ref(func) = value else {
-                                        return Err(Error::InvalidBytecode);
-                                    };
-                                    let getter = self.heap.alloc(Kind::Getter(Some(func), None))?;
-                                    self.heap.put(id, &key, Value::Ref(getter), false)?;
-                                    self.heap.node_mut(id)?.fields.configure(&key, true, true);
-                                } else {
-                                    if key == "length"
-                                        && matches!(self.heap.node(id)?.kind, Kind::Array(_))
+                                if key == "length"
+                                    && matches!(self.heap.node(id)?.kind, Kind::Array(_))
+                                {
+                                    let len = value.number()?;
+                                    if len.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&len)
                                     {
-                                        let len = value.number()?;
-                                        if len.fract() != 0.
-                                            || !(0.0..=u32::MAX as f64).contains(&len)
-                                        {
-                                            return Err(Error::Script(
-                                                "invalid array length".into(),
-                                            ));
-                                        }
-                                        if self.heap.node(id)?.frozen {
-                                            return Err(Error::Script(
-                                                "cannot assign to length".into(),
-                                            ));
-                                        }
-                                        let len = len as usize;
-                                        let node = self.heap.node_mut(id)?;
-                                        if fuel.nth(node.fields.len()).is_none() {
-                                            return Err(Error::InstructionLimit);
-                                        }
-                                        if !node.fields.is_empty() {
-                                            node.fields.retain(|field| {
-                                                array_index(&field.key).is_none_or(|i| i < len)
-                                            });
-                                        }
-                                        let array = self.heap.array_mut(id)?;
-                                        if fuel.nth(array.items.len().saturating_sub(len)).is_none()
-                                        {
-                                            return Err(Error::InstructionLimit);
-                                        }
-                                        array.items.truncate(len);
-                                        array.len = len;
-                                    } else if let Kind::View(view) = self.heap.node(id)?.kind {
-                                        if view.name == "DataView" {
-                                            return Err(Error::Script(
-                                                "invalid view property".into(),
-                                            ));
-                                        }
-                                        let i = key.parse::<usize>().map_err(|_| {
-                                            Error::Script("invalid array index".into())
-                                        })?;
-                                        view.set(&mut self.heap, i, &value)?;
-                                    } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
-                                        self.heap.url_set(id, &key, &value)?;
-                                    } else if let Err(error) =
-                                        self.heap.put(id, &key, value.clone(), true)
-                                    {
-                                        let Some(set) = self.heap.setter(id, &key)? else {
-                                            return Err(error);
-                                        };
-                                        let next = self.helper(
-                                            "applySetter",
-                                            &[Value::Ref(set), Value::Ref(id), value],
-                                            &mut stack,
-                                        )?;
-                                        frame.pc = pc;
-                                        callers.push(std::mem::replace(&mut frame, next));
-                                        continue 'frame;
+                                        return Err(Error::Script("invalid array length".into()));
                                     }
+                                    if self.heap.node(id)?.frozen {
+                                        return Err(Error::Script(
+                                            "cannot assign to length".into(),
+                                        ));
+                                    }
+                                    let len = len as usize;
+                                    let node = self.heap.node_mut(id)?;
+                                    if fuel.nth(node.fields.len()).is_none() {
+                                        return Err(Error::InstructionLimit);
+                                    }
+                                    if !node.fields.is_empty() {
+                                        node.fields.retain(|field| {
+                                            array_index(&field.key).is_none_or(|i| i < len)
+                                        });
+                                    }
+                                    let array = self.heap.array_mut(id)?;
+                                    if fuel.nth(array.items.len().saturating_sub(len)).is_none() {
+                                        return Err(Error::InstructionLimit);
+                                    }
+                                    array.items.truncate(len);
+                                    array.len = len;
+                                } else if let Kind::View(view) = self.heap.node(id)?.kind {
+                                    if view.name == "DataView" {
+                                        return Err(Error::Script("invalid view property".into()));
+                                    }
+                                    let i = key
+                                        .parse::<usize>()
+                                        .map_err(|_| Error::Script("invalid array index".into()))?;
+                                    view.set(&mut self.heap, i, &value)?;
+                                } else if matches!(self.heap.node(id)?.kind, Kind::UrlValue) {
+                                    self.heap.url_set(id, &key, &value)?;
+                                } else if let Err(error) = self.heap.assign(id, &key, value.clone())
+                                {
+                                    let Some(set) = self.heap.setter(id, &key)? else {
+                                        return Err(error);
+                                    };
+                                    let next = self.helper(
+                                        "applySetter",
+                                        &[Value::Ref(set), Value::Ref(id), value],
+                                        &mut stack,
+                                    )?;
+                                    frame.pc = pc;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
                                 }
                                 value
                             }
 
+                            Op::Define(_) | Op::Getter(_) | Op::Setter(_) => {
+                                let value = pop(&mut stack)?;
+                                let key = pop(&mut stack)?.into_text()?;
+                                let Value::Ref(id) = pop(&mut stack)? else {
+                                    return Err(Error::InvalidBytecode);
+                                };
+                                self.heap.member(op, id, &key, value)?;
+                                continue;
+                            }
                             Op::Delete => {
                                 let key = pop(&mut stack)?.into_text()?;
                                 let source = pop(&mut stack)?;
@@ -2695,6 +2691,15 @@ impl Sandbox {
                             }
                             Op::SpreadObject | Op::SpreadArray | Op::Append => {
                                 let source = pop(&mut stack)?;
+                                if matches!(op, Op::SpreadObject)
+                                    && self.heap.has_accessors(&source, fuel)?
+                                {
+                                    let next =
+                                        self.helper("copyProperties", &[source], &mut stack)?;
+                                    frame.pc = pc - 1;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 let target = stack.last().ok_or(Error::InvalidBytecode)?;
                                 match op {
                                     Op::SpreadObject => {
@@ -2709,6 +2714,26 @@ impl Sandbox {
                                 continue;
                             }
                             Op::KeepKey | Op::ObjectRest(_) | Op::ArrayRest => {
+                                if let Op::ObjectRest(count) = op
+                                    && let Some(source) = stack.last()
+                                    && self.heap.has_accessors(source, fuel)?
+                                {
+                                    let source = pop(&mut stack)?;
+                                    let start = stack
+                                        .len()
+                                        .checked_sub(*count)
+                                        .ok_or(Error::InvalidBytecode)?;
+                                    let known = stack[start..].iter().cloned().map(Some);
+                                    let known = self.heap.new_array(known.collect())?;
+                                    let next = self.helper(
+                                        "copyProperties",
+                                        &[source, known],
+                                        &mut stack,
+                                    )?;
+                                    frame.pc = pc - 1;
+                                    callers.push(std::mem::replace(&mut frame, next));
+                                    continue 'frame;
+                                }
                                 self.heap.rest(op, &mut stack, fuel)?;
                                 check_at = 0;
                                 continue;
@@ -2934,7 +2959,7 @@ impl Sandbox {
                                         let Some(Value::Ref(obj)) = args.first() else {
                                             return Err(Error::Script("expected object".into()));
                                         };
-                                        self.heap.keys(*obj)?
+                                        self.heap.keys(*obj, false)?
                                     }
                                     Kind::Freeze => {
                                         if let Some(Value::Ref(id)) = args.first() {
