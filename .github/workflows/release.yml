@@ -24,21 +24,34 @@ jobs:
                     - os: windows-latest
                       target: x86_64-pc-windows-msvc
                       worker: stardust-worker.exe
+                      pgo: true
+                      loader_tests: true
                     - os: windows-11-arm
                       target: aarch64-pc-windows-msvc
                       worker: stardust-worker.exe
+                      # rust-lang/rust#150123: LLVM profile data is malformed on Windows ARM64.
+                      pgo: false
+                      loader_tests: false
                     - os: ubuntu-latest
                       target: x86_64-unknown-linux-gnu
                       worker: stardust-worker
+                      pgo: true
+                      loader_tests: true
                     - os: ubuntu-24.04-arm
                       target: aarch64-unknown-linux-gnu
                       worker: stardust-worker
+                      pgo: true
+                      loader_tests: false
                     - os: macos-15-intel
                       target: x86_64-apple-darwin
                       worker: stardust-worker
+                      pgo: true
+                      loader_tests: false
                     - os: macos-latest
                       target: aarch64-apple-darwin
                       worker: stardust-worker
+                      pgo: true
+                      loader_tests: true
         env:
             RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
             EQUICORD_DIR: ${{ github.workspace }}/target/Equicord-2
@@ -84,9 +97,14 @@ jobs:
             - name: Run plugin tests
               run: cargo test --locked -- --ignored
 
-            - name: Build
+            - name: Build (PGO)
+              if: matrix.pgo
               shell: pwsh
               run: ./scripts/pgo.ps1 -Equicord $env:EQUICORD_DIR
+
+            - name: Build (release)
+              if: '!matrix.pgo'
+              run: cargo build --release --locked --target ${{ matrix.target }} --target-dir target/pgo --bin stardust-worker
 
             - name: Package
               shell: bash
@@ -96,13 +114,25 @@ jobs:
                   cp src/worker.rs target/package/src/
                   tar -czf "target/stardust-${{ matrix.target }}.tar.gz" -C target/package .
 
+            - name: Verify packaged worker
+              run: cargo run --locked --example equicord -- "$EQUICORD_DIR" "$PACKAGE/${{ matrix.worker }}"
+
             - name: Test with the Equicord-2 loader
+              if: matrix.loader_tests
               working-directory: target/Equicord-2
               env:
                   STARDUST_DIR: ${{ env.PACKAGE }}
                   EQUICORD_HOME: ${{ env.PACKAGE }}/target/home
               run: >-
                   cargo test --locked -p equicord-loader --no-default-features --features stardust -- bridge::engine:: --test-threads=1
+
+            - name: Build the Equicord-2 loader
+              if: '!matrix.loader_tests'
+              working-directory: target/Equicord-2
+              env:
+                  STARDUST_DIR: ${{ env.PACKAGE }}
+              run: >-
+                  cargo build --locked -p equicord-loader --no-default-features --features stardust
 
             - name: Upload archive
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
