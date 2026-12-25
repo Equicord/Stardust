@@ -115,6 +115,7 @@ jobs:
                   tar -czf "target/stardust-${{ matrix.target }}.tar.gz" -C target/package .
 
             - name: Verify packaged worker
+              shell: bash
               run: cargo run --locked --example equicord -- "$EQUICORD_DIR" "$PACKAGE/${{ matrix.worker }}"
 
             - name: Test with the Equicord-2 loader
